@@ -14,7 +14,8 @@ import { motion, useReducedMotion } from "motion/react";
 import { ThemeSwitch, type Theme } from "@/components/arc/theme-switch/theme-switch";
 import { Tooltip } from "@/components/arc/tooltip/tooltip";
 import s from "../panel.module.css";
-import { LeaveStoreDialog, NavIcon, isActive, type NavEntry, type StoreLink } from "./nav";
+import { Live } from "../ui";
+import { LeaveStoreDialog, NavIcon, isActive, useStoreSwitch, type NavEntry, type StoreLink } from "./nav";
 
 const YEAR = 60 * 60 * 24 * 365;
 const setCookie = (name: string, value: string) => {
@@ -107,6 +108,7 @@ export function PanelShell({
     hovered === key ? <motion.span layoutId="nav-hover" className={s.navHover} transition={glide} aria-hidden="true" /> : null;
   const [theme, changeTheme] = useTheme(initialTheme);
   const [leaving, setLeaving] = useState(false);
+  const switcher = useStoreSwitch();
   const userSummary = `${id.userName} · ${id.roleLabel} · ${id.userEmail}`;
 
   const toggle = useCallback(() => {
@@ -232,12 +234,12 @@ export function PanelShell({
                 triggerClassName={s.footBtn}
                 triggerLabel="Suas lojas"
                 trigger={<Store size={15} strokeWidth={1.75} aria-hidden="true" />}
-                // Cada loja tem a própria sessão: o link abre o painel dela, que pede a senha (sem login único entre lojas).
+                // Troca a loja da sessão aqui mesmo, sem novo login (a ação confere o vínculo e gira a sessão).
                 items={stores.map((st) => ({
                   label: st.current ? `${st.name} (atual)` : st.name,
                   checked: st.current,
-                  disabled: st.current,
-                  onSelect: () => window.location.assign(st.url),
+                  disabled: st.current || switcher.pending,
+                  onSelect: () => void switcher.open(st.storeId),
                 }))}
               />
             ) : null}
@@ -261,6 +263,7 @@ export function PanelShell({
               </Tip>
             </form>
           </div>
+          {switcher.msg?.tone === "error" ? <Live msg={switcher.msg} /> : null}
           {/* Recolhida, o texto some: a linha vira um alvo de foco (Tab) com o mesmo texto no nome e na dica. */}
           <Tip show={collapsed} label={userSummary}>
             <div className={s.userRow} tabIndex={collapsed ? 0 : undefined} role={collapsed ? "group" : undefined} aria-label={collapsed ? userSummary : undefined}>

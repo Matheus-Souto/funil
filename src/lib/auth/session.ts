@@ -4,7 +4,7 @@ import { redirect } from "next/navigation";
 import { ActionError, type Actor } from "@/lib/actions/core";
 import type { Role } from "@/lib/actions/permissions";
 import { randomToken, sha256 } from "@/lib/crypto";
-import { db } from "@/lib/db/client";
+import { db, type Tx } from "@/lib/db/client";
 import { loginAttempt, membership, session, store, users } from "@/lib/db/schema";
 import { hashPassword, verifyPassword } from "./password";
 
@@ -27,14 +27,18 @@ export type PanelActor = {
 /** Tela de troca de senha (fora do grupo do painel, para a troca obrigatória não entrar em laço). */
 export const CHANGE_PASSWORD_PATH = "/admin/senha";
 
-/** Cria a sessão (guarda só sha256 do token) e devolve o token para o cookie. */
-export async function createSession(userId: string, storeId: string): Promise<string> {
+/**
+ * Cria a sessão (guarda só sha256 do token) e devolve o token para o cookie. `opts.tx`: na transação de quem chama (a
+ * troca de loja apaga a sessão anterior na mesma transação); `opts.expiresAt`: mantém o prazo da sessão anterior em vez
+ * de abrir outros 30 dias.
+ */
+export async function createSession(userId: string, storeId: string, opts: { tx?: Tx; expiresAt?: Date } = {}): Promise<string> {
   const token = randomToken(32);
-  await db.insert(session).values({
+  await (opts.tx ?? db).insert(session).values({
     idHash: sha256(token),
     userId,
     storeId,
-    expiresAt: sql`now() + make_interval(days => ${SESSION_DAYS})`,
+    expiresAt: opts.expiresAt ?? sql`now() + make_interval(days => ${SESSION_DAYS})`,
   });
   return token;
 }
@@ -133,7 +137,8 @@ export async function login(input: { email: string; password: string; storeId: s
 /**
  * Login no host do painel da plataforma (MODE=multi, host do BASE_URL que não é loja, ex.: `app.plataforma.com.br`):
  * mesmas regras do `login` (limite de tentativas, erro único e genérico), mas sem loja fixa pelo host. A sessão abre na
- * primeira loja da pessoa na ordem da lista "Suas lojas" (nome, depois id); as outras abrem pelo endereço de cada uma.
+ * última loja que a pessoa abriu por "Suas lojas" (`users.last_store_id`) se o vínculo com ela ainda existe; senão, na
+ * primeira da lista (nome, depois id). As outras abrem por "Suas lojas", sem novo login (`account.switchStore`).
  * Conta sem vínculo com nenhuma loja dá o mesmo erro de senha errada.
  */
 export async function loginOnPanelHost(input: { email: string; password: string }): Promise<string> {
@@ -144,8 +149,11 @@ export async function loginOnPanelHost(input: { email: string; password: string 
         .select({ storeId: membership.storeId })
         .from(membership)
         .innerJoin(store, eq(store.id, membership.storeId))
+        .innerJoin(users, eq(users.id, membership.userId))
         .where(eq(membership.userId, cred.userId))
-        .orderBy(asc(store.name), asc(store.id))
+        // A última loja usada primeiro (só entra aqui se ainda há vínculo com ela); `coalesce`: sem última loja, a
+        // comparação é nula e não pode passar na frente (no Postgres, nulo vem antes no `desc`).
+        .orderBy(desc(sql`coalesce(${store.id} = ${users.lastStoreId}, false)`), asc(store.name), asc(store.id))
         .limit(1)
     : [];
   if (!cred || !member) throw bad();
@@ -185,6 +193,11 @@ export async function requirePanelActor(opts: { allowPasswordChange?: boolean } 
 /** Depois de trocar a senha (todas as sessões do usuário foram apagadas): sessão nova só para este navegador. */
 export async function renewSessionCookie(panel: PanelActor): Promise<void> {
   await setSessionCookie(await createSession(panel.actor.userId, panel.storeId));
+}
+
+/** Token do cookie de sessão deste navegador (vazio sem cookie). Só para quem gira a sessão (troca de loja). */
+export async function currentSessionToken(): Promise<string> {
+  return (await cookies()).get(SESSION_COOKIE)?.value ?? "";
 }
 
 export async function destroySession(): Promise<void> {

@@ -13,6 +13,7 @@ import { storeBaseUrl } from "@/lib/delivery/links";
 import { logEmail, sendMail, type EmailProvider } from "@/lib/delivery/mailer";
 import { EMAIL } from "@/lib/delivery/resend";
 import { teamInviteEmail } from "@/lib/delivery/templates";
+import { env } from "@/lib/env";
 import { errorFields, log } from "@/lib/log";
 import { ROLE_LABEL } from "@/lib/orders/labels";
 import { checkRateLimit } from "@/lib/payments/ratelimit";
@@ -113,6 +114,20 @@ async function chargeDailyLimit(tx: Tx, storeId: string): Promise<void> {
 type Prepared = { token: string; senderId: string | null };
 
 /**
+ * Link do aceite que vai no e-mail. MODE=multi: no host do painel (BASE_URL), onde o painel inteiro fica, com a loja em
+ * `?loja=<id>` (o host do painel não diz a loja; ver `inviteStoreFor`). MODE=single: no endereço da loja, como antes.
+ */
+export function inviteAcceptUrl(
+  s: { id: string; domain: string | null; slug: string },
+  token: string,
+  e: Pick<typeof env, "MODE" | "BASE_URL" | "PLATFORM_DOMAIN"> = env,
+): string {
+  const path = `/admin/convite/${encodeURIComponent(token)}`;
+  if (e.MODE === "multi") return `${e.BASE_URL.replace(/\/+$/, "")}${path}?loja=${encodeURIComponent(s.id)}`;
+  return `${storeBaseUrl(s, e)}${path}`;
+}
+
+/**
  * Depois do commit, fora de transação: envia o e-mail e grava o resultado no convite (`send_status` e `send_error`) e
  * no `email_log`. Só vale para o token que ainda é o do convite (um reenvio concorrente ou uma revogação encerra este
  * envio sem mandar nada). Falha de envio não é erro da ação: vira "Não enviado".
@@ -131,7 +146,7 @@ async function deliver(storeId: string, inviteId: string, p: Prepared): Promise<
   });
   if (!info) return;
 
-  const acceptUrl = `${storeBaseUrl(info.store)}/admin/convite/${p.token}`;
+  const acceptUrl = inviteAcceptUrl({ id: storeId, ...info.store }, p.token);
   const mail = teamInviteEmail({
     storeName: info.store.name,
     brandColor: info.store.brandColor,

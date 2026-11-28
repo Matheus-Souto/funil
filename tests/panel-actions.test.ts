@@ -919,6 +919,40 @@ describe("Equipe e convites: server actions", () => {
     expect(now).toMatchObject({ storeId, actor: { kind: "user", userId: u!.id, role: "traffic" } });
   });
 
+  test("switchStoreAction: no MODE=single (o dos testes) a troca é recusada; cookie e sessão continuam os mesmos", async () => {
+    const { switchStoreAction } = await import("@/app/admin/(panel)/actions");
+    const a = await seedStore();
+    const b = await seedStore();
+    const me = await member(a.storeId, "owner");
+    await t.ownerDb.insert(membership).values({ userId: me.userId, storeId: b.storeId, role: "owner" });
+    let r: unknown;
+    expect(await redirectOf(async () => (r = await switchStoreAction(b.storeId)))).toBeNull();
+    expect(r).toEqual({ ok: false, error: "Não foi possível abrir esta loja. Atualize a página e tente de novo.", code: "forbidden" });
+    expect(jar.get(SESSION_COOKIE)).toBe(me.token);
+    expect(await lookupSession(me.token)).toMatchObject({ storeId: a.storeId });
+  });
+
+  test("acceptInviteAction: o campo loja não escolhe outra loja fora do host do painel (MODE=single: vale a loja do host)", async () => {
+    const { acceptInviteAction } = await import("@/app/admin/actions");
+    const found = await resolveStore("localhost:3000");
+    const storeId = found ? found.id : (await seedStore()).storeId;
+    const other = await seedStore("Outra");
+    // Convite pendente da OUTRA loja: com o host da loja da instalação, `loja=<outra>` não o encontra.
+    const email = newEmail();
+    const token = "inv" + "_" + randomBytes(32).toString("base64url");
+    await t.ownerDb.insert(teamInvite).values({ storeId: other.storeId, email, emailHash: sha256(email), role: "support", tokenHash: inviteTokenHash(token), expiresAt: new Date(Date.now() + 86_400_000) });
+    const form = new FormData();
+    form.set("token", token);
+    form.set("loja", other.storeId);
+    form.set("mode", "new");
+    form.set("name", "Pessoa");
+    form.set("password", "senha-do-convidado-123");
+    form.set("confirmPassword", "senha-do-convidado-123");
+    expect(await acceptInviteAction(null, form)).toMatchObject({ gone: true });
+    expect(storeId).not.toBe(other.storeId);
+    expect(jar.has(SESSION_COOKIE)).toBe(false);
+  });
+
   test("acceptInviteAction: convite inválido e senhas diferentes voltam como estado da página, sem cookie", async () => {
     const { acceptInviteAction } = await import("@/app/admin/actions");
     const form = new FormData();

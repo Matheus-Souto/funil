@@ -6,12 +6,13 @@ import { z } from "zod";
 import { ActionError, defineAction, type Actor } from "@/lib/actions/core";
 import type { Role } from "@/lib/actions/permissions";
 import type { Tx } from "@/lib/db/client";
-import { membership, session, store } from "@/lib/db/schema";
-import { storeBaseUrl } from "@/lib/delivery/links";
+import { membership, session, store, users } from "@/lib/db/schema";
 import { env } from "@/lib/env";
 import { revokeInvitesSentBy } from "./invites";
 import { lockTeam, memberRole, requireCurrentManager } from "./lock";
 import { confirmOwnPassword, MAX_PASSWORD, PASSWORD_FOR_ROLE } from "@/lib/auth/confirm";
+import { createSession } from "@/lib/auth/session";
+import { sha256 } from "@/lib/crypto";
 import { canGrant, needsPassword, ownerCount, revokeTokensCreatedBy } from "./rules";
 
 /** Papéis de uma pessoa na loja (o `reader` só existe para tokens: `membership_role_check`). */
@@ -136,7 +137,7 @@ type StoresEnv = Pick<typeof env, "MODE" | "BASE_URL" | "PLATFORM_DOMAIN">;
 
 export const accountStores = defineAction({
   name: "account.stores",
-  description: "As lojas em que a própria pessoa tem vínculo (nome, endereço do painel e se pode sair dela). No MODE=single, só a atual.",
+  description: "As lojas em que a própria pessoa tem vínculo (nome e se pode sair dela). No MODE=single, só a atual.",
   input: z.object({}),
   permission: "account.self",
   audit: false,
@@ -162,10 +163,55 @@ export const accountStores = defineAction({
     return rows.map((s) => ({
       storeId: s.storeId,
       name: s.name,
-      panelUrl: `${storeBaseUrl(s, e)}/admin`,
       current: s.storeId === ctx.storeId,
       // "Sair da loja" no menu do usuário: qualquer membro, menos a única dona (`team.leave` recusaria).
       canLeave: s.role !== "owner" || Number(s.owners) > 1,
     }));
+  },
+});
+
+/** A mesma recusa para loja inexistente, loja sem vínculo, MODE=single e sessão que já acabou: não diz se a loja existe. */
+const STORE_UNAVAILABLE = "Esta loja não está disponível para você";
+const unavailable = () => new ActionError("forbidden", STORE_UNAVAILABLE);
+
+/** `sessionToken`: o token do cookie de quem chama (lido pelo servidor, nunca da entrada). `env`: só para o teste. */
+type SwitchServer = { sessionToken: string; env?: Pick<typeof env, "MODE"> };
+
+/**
+ * Troca de loja no painel da plataforma (MODE=multi, "Suas lojas"), sem novo login. O vínculo com a loja escolhida é
+ * conferido aqui, no servidor (o id vem do navegador); o papel da sessão nova é o daquela loja (`lookupSession` relê o
+ * vínculo a cada requisição). A sessão gira: a de quem chama é apagada e uma nova, com outro token e o MESMO prazo, é
+ * criada na mesma transação; o token antigo não serve mais em loja nenhuma. A loja escolhida vira a última usada
+ * (`users.last_store_id`), onde o próximo login no host do painel abre. A auditoria fica na loja de onde a pessoa saiu,
+ * só com o id da loja escolhida e o papel (nunca o token).
+ */
+export const switchStore = defineAction({
+  name: "account.switchStore",
+  description: "Troca a loja da sessão do painel (MODE=multi) por outra loja em que a pessoa tem vínculo, sem novo login. A sessão atual é encerrada e uma nova é aberta na loja escolhida.",
+  input: z.object({ storeId: z.uuid() }),
+  permission: "account.self",
+  // `account.self` está em TOKEN_DENIED: um token nunca chega aqui (e a ação não aparece no MCP).
+  auditInput: (i) => ({ to: i.storeId }),
+  auditResult: (o: { role: Role }) => ({ role: o.role }),
+  async run(ctx, input, _prepared, server?: SwitchServer): Promise<{ token: string; storeId: string; role: Role }> {
+    const userId = userIdOf(ctx.actor);
+    const mode = (server?.env ?? env).MODE;
+    if (mode !== "multi" || !server?.sessionToken) throw unavailable();
+    const [member] = await ctx.tx
+      .select({ role: membership.role })
+      .from(membership)
+      .innerJoin(store, eq(store.id, membership.storeId))
+      .where(and(eq(membership.userId, userId), eq(membership.storeId, input.storeId)))
+      .limit(1);
+    if (!member) throw unavailable();
+    // Só a sessão deste navegador, desta pessoa e desta loja: um token de outra sessão não gira nada.
+    const [ended] = await ctx.tx
+      .delete(session)
+      .where(and(eq(session.idHash, sha256(server.sessionToken)), eq(session.userId, userId), eq(session.storeId, ctx.storeId)))
+      .returning({ expiresAt: session.expiresAt });
+    if (!ended) throw unavailable();
+    const token = await createSession(userId, input.storeId, { tx: ctx.tx, expiresAt: ended.expiresAt });
+    await ctx.tx.update(users).set({ lastStoreId: input.storeId }).where(eq(users.id, userId));
+    return { token, storeId: input.storeId, role: member.role as Role };
   },
 });

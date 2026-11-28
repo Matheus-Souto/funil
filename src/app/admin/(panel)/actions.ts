@@ -9,7 +9,7 @@ import { rotateAppWebhookSecret, saveAppWebhook, testAppWebhook } from "@/lib/ap
 import { resendAppNotice } from "@/lib/apps/webhook";
 import { changePassword, revokeMemberSessions } from "@/lib/auth/account";
 import { PASSWORD_REFUSALS } from "@/lib/auth/confirm";
-import { destroySession, renewSessionCookie, requirePanelActor, type PanelActor } from "@/lib/auth/session";
+import { currentSessionToken, destroySession, renewSessionCookie, requirePanelActor, setSessionCookie, type PanelActor } from "@/lib/auth/session";
 import { archiveCoupon, createCoupon, updateCoupon } from "@/lib/coupons/actions";
 import { createOffer, setOfferPixel, setOfferProducts, setOfferSlug, updateOffer, updateOfferPrice } from "@/lib/catalog/offers";
 import { saveSmtp, testSmtp } from "@/lib/delivery/mailer";
@@ -24,7 +24,7 @@ import { releaseOrder, savePixManual } from "@/lib/payments/manual";
 import { refundOrder } from "@/lib/payments/refund";
 import { updateStoreSettings } from "@/lib/store-settings";
 import { inviteMember, inviteStatus, resendInvite, revokeInvite } from "@/lib/team/invites";
-import { changeRole, leaveStore, removeMember } from "@/lib/team/members";
+import { changeRole, leaveStore, removeMember, switchStore } from "@/lib/team/members";
 import { saveMeta, testMeta } from "@/lib/tracking/meta";
 import type { ActionResult } from "../result";
 
@@ -159,6 +159,27 @@ export async function leaveStoreAction() {
   if (!r.ok) return r;
   await destroySession();
   redirect("/admin/login");
+}
+
+/**
+ * "Suas lojas" (MODE=multi): troca a loja da sessão sem novo login. A ação confere o vínculo e gira a sessão (o token
+ * antigo deixa de valer); aqui só o cookie novo e a ida para o início do painel da outra loja. Recusa (loja sem vínculo
+ * ou que não existe) volta como resultado, com a mesma mensagem nos dois casos.
+ */
+export async function switchStoreAction(storeId: string) {
+  const panel = await requirePanelActor();
+  try {
+    const out = await runAction(
+      switchStore,
+      { storeId: panel.storeId, actor: panel.actor, origin: "panel", server: { sessionToken: await currentSessionToken() } },
+      { storeId },
+    );
+    await setSessionCookie(out.token);
+  } catch (e) {
+    if (!(e instanceof ActionError)) throw e;
+    return { ok: false as const, error: "Não foi possível abrir esta loja. Atualize a página e tente de novo.", code: e.code };
+  }
+  redirect("/admin");
 }
 
 export async function logoutAction(): Promise<void> {

@@ -1,10 +1,12 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
+import { redirect } from "next/navigation";
 import { runAction } from "@/lib/actions/core";
 import { clientIpFrom } from "@/lib/client-ip";
 import { env } from "@/lib/env";
 import { dateTimeSP } from "@/lib/format";
-import { resolveStore } from "@/lib/stores";
+import { inviteStoreFor } from "@/lib/stores";
+import { inviteAcceptUrl } from "@/lib/team/invites";
 import { inviteInfo } from "@/lib/team/accept";
 import { Art } from "../../blocks";
 import { BrandLogo } from "../../brand";
@@ -19,10 +21,15 @@ export const metadata: Metadata = { title: "Convite para a equipe", referrer: "n
 // Aceite do convite da equipe (spec "Equipe e convites", seção 6). Fora do grupo (panel), como o login: abre sem sessão.
 // O GET só lê (`team.inviteInfo`); quem aceita é o POST do formulário. Token inválido de qualquer tipo mostra a mesma
 // mensagem, para a página não dizer se um token existe.
-export default async function InvitePage({ params }: { params: Promise<{ token?: string }> }) {
+// MODE=multi: a página atende no host do painel (o link traz a loja em `?loja=`); o link antigo, no host da loja, vai para
+// lá antes de qualquer consulta do token (`inviteStoreFor`).
+export default async function InvitePage({ params, searchParams }: { params: Promise<{ token?: string }>; searchParams: Promise<{ loja?: string | string[] }> }) {
   const { token = "" } = await params;
+  const { loja } = await searchParams;
   const h = await headers();
-  const found = await resolveStore(h.get("host") ?? "");
+  const where = await inviteStoreFor(h.get("host") ?? "", typeof loja === "string" ? loja : undefined);
+  if (where?.moveToPanel) redirect(inviteAcceptUrl({ id: where.store.id, domain: null, slug: where.store.slug }, token.slice(0, 200)));
+  const found = where?.store ?? null;
   const info = found
     ? await runAction(inviteInfo, { storeId: found.id, actor: { kind: "public" }, origin: "public", server: { ip: clientIpFrom(h, env.TRUST_PROXY) } }, { token: token.slice(0, 200) })
     : null;
@@ -41,7 +48,7 @@ export default async function InvitePage({ params }: { params: Promise<{ token?:
               {info.storeName} convidou você como {info.roleLabel}
             </h1>
             <p className={s.authLead}>O convite vale até {dateTimeSP(info.expiresAt)}.</p>
-            <AcceptForm token={token} email={info.email} hasAccount={info.hasAccount} />
+            <AcceptForm token={token} storeId={found!.id} email={info.email} hasAccount={info.hasAccount} />
           </>
         ) : (
           <>

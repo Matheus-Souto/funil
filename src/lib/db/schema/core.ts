@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, index, jsonb, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
+import { type AnyPgColumn, boolean, check, index, jsonb, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
 
 // Tabelas globais (sem RLS): lojas, usuários, vínculos e sessões.
 export const store = pgTable(
@@ -39,6 +39,11 @@ export const users = pgTable("users", {
   passwordHash: text("password_hash").notNull(),
   /** Senha temporária (CLI store:create): o painel exige a troca antes de qualquer outra tela. */
   mustChangePassword: boolean("must_change_password").notNull().default(false),
+  /**
+   * Última loja que a pessoa abriu pelo painel da plataforma (MODE=multi, "Suas lojas"): o login no host do painel abre
+   * nela. É só uma preferência: o login confere o vínculo (sem vínculo, vale a primeira loja por nome).
+   */
+  lastStoreId: uuid("last_store_id").references((): AnyPgColumn => store.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 

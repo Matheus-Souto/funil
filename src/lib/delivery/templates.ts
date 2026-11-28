@@ -245,7 +245,7 @@ export interface TeamInviteEmailData {
   brandColor: string | null;
   inviterName: string;
   roleLabel: string;
-  /** `<origem do painel da loja>/admin/convite/<token>`: nunca vai para log nem auditoria. */
+  /** Link do aceite (`inviteAcceptUrl`: no MODE=multi, o host do painel com `?loja=`): nunca vai para log nem auditoria. */
   acceptUrl: string;
   expiresAt: Date;
 }

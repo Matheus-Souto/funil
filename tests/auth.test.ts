@@ -1,4 +1,4 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { ActionError } from "@/lib/actions/core";
 import { hashPassword, verifyPassword } from "@/lib/auth/password";
 import { loginForHost } from "@/lib/auth/login-host";
@@ -182,6 +182,26 @@ describe("loginOnPanelHost (host do painel da plataforma, MODE=multi)", () => {
     const token = await loginOnPanelHost({ email: u.email.toUpperCase(), password: PASSWORD });
     expect(await lookupSession(token)).toMatchObject({ storeId: alfa.storeId, actor: { userId: u.userId, role: "support" } });
   });
+
+  test("abre na última loja usada (Suas lojas) enquanto o vínculo existe; sem ele, volta para a primeira por nome", async () => {
+    const alfa = await seedStore("Alfa");
+    const beta = await seedStore("Beta");
+    const u = await seedUser(alfa.storeId, "owner");
+    await t.ownerDb.insert(membership).values({ userId: u.userId, storeId: beta.storeId, role: "traffic" });
+    await t.ownerDb.update(users).set({ lastStoreId: beta.storeId }).where(eq(users.id, u.userId));
+    expect(await lookupSession(await loginOnPanelHost({ email: u.email, password: PASSWORD }))).toMatchObject({
+      storeId: beta.storeId,
+      actor: { userId: u.userId, role: "traffic" },
+    });
+    // Vínculo com a última loja removido: a última loja não vale mais, o login cai na primeira por nome.
+    await t.ownerDb.delete(membership).where(and(eq(membership.userId, u.userId), eq(membership.storeId, beta.storeId)));
+    expect(await lookupSession(await loginOnPanelHost({ email: u.email, password: PASSWORD }))).toMatchObject({ storeId: alfa.storeId, actor: { role: "owner" } });
+    // Loja apagada: a referência volta a nula (ON DELETE SET NULL) e o login segue na primeira por nome.
+    await t.ownerDb.delete(store).where(eq(store.id, beta.storeId));
+    const [row] = await t.ownerDb.select({ lastStoreId: users.lastStoreId }).from(users).where(eq(users.id, u.userId));
+    expect(row!.lastStoreId).toBeNull();
+    expect(await lookupSession(await loginOnPanelHost({ email: u.email, password: PASSWORD }))).toMatchObject({ storeId: alfa.storeId });
+  }, HEAVY_TEST_MS);
 
   test("e-mail desconhecido, senha errada e conta sem loja dão o mesmo erro do login", async () => {
     const a = await seedStore();

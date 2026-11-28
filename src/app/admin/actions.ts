@@ -7,7 +7,7 @@ import { loginForHost } from "@/lib/auth/login-host";
 import { createSession, destroySession, MAX_EMAIL_LENGTH, MAX_PASSWORD_LENGTH, setSessionCookie } from "@/lib/auth/session";
 import { clientIpFrom } from "@/lib/client-ip";
 import { env } from "@/lib/env";
-import { resolveStore, setupFirstRun } from "@/lib/stores";
+import { inviteStoreFor, setupFirstRun } from "@/lib/stores";
 import { acceptInvite } from "@/lib/team/accept";
 
 const field = (f: FormData, k: string) => (typeof f.get(k) === "string" ? (f.get(k) as string) : "");
@@ -67,7 +67,8 @@ const ACCEPT_FAILED = "Não foi possível aceitar o convite agora. Tente de novo
 
 /**
  * POST da página /admin/convite/<token>. A regra fica toda em `team.acceptInvite`; aqui só a sessão, como no login: a
- * sessão anterior deste navegador (de quem quer que seja) é apagada e a nova pertence a quem aceitou.
+ * sessão anterior deste navegador (de quem quer que seja) é apagada e a nova pertence a quem aceitou. A loja vem do campo
+ * `loja` no host do painel (MODE=multi) e do host nos demais casos (`inviteStoreFor`).
  */
 export async function acceptInviteAction(_prev: AcceptState, form: FormData): Promise<AcceptState> {
   const token = field(form, "token");
@@ -80,7 +81,7 @@ export async function acceptInviteAction(_prev: AcceptState, form: FormData): Pr
   if (token.length > 200 || password.length > MAX_PASSWORD_LENGTH || name.length > 100) return { error: ACCEPT_ERROR.invalid_input, ...keep };
   if (mode === "new" && password !== field(form, "confirmPassword")) return { error: "As senhas não conferem.", ...keep };
   const h = await headers();
-  const found = await resolveStore(h.get("host") ?? "");
+  const found = (await inviteStoreFor(h.get("host") ?? "", field(form, "loja") || undefined))?.store;
   if (!found) return { gone: true };
   let out: { userId: string; storeId: string };
   try {

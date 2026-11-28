@@ -1,5 +1,6 @@
 // Aceite do convite da equipe (spec "Equipe e convites", seções 4.3, 4.4 e 6). Duas ações públicas, chamadas pela página
-// `/admin/convite/<token>` no host da loja que convidou: `team.inviteInfo` (GET, não consome o convite; conta no limite por IP) e
+// `/admin/convite/<token>` (MODE=multi: no host do painel, com a loja em `?loja=`; ver `inviteStoreFor`; MODE=single: no
+// host da loja): `team.inviteInfo` (GET, não consome o convite; conta no limite por IP) e
 // `team.acceptInvite` (POST, com conta nova ou com a conta que já existe). Token inválido de qualquer tipo (mal formado,
 // inventado, de outra loja, vencido, revogado ou já usado) dá a mesma resposta, para a página não dizer se um token
 // existe. Nunca token nem e-mail em log ou auditoria; a sessão é criada por quem chama, depois do commit.

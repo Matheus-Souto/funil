@@ -11,7 +11,7 @@ import { createSession, lookupSession } from "@/lib/auth/session";
 import { sha256 } from "@/lib/crypto";
 import { approvalRequest, auditLog, mcpToken, membership, session, store, teamInvite, users } from "@/lib/db/schema";
 import { createMcpToken, revokeMcpToken } from "@/lib/mcp/tokens";
-import { accountStores, changeRole, leaveStore, removeMember } from "@/lib/team/members";
+import { accountStores, changeRole, leaveStore, removeMember, switchStore } from "@/lib/team/members";
 import { createTestDb, seedStore, type TestDb } from "./db";
 
 let t: TestDb;
@@ -381,7 +381,7 @@ describe("account.stores", () => {
   const multi = { env: { MODE: "multi" as const, PLATFORM_DOMAIN: "lojas.example.com", BASE_URL: "https://base.example.com" } };
   const single = { env: { MODE: "single" as const, PLATFORM_DOMAIN: undefined, BASE_URL: "https://base.example.com/" } };
 
-  test("MODE=multi: só as lojas com vínculo, com o painel de cada uma e a atual marcada", async () => {
+  test("MODE=multi: só as lojas com vínculo, com a atual marcada", async () => {
     const a = await seedStore("Loja A");
     const b = await seedStore("Loja B");
     const c = await seedStore("Loja Sem Vínculo");
@@ -389,13 +389,12 @@ describe("account.stores", () => {
     const me = await seedUser(a.storeId, "support");
     await t.ownerDb.insert(membership).values({ userId: me.userId, storeId: b.storeId, role: "owner" });
     await seedUser(c.storeId, "owner");
-    const [slugA] = await t.ownerDb.select({ slug: store.slug }).from(store).where(eq(store.id, a.storeId));
 
     const out = await runAction(accountStores, { ...panel(a.storeId, me.actor), server: multi }, {});
     expect(out).toEqual([
-      { storeId: a.storeId, name: "Loja A", panelUrl: `https://${slugA!.slug}.lojas.example.com/admin`, current: true, canLeave: true },
+      { storeId: a.storeId, name: "Loja A", current: true, canLeave: true },
       // Única dona da Loja B: não pode sair.
-      { storeId: b.storeId, name: "Loja B", panelUrl: "https://loja-b.example.com/admin", current: false, canLeave: false },
+      { storeId: b.storeId, name: "Loja B", current: false, canLeave: false },
     ]);
     expect(JSON.stringify(out)).not.toContain(c.storeId);
     expect(await auditsOf(a.storeId, "account.stores")).toHaveLength(0);
@@ -407,7 +406,7 @@ describe("account.stores", () => {
     const me = await seedUser(a.storeId, "traffic");
     await t.ownerDb.insert(membership).values({ userId: me.userId, storeId: b.storeId, role: "owner" });
     expect(await runAction(accountStores, { ...panel(a.storeId, me.actor), server: single }, {})).toEqual([
-      { storeId: a.storeId, name: "Única", panelUrl: "https://base.example.com/admin", current: true, canLeave: true },
+      { storeId: a.storeId, name: "Única", current: true, canLeave: true },
     ]);
   });
 
@@ -418,6 +417,121 @@ describe("account.stores", () => {
     expect(await leave()).toBe(false);
     await seedUser(storeId, "owner");
     expect(await leave()).toBe(true);
+  });
+});
+
+describe("account.switchStore (Suas lojas, MODE=multi)", () => {
+  const multi = { MODE: "multi" as const };
+  /** Pessoa com vínculo nas lojas dadas (papel por loja) e uma sessão aberta na primeira. */
+  async function personIn(stores: Array<[string, MemberRole]>) {
+    const me = await seedUser(stores[0]![0], stores[0]![1]);
+    for (const [storeId, role] of stores.slice(1)) await t.ownerDb.insert(membership).values({ userId: me.userId, storeId, role });
+    const token = await createSession(me.userId, stores[0]![0]);
+    return { ...me, token };
+  }
+  const switchTo = (from: string, actor: Actor, sessionToken: string, storeId: string, env: { MODE: "single" | "multi" } = multi) =>
+    runAction(switchStore, { ...panel(from, actor), server: { sessionToken, env } }, { storeId });
+
+  test("loja com vínculo: sessão nova na loja escolhida, com o papel de lá; o token antigo deixa de valer", async () => {
+    const a = await seedStore("Loja A");
+    const b = await seedStore("Loja B");
+    const me = await personIn([
+      [a.storeId, "owner"],
+      [b.storeId, "support"],
+    ]);
+    const [before] = await t.ownerDb.select({ expiresAt: session.expiresAt }).from(session).where(eq(session.idHash, sha256(me.token)));
+
+    const out = await switchTo(a.storeId, me.actor, me.token, b.storeId);
+    expect(out).toMatchObject({ storeId: b.storeId, role: "support" });
+    expect(out.token).not.toBe(me.token);
+    expect(await lookupSession(out.token)).toMatchObject({ storeId: b.storeId, actor: { kind: "user", userId: me.userId, role: "support" } });
+    // O token antigo não serve em loja nenhuma, e a sessão nova mantém o prazo da anterior (trocar não estica a sessão).
+    expect(await lookupSession(me.token)).toBeNull();
+    const rows = await sessionsOf(me.userId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.expiresAt.getTime()).toBe(before!.expiresAt.getTime());
+    // A loja escolhida vira a última usada (o próximo login no host do painel abre nela).
+    const [u] = await t.ownerDb.select({ lastStoreId: users.lastStoreId }).from(users).where(eq(users.id, me.userId));
+    expect(u!.lastStoreId).toBe(b.storeId);
+    // Auditoria na loja de onde a pessoa saiu: só o id da loja escolhida e o papel, nunca o token.
+    const [audit] = await auditsOf(a.storeId, "account.switchStore");
+    expect(audit).toMatchObject({ ok: true, input: { to: b.storeId, result: { role: "support" } } });
+    expect(JSON.stringify(audit)).not.toContain(out.token);
+    expect(JSON.stringify(audit)).not.toContain(me.token);
+
+    // De volta: a sessão nova gira de novo e o papel volta a ser o de dono.
+    const back = await switchTo(b.storeId, { ...me.actor, role: "support" }, out.token, a.storeId);
+    expect(await lookupSession(back.token)).toMatchObject({ storeId: a.storeId, actor: { role: "owner" } });
+    expect(await lookupSession(out.token)).toBeNull();
+  });
+
+  test("loja alheia e loja inexistente: a mesma recusa, sem girar a sessão nem mudar a última loja", async () => {
+    const a = await seedStore("Minha");
+    const other = await seedStore("Alheia");
+    await seedUser(other.storeId, "owner");
+    const me = await personIn([[a.storeId, "owner"]]);
+    const errs = [await failure(switchTo(a.storeId, me.actor, me.token, other.storeId)), await failure(switchTo(a.storeId, me.actor, me.token, randomUUID()))];
+    expect(new Set(errs.map((e) => `${e.code}|${e.message}`)).size).toBe(1);
+    expect(errs[0]!.code).toBe("forbidden");
+    expect(await lookupSession(me.token)).toMatchObject({ storeId: a.storeId });
+    expect(await sessionsOf(me.userId)).toHaveLength(1);
+    const [u] = await t.ownerDb.select({ lastStoreId: users.lastStoreId }).from(users).where(eq(users.id, me.userId));
+    expect(u!.lastStoreId).toBeNull();
+    // As recusas ficam na auditoria da loja atual (sem token).
+    const audits = await auditsOf(a.storeId, "account.switchStore");
+    expect(audits.map((x) => x.ok)).toEqual([false, false]);
+  });
+
+  test("vínculo removido: a troca para aquela loja é recusada", async () => {
+    const a = await seedStore();
+    const b = await seedStore();
+    const me = await personIn([
+      [a.storeId, "owner"],
+      [b.storeId, "traffic"],
+    ]);
+    await t.ownerDb.delete(membership).where(and(eq(membership.userId, me.userId), eq(membership.storeId, b.storeId)));
+    expect((await failure(switchTo(a.storeId, me.actor, me.token, b.storeId))).code).toBe("forbidden");
+    expect(await lookupSession(me.token)).toMatchObject({ storeId: a.storeId });
+  });
+
+  test("só gira a sessão deste navegador: token de outra pessoa, de outra loja ou vazio é recusado", async () => {
+    const a = await seedStore();
+    const b = await seedStore();
+    const me = await personIn([
+      [a.storeId, "owner"],
+      [b.storeId, "owner"],
+    ]);
+    const someone = await personIn([[a.storeId, "admin"]]);
+    const mineInB = await createSession(me.userId, b.storeId);
+    for (const token of [someone.token, mineInB, ""]) {
+      expect((await failure(switchTo(a.storeId, me.actor, token, b.storeId))).code).toBe("forbidden");
+    }
+    expect(await lookupSession(someone.token)).not.toBeNull();
+    expect(await lookupSession(mineInB)).not.toBeNull();
+    expect(await lookupSession(me.token)).not.toBeNull();
+  });
+
+  test("MODE=single: recusada (nada muda no modo de uma loja)", async () => {
+    const a = await seedStore();
+    const b = await seedStore();
+    const me = await personIn([
+      [a.storeId, "owner"],
+      [b.storeId, "owner"],
+    ]);
+    expect((await failure(switchTo(a.storeId, me.actor, me.token, b.storeId, { MODE: "single" }))).code).toBe("forbidden");
+    expect(await lookupSession(me.token)).toMatchObject({ storeId: a.storeId });
+  });
+
+  test("token MCP nunca troca de loja (account.self fica fora do MCP), nem com o papel de dono", async () => {
+    const a = await seedStore();
+    const b = await seedStore();
+    const me = await personIn([
+      [a.storeId, "owner"],
+      [b.storeId, "owner"],
+    ]);
+    const tokenActor: Actor = { kind: "token", tokenId: randomUUID(), role: "owner" };
+    expect(await code(runAction(switchStore, { storeId: a.storeId, actor: tokenActor, origin: "mcp", server: { sessionToken: me.token, env: multi } }, { storeId: b.storeId }))).toBe("forbidden");
+    expect(await lookupSession(me.token)).not.toBeNull();
   });
 });
 

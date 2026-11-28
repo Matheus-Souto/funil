@@ -62,6 +62,33 @@ export function isPanelHost(host: string, opts: { mode: "single" | "multi"; base
   }
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Onde a página do convite atende: a loja do convite e se a página deve ir para o host do painel. */
+export type InviteHost = { store: ResolvedStore; moveToPanel: boolean } | null;
+
+/**
+ * Loja do convite da equipe (`/admin/convite/<token>`) pela requisição. No MODE=multi o painel fica no host do painel
+ * (BASE_URL): lá a loja vem do `?loja=<id>` do link (o host do painel não é loja); sem ele, vale a loja do host (instalação
+ * que passou de `single` mantendo o domínio do checkout como BASE_URL). Num host de loja (links antigos, mandados antes
+ * do painel único), a página vai para o host do painel com `?loja=` (`moveToPanel`). O `loja` vem da URL, mas não dá
+ * acesso a nada: o convite só vale se o hash do token é de um convite pendente DESSA loja, e loja inexistente dá a
+ * mesma resposta de convite inválido. MODE=single: a única loja, como antes.
+ */
+export async function inviteStoreFor(
+  host: string,
+  loja: string | undefined,
+  opts: ResolveOptions & { baseUrl: string } = { mode: env.MODE, platformDomain: env.PLATFORM_DOMAIN, baseUrl: env.BASE_URL },
+): Promise<InviteHost> {
+  const panel = isPanelHost(host, opts);
+  if (panel && loja !== undefined && UUID.test(loja)) {
+    const [row] = await db.select(cols).from(store).where(eq(store.id, loja)).limit(1);
+    return row ? { store: row, moveToPanel: false } : null;
+  }
+  const found = await resolveStore(host, opts);
+  return found ? { store: found, moveToPanel: opts.mode === "multi" && !panel } : null;
+}
+
 const SETUP_LOCK = 7_303_005;
 const email = z.string().max(254).trim().toLowerCase().pipe(z.email());
 const setupInput = z.object({

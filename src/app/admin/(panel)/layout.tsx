@@ -67,7 +67,8 @@ export default async function PanelLayout({ children }: { children: ReactNode })
       : []),
   ];
 
-  // As lojas da conta: "Suas lojas" (só no MODE=multi e só com mais de uma loja) e se a pessoa pode "Sair da loja" (todo
+  // As lojas da conta: "Suas lojas" (só no MODE=multi e só com mais de uma loja; escolher uma troca a loja da sessão, sem
+  // novo login) e se a pessoa pode "Sair da loja" (todo
   // papel, menos a única dona). Se a consulta falhar, o menu aparece sem a lista e sem "Sair da loja": recusa da ação
   // (ActionError) é esperada; qualquer outro erro vai para o log, só com ids e códigos (sem dado pessoal).
   const mine = await runAction(accountStores, { ...panel, origin: "panel" }, {}).then(
@@ -77,7 +78,7 @@ export default async function PanelLayout({ children }: { children: ReactNode })
       return [];
     },
   );
-  const stores = env.MODE === "multi" && mine.length > 1 ? mine.map((x) => ({ name: x.name, url: x.panelUrl, current: x.current })) : [];
+  const stores = env.MODE === "multi" && mine.length > 1 ? mine.map((x) => ({ storeId: x.storeId, name: x.name, current: x.current })) : [];
   const canLeave = mine.find((x) => x.current)?.canLeave ?? false;
 
   return (

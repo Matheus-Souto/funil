@@ -374,11 +374,17 @@ Cada loja fica em `<slug>.PLATFORM_DOMAIN`. Uma loja também pode ter domínio p
 loja.com.br`): o app reconhece o domínio, mas o Caddy só atende os nomes listados no Caddyfile (item 3).
 
 1. No `.env`: `MODE=multi`, `PLATFORM_DOMAIN=plataforma.com.br` e `DOMAIN=app.plataforma.com.br` (o endereço do
-   painel da plataforma; o slug `app` é reservado para isso). O painel abre em dois lugares: no `DOMAIN`, o login
-   entra na primeira loja da pessoa (ordem do nome; as outras ficam em **Suas lojas**), e em `<host da loja>/admin`, o
-   login entra naquela loja. O login vale só no host em que foi feito: trocar de loja por **Suas lojas** abre o
-   endereço da outra loja e pede login lá. Nenhuma loja pode ter slug ou domínio igual ao `DOMAIN` quando ele é
-   subdomínio do `PLATFORM_DOMAIN` (o `store-create` recusa).
+   painel da plataforma; o slug `app` é reservado para isso). O painel fica no `DOMAIN`: a pessoa entra uma vez e o
+   login abre na última loja que ela usou (na primeira vez, ou se ela saiu dessa loja, na primeira pelo nome). As
+   outras lojas dela ficam em **Suas lojas** (ícone de loja no rodapé do menu; no celular, em **Mais**): escolher uma
+   troca a loja ali mesmo, sem novo login, com o papel que a pessoa tem naquela loja. Os links dos convites da equipe
+   também apontam para o `DOMAIN` (`/admin/convite/<código>?loja=<id>`); um convite antigo, com o endereço da loja,
+   leva para o `DOMAIN` ao ser aberto. O endereço de cada loja continua sendo o do comprador (checkout, página do
+   pedido, downloads, descadastro). `<host da loja>/admin` ainda abre o painel só daquela loja, com login próprio (a
+   sessão vale só no host em que foi feita). Nenhuma loja pode ter slug ou domínio igual ao `DOMAIN` quando ele é
+   subdomínio do `PLATFORM_DOMAIN` (o `store-create` recusa). Instalação que passou de `single` mantendo o domínio do
+   checkout como `DOMAIN`: nesse endereço o login continua entrando na loja dele, e as outras lojas ficam em **Suas
+   lojas**.
 2. Crie cada loja pela linha de comando (a senha temporária do dono aparece uma vez só):
 
    ```sh
@@ -949,7 +955,9 @@ em 15 minutos (contando a troca de senha), espere. Rebaixar e trocar entre Atend
 dono" (ou "Sair da loja"). Os tokens MCP que você criou são revogados nesse passo.
 
 **Várias lojas.** No `MODE=multi`, quem está em mais de uma loja vê "Suas lojas" no rodapé do menu (e no "Mais", no
-celular). Cada loja tem a própria sessão: o link abre o painel da outra loja, que pede a senha (a mesma conta).
+celular). Escolher uma loja troca a loja do painel ali mesmo, sem pedir a senha de novo, com o papel que a pessoa tem
+naquela loja; a sessão é renovada na troca (a anterior deixa de valer). O próximo login no painel da plataforma abre na
+última loja escolhida.
 
 **Proxy e CDN: não registre a URL de `/admin/convite/`.** O token do convite vai no caminho da URL, como em `/sair/` e
 `/api/mcp/upload/`: desligue o log de URL para `/admin/convite/` no proxy ou CDN. A página já manda
