@@ -48,6 +48,16 @@ describe("tabStoreScript", () => {
     expect(sent.map((x) => x.header)).toEqual([B, A]);
   });
 
+  test("navegação no navegador sem o script inline (o React não executa <script> inserido): a primeira execução pelo TabStore instala", async () => {
+    const { win, run, sent } = tab();
+    const original = win.fetch;
+    await win.fetch("/admin/api/products/upload");
+    run(B); // o que o efeito do TabStore faz ao montar o layout
+    expect(win.fetch).not.toBe(original);
+    await win.fetch("/admin/api/products/upload");
+    expect(sent.map((x) => x.header)).toEqual([null, B]);
+  });
+
   test("o valor entra como texto JSON, sem fechar o <script>", () => {
     expect(tabStoreScript("</script><script>alert(1)</script>")).not.toContain("</script>");
   });
