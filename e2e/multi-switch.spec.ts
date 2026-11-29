@@ -25,6 +25,8 @@ const MEMBRO = { email: `membro.${stamp}@exemplo.com`, password: "senha-do-membr
 const NAME = { alfa: "Loja Alfa", beta: "Loja Beta", gama: "Loja Gama" } as const;
 type Key = keyof typeof NAME;
 const id = {} as Record<Key, string>;
+/** Link do menu lateral (o mesmo nome existe também nos botões do rodapé). */
+const navLink = (page: Page, name: string) => page.getByRole("navigation", { name: "Navegação do painel" }).getByRole("link", { name });
 const heading = (page: Page, key: Key) => page.getByRole("heading", { name: `Boas-vindas, ${NAME[key]}` });
 
 let multi: MultiApp;
@@ -118,7 +120,7 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
     await firstLogin(tab1, multi.panelOrigin, { email: DONO.email, temporaryPassword: temp.dono, password: DONO.password, storeName: NAME.alfa });
     expect(await sessionStoreOf(ctxD)).toBe(id.alfa);
     // Mutação logo depois da entrada: salva o e-mail de aviso pelo formulário real das configurações (passa por assertTabStore).
-    await tab1.getByRole("link", { name: "Configurações" }).click();
+    await navLink(tab1, "Configurações").click();
     await expect(tab1).toHaveURL(`${multi.panelOrigin}/admin/settings`);
     await tab1.getByRole("textbox", { name: "E-mail para aviso de venda" }).fill("aviso@exemplo.com");
     await Promise.all([
@@ -197,14 +199,14 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
     ]);
 
     // Navegar na aba antiga (clique num item do menu): a aba recarrega inteira na loja da sessão (a beta).
-    await tab1.getByRole("link", { name: "Pedidos" }).click();
+    await navLink(tab1, "Pedidos").click();
     await expect(tab1).toHaveURL(`${multi.panelOrigin}/admin`);
     await expect(heading(tab1, "beta")).toBeVisible();
     await expect(tab1.getByText(`Administrador · ${DONO.email}`)).toBeVisible();
 
     // Histórico: a aba 1 (beta) vai a Pedidos; a aba 2 troca para a alfa; "voltar" na aba 1 não deixa a tela da beta
     // valer: recarrega na loja da sessão (a alfa).
-    await tab1.getByRole("link", { name: "Pedidos" }).click();
+    await navLink(tab1, "Pedidos").click();
     await expect(tab1).toHaveURL(`${multi.panelOrigin}/admin/orders`);
     await switchTo(tab2, "alfa");
     await tab1.goBack();
