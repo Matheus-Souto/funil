@@ -11,7 +11,7 @@ import { rotateAppWebhookSecret, saveAppWebhook, testAppWebhook } from "@/lib/ap
 import { resendAppNotice } from "@/lib/apps/webhook";
 import { changePassword, revokeMemberSessions } from "@/lib/auth/account";
 import { PASSWORD_REFUSALS } from "@/lib/auth/confirm";
-import { assertTabStore, currentSessionToken, destroySession, renewSessionCookie, requirePanelActor, type PanelActor } from "@/lib/auth/session";
+import { assertTabStore, authStartedAt, currentSessionToken, destroySession, renewSessionCookie, requirePanelActor, type PanelActor } from "@/lib/auth/session";
 import { archiveCoupon, createCoupon, updateCoupon } from "@/lib/coupons/actions";
 import { createOffer, setOfferPixel, setOfferProducts, setOfferSlug, updateOffer, updateOfferPrice } from "@/lib/catalog/offers";
 import { saveSmtp, testSmtp } from "@/lib/delivery/mailer";
@@ -97,8 +97,10 @@ export async function changePasswordFormAction(form: FormData): Promise<void> {
   if (next !== formField(form, "confirmPassword")) redirect("/admin/senha?erro=confirmacao");
   let target = "/admin/senha?ok=1";
   try {
+    // Antes de conferir a senha atual: o instante da autenticação da sessão nova.
+    const start = await authStartedAt();
     await runAction(changePassword, { storeId: panel.storeId, actor: panel.actor, origin: "panel" }, { currentPassword: formField(form, "currentPassword"), newPassword: next });
-    await renewSessionCookie(panel);
+    await renewSessionCookie(panel, start);
   } catch (e) {
     if (!(e instanceof ActionError)) throw e;
     target = `/admin/senha?erro=${e.code === "forbidden" ? "atual" : e.code === "rate_limited" ? "limite" : "nova"}`;

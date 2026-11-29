@@ -4,7 +4,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ActionError, runAction } from "@/lib/actions/core";
 import { loginForHost } from "@/lib/auth/login-host";
-import { createSession, destroySession, MAX_EMAIL_LENGTH, MAX_PASSWORD_LENGTH, panelUrl, sessionHostAllowed, setSessionCookie } from "@/lib/auth/session";
+import { authStartedAt, createSession, destroySession, MAX_EMAIL_LENGTH, MAX_PASSWORD_LENGTH, panelUrl, sessionHostAllowed, setSessionCookie } from "@/lib/auth/session";
 import { clientIpFrom } from "@/lib/client-ip";
 import { env } from "@/lib/env";
 import { inviteStoreFor, setupFirstRun } from "@/lib/stores";
@@ -39,6 +39,7 @@ export async function setupAction(form: FormData): Promise<void> {
   }
   let target = "/admin";
   try {
+    const start = await authStartedAt();
     const { storeId, userId } = await setupFirstRun({
       storeName: field(form, "storeName"),
       name: field(form, "name"),
@@ -46,7 +47,7 @@ export async function setupAction(form: FormData): Promise<void> {
       password: field(form, "password"),
       setupToken: field(form, "setupToken"),
     });
-    await setSessionCookie(await createSession(userId, storeId));
+    await setSessionCookie(await createSession(userId, storeId, start));
   } catch (e) {
     if (!(e instanceof ActionError)) throw e;
     target = e.code === "invalid_input" ? "/admin/setup?erro=dados" : e.code === "forbidden" ? "/admin/setup?erro=codigo" : "/admin/login";
@@ -89,6 +90,8 @@ export async function acceptInviteAction(_prev: AcceptState, form: FormData): Pr
   // nem nenhum cookie emitido aqui.
   if (where?.moveToPanel) redirect(inviteAcceptUrl({ id: where.store.id, domain: null, slug: where.store.slug }, token));
   let out: { userId: string; storeId: string };
+  // Antes de conferir a senha (no `prepare` do aceite): o instante da autenticação da sessão nova.
+  const start = await authStartedAt();
   try {
     out = await runAction(
       acceptInvite,
@@ -105,6 +108,6 @@ export async function acceptInviteAction(_prev: AcceptState, form: FormData): Pr
     return { error: ACCEPT_ERROR[e.code] ?? ACCEPT_FAILED, ...(mode === "existing" ? { hasAccount: true } : keep) };
   }
   await destroySession();
-  await setSessionCookie(await createSession(out.userId, out.storeId));
+  await setSessionCookie(await createSession(out.userId, out.storeId, start));
   redirect("/admin");
 }

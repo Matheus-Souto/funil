@@ -4,7 +4,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { ActionError, runAction } from "@/lib/actions/core";
 import { ackAlert, alertSeller, listAlerts, listDeliveryFailures } from "@/lib/alerts";
 import { hashPassword } from "@/lib/auth/password";
-import { createSession, lookupSession, SESSION_COOKIE } from "@/lib/auth/session";
+import { authStartedAt, createSession, lookupSession, SESSION_COOKIE } from "@/lib/auth/session";
 import { PANEL_STORE_HEADER, STALE_TAB_MESSAGE, TAB_STORE_FIELD } from "@/lib/auth/tab-store";
 import { connectionsStatus } from "@/lib/connections";
 import { sha256 } from "@/lib/crypto";
@@ -817,7 +817,7 @@ describe("Equipe e convites: server actions", () => {
   async function member(storeId: string, role: "owner" | "admin" | "support" | "traffic", login = true) {
     const [u] = await t.ownerDb.insert(users).values({ email: newEmail(), name: `Pessoa ${role}`, passwordHash: "x" }).returning({ id: users.id });
     await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role });
-    const token = await createSession(u!.id, storeId);
+    const token = await createSession(u!.id, storeId, await authStartedAt());
     if (login) jar.set(SESSION_COOKIE, token);
     return { userId: u!.id, token };
   }
@@ -944,7 +944,7 @@ describe("Equipe e convites: server actions", () => {
     const me = await member(a.storeId, "owner");
     await t.ownerDb.insert(membership).values({ userId: me.userId, storeId: b.storeId, role: "owner" });
     // A outra aba trocou para B: o cookie (um só por navegador) agora é da sessão de B; esta aba foi renderizada em A.
-    jar.set(SESSION_COOKIE, await createSession(me.userId, b.storeId));
+    jar.set(SESSION_COOKIE, await createSession(me.userId, b.storeId, await authStartedAt()));
     tabStore = a.storeId;
     const pix = { key: "pix@loja-a.com.br", name: "Loja A", city: "Sao Paulo" };
     const settings = { storeName: "Nome errado" };
@@ -988,7 +988,7 @@ describe("Equipe e convites: server actions", () => {
       { userId: u!.id, storeId: a.storeId, role: "owner" },
       { userId: u!.id, storeId: b.storeId, role: "owner" },
     ]);
-    const token = await createSession(u!.id, b.storeId);
+    const token = await createSession(u!.id, b.storeId, await authStartedAt());
     jar.set(SESSION_COOKIE, token);
     const hashOf = async () => (await t.ownerDb.select({ h: users.passwordHash }).from(users).where(eq(users.id, u!.id)))[0]!.h;
     const before = await hashOf();
@@ -1020,7 +1020,7 @@ describe("Equipe e convites: server actions", () => {
       .values({ email: newEmail(), name: "Nova", passwordHash: await hashPassword(TEMP), mustChangePassword: true })
       .returning({ id: users.id });
     await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role: "owner" });
-    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
+    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId, await authStartedAt()));
     const f = new FormData();
     f.set("currentPassword", TEMP);
     f.set("newPassword", "senha-definitiva-123");
@@ -1132,7 +1132,7 @@ async function ownerLoggedIn() {
   const { storeId } = await seedStore("Loja do app");
   const [u] = await t.ownerDb.insert(users).values({ email: `dono-${randomBytes(4).toString("hex")}@example.com`, name: "Dona", passwordHash: "x" }).returning({ id: users.id });
   await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role: "owner" });
-  jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
+  jar.set(SESSION_COOKIE, await createSession(u!.id, storeId, await authStartedAt()));
   return { storeId, userId: u!.id };
 }
 

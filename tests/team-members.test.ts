@@ -7,7 +7,7 @@ import { ActionError, runAction, type Actor } from "@/lib/actions/core";
 import type { Role } from "@/lib/actions/permissions";
 import { listTeam, revokeMemberSessions } from "@/lib/auth/account";
 import { hashPassword } from "@/lib/auth/password";
-import { createSession, deleteSession, lookupSession } from "@/lib/auth/session";
+import { authStartedAt, createSession, deleteSession, lookupSession } from "@/lib/auth/session";
 import { sha256 } from "@/lib/crypto";
 import { approvalRequest, auditLog, mcpToken, membership, session, store, teamInvite, users } from "@/lib/db/schema";
 import { createMcpToken, revokeMcpToken } from "@/lib/mcp/tokens";
@@ -244,7 +244,7 @@ describe("team.changeRole", () => {
     const { storeId } = await seedStore();
     const owner = await seedUser(storeId, "owner");
     const sup = await seedUser(storeId, "support");
-    const cookie = await createSession(sup.userId, storeId);
+    const cookie = await createSession(sup.userId, storeId, await authStartedAt());
     await runAction(changeRole, panel(storeId, owner.actor), { userId: sup.userId, role: "traffic" });
     expect(await sessionsOf(sup.userId)).toHaveLength(1);
     expect((await lookupSession(cookie))?.actor).toEqual({ kind: "user", userId: sup.userId, role: "traffic" });
@@ -292,9 +292,9 @@ describe("team.remove", () => {
     const owner = await seedUser(storeId, "owner");
     const adm = await seedUser(storeId, "admin");
     await t.ownerDb.insert(membership).values({ userId: adm.userId, storeId: other.storeId, role: "support" });
-    const here1 = await createSession(adm.userId, storeId);
-    await createSession(adm.userId, storeId);
-    const there = await createSession(adm.userId, other.storeId);
+    const here1 = await createSession(adm.userId, storeId, await authStartedAt());
+    await createSession(adm.userId, storeId, await authStartedAt());
+    const there = await createSession(adm.userId, other.storeId, await authStartedAt());
 
     expect(await runAction(removeMember, panel(storeId, owner.actor), { userId: adm.userId })).toEqual({ sessionsEnded: 2, tokensRevoked: 0 });
     expect(await roleOf(storeId, adm.userId)).toBeNull();
@@ -336,8 +336,8 @@ describe("team.leave", () => {
     await seedUser(storeId, "owner");
     const sup = await seedUser(storeId, "support");
     await t.ownerDb.insert(membership).values({ userId: sup.userId, storeId: other.storeId, role: "admin" });
-    const here = await createSession(sup.userId, storeId);
-    const there = await createSession(sup.userId, other.storeId);
+    const here = await createSession(sup.userId, storeId, await authStartedAt());
+    const there = await createSession(sup.userId, other.storeId, await authStartedAt());
 
     expect(await runAction(leaveStore, panel(storeId, sup.actor), {})).toEqual({ sessionsEnded: 1, tokensRevoked: 0 });
     expect(await roleOf(storeId, sup.userId)).toBeNull();
@@ -429,7 +429,7 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
   async function personIn(stores: Array<[string, MemberRole]>) {
     const me = await seedUser(stores[0]![0], stores[0]![1]);
     for (const [storeId, role] of stores.slice(1)) await t.ownerDb.insert(membership).values({ userId: me.userId, storeId, role });
-    const token = await createSession(me.userId, stores[0]![0]);
+    const token = await createSession(me.userId, stores[0]![0], await authStartedAt());
     return { ...me, token };
   }
   const switchTo = (from: string, actor: Actor, sessionToken: string, storeId: string, opts: { host?: string; env?: SwitchEnv } = {}) =>
@@ -485,7 +485,7 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
 
   test("Sair depois da troca apaga a sessão (uma linha só)", async () => {
     const { a, b, me } = await twoStores();
-    const other = await createSession(me.userId, a); // outro aparelho: continua
+    const other = await createSession(me.userId, a, await authStartedAt()); // outro aparelho: continua
     await switchTo(a, me.actor, me.token, b);
     await deleteSession(me.token);
     expect(await lookupSession(me.token)).toBeNull();
@@ -607,7 +607,7 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
   test("Encerrar sessões em A com o aparelho em B: continua em B, mas não volta para A sem novo login; o aparelho em A cai", async () => {
     const { a, b, me } = await twoStores("support", "support");
     const ownerA = await seedUser(a, "owner");
-    const inB = await createSession(me.userId, b); // aparelho que está no painel em B
+    const inB = await createSession(me.userId, b, await authStartedAt()); // aparelho que está no painel em B
     // `me.token` é o aparelho em A.
     expect(await runAction(revokeMemberSessions, panel(a, ownerA.actor), { userId: me.userId })).toEqual({ revoked: 1 });
     expect(await lookupSession(me.token)).toBeNull();
@@ -615,7 +615,7 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
     expect((await failure(switchTo(b, { ...me.actor, role: "support" }, inB, a))).code).toBe("forbidden");
     expect(await lookupSession(inB)).toMatchObject({ storeId: b });
     // Sessão autenticada depois do encerramento (novo login) entra em A pela troca.
-    const fresh = await createSession(me.userId, b);
+    const fresh = await createSession(me.userId, b, await authStartedAt());
     await switchTo(b, { ...me.actor, role: "support" }, fresh, a);
     expect(await lookupSession(fresh)).toMatchObject({ storeId: a });
   });
@@ -639,7 +639,7 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
     await waitUntil(async () => revoked || (await lockWaiters("advisory")) > 0);
     expect(revoked).toBe(false);
     // Login nesse intervalo, numa loja de B: `created_at` posterior ao início da transação do encerramento.
-    const inB = await createSession(me.userId, b);
+    const inB = await createSession(me.userId, b, await authStartedAt());
     release();
     await holder;
     await revoke;
@@ -675,10 +675,10 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
     const { a, b, me } = await twoStores("support", "support");
     const ownerA = await seedUser(a, "owner");
     await runAction(revokeMemberSessions, panel(a, ownerA.actor), { userId: me.userId });
-    const after = await createSession(me.userId, b);
+    const after = await createSession(me.userId, b, await authStartedAt());
     await switchTo(b, { ...me.actor, role: "support" }, after, a);
     expect(await lookupSession(after)).toMatchObject({ storeId: a });
-    const direct = await createSession(me.userId, a);
+    const direct = await createSession(me.userId, a, await authStartedAt());
     expect(await lookupSession(direct)).toMatchObject({ storeId: a });
   });
 
@@ -693,7 +693,7 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
   test("só a sessão deste navegador: token de outra pessoa, de outra loja ou vazio é recusado", async () => {
     const { a, b, me } = await twoStores("owner", "owner");
     const someone = await personIn([[a, "admin"]]);
-    const mineInB = await createSession(me.userId, b);
+    const mineInB = await createSession(me.userId, b, await authStartedAt());
     for (const token of [someone.token, mineInB, ""]) expect((await failure(switchTo(a, me.actor, token, b))).code).toBe("forbidden");
     expect(await lookupSession(someone.token)).toMatchObject({ storeId: a });
     expect(await lookupSession(mineInB)).toMatchObject({ storeId: b });
@@ -792,7 +792,7 @@ describe("papel relido sob o lock nas outras mutações de equipe", () => {
     const a = await seedUser(storeId, "owner");
     const b = await seedUser(storeId, "owner");
     const sup = await seedUser(storeId, "support");
-    await createSession(sup.userId, storeId);
+    await createSession(sup.userId, storeId, await authStartedAt());
     const tok = await tokenOf(storeId, b.userId);
     await runAction(changeRole, panel(storeId, a.actor), { userId: a.userId, role: "admin" });
     expect(await code(runAction(revokeMemberSessions, panel(storeId, a.actor), { userId: sup.userId }))).toBe("forbidden");

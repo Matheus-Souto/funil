@@ -31,16 +31,40 @@ export type PanelActor = {
 /** Tela de troca de senha (fora do grupo do painel, para a troca obrigatória não entrar em laço). */
 export const CHANGE_PASSWORD_PATH = "/admin/senha";
 
-/** Cria a sessão (guarda só sha256 do token) e devolve o token para o cookie. */
-export async function createSession(userId: string, storeId: string): Promise<string> {
+/**
+ * Instante em que a autenticação começou, pelo relógio do Postgres (`clock_timestamp()`, em texto: o `Date` do JS
+ * perderia os microssegundos). Quem cria sessão o lê ANTES de conferir as credenciais e o grava em `session.created_at`
+ * (`createSession`): o corte de "Encerrar sessões" (`membership.sessions_revoked_at`, também `clock_timestamp()`)
+ * compara com ele, então uma autenticação que começou antes da revogação fica recusada naquela loja mesmo que a sessão
+ * seja gravada depois.
+ */
+export type AuthStart = string & { readonly __authStart: unique symbol };
+
+export async function authStartedAt(): Promise<AuthStart> {
+  const rows = await db.execute<{ t: string }>(sql`select clock_timestamp()::text as t`);
+  return rows[0]!.t as AuthStart;
+}
+
+/**
+ * Cria a sessão (guarda só sha256 do token) e devolve o token para o cookie. `authStart` (obrigatório, de
+ * `authStartedAt()` lido antes de conferir as credenciais) vira o `created_at`: é o instante da autenticação.
+ */
+export async function createSession(userId: string, storeId: string, authStart: AuthStart): Promise<string> {
   const token = randomToken(32);
   await db.insert(session).values({
     idHash: sha256(token),
     userId,
     storeId,
+    createdAt: sql`${authStart}::timestamptz`,
     expiresAt: sql`now() + make_interval(days => ${SESSION_DAYS})`,
   });
   return token;
+}
+
+/** Só para testes: roda entre conferir as credenciais e criar a sessão do login (para provar a corrida com a revogação). */
+let loginPause: (() => Promise<void>) | null = null;
+export function setLoginPauseForTests(fn: (() => Promise<void>) | null): void {
+  loginPause = fn;
 }
 
 /**
@@ -129,6 +153,7 @@ export async function clearLoginAttempts(email: string): Promise<void> {
  */
 export async function login(input: { email: string; password: string; storeId: string }): Promise<string> {
   if (tooLong(input.email, input.password)) throw bad();
+  const start = await authStartedAt();
   const cred = await verifyCredentials(input.email, input.password);
   const [member] = cred
     ? await db
@@ -140,7 +165,8 @@ export async function login(input: { email: string; password: string; storeId: s
 
   if (!cred || !member) throw bad();
   await clearLoginAttempts(input.email);
-  return createSession(cred.userId, input.storeId);
+  if (loginPause) await loginPause();
+  return createSession(cred.userId, input.storeId, start);
 }
 
 /**
@@ -152,6 +178,7 @@ export async function login(input: { email: string; password: string; storeId: s
  */
 export async function loginOnPanelHost(input: { email: string; password: string }): Promise<string> {
   if (tooLong(input.email, input.password)) throw bad();
+  const start = await authStartedAt();
   const cred = await verifyCredentials(input.email, input.password);
   const [member] = cred
     ? await db
@@ -167,7 +194,8 @@ export async function loginOnPanelHost(input: { email: string; password: string 
     : [];
   if (!cred || !member) throw bad();
   await clearLoginAttempts(input.email);
-  return createSession(cred.userId, member.storeId);
+  if (loginPause) await loginPause();
+  return createSession(cred.userId, member.storeId, start);
 }
 
 /** Atributos do cookie de sessão: os mesmos na emissão e na expiração (`__Host-`: Secure, Path=/ e sem Domain). */
@@ -247,9 +275,12 @@ export async function requirePanelActor(opts: { allowPasswordChange?: boolean; c
 /** Fora do grupo (panel): recarrega a aba inteira na loja da sessão. */
 export const OTHER_STORE_PATH = "/admin/outra-loja";
 
-/** Depois de trocar a senha (todas as sessões do usuário foram apagadas): sessão nova só para este navegador. */
-export async function renewSessionCookie(panel: PanelActor): Promise<void> {
-  await setSessionCookie(await createSession(panel.actor.userId, panel.storeId));
+/**
+ * Depois de trocar a senha (todas as sessões do usuário foram apagadas): sessão nova só para este navegador. `authStart`:
+ * lido antes de conferir a senha atual.
+ */
+export async function renewSessionCookie(panel: PanelActor, authStart: AuthStart): Promise<void> {
+  await setSessionCookie(await createSession(panel.actor.userId, panel.storeId, authStart));
 }
 
 /**

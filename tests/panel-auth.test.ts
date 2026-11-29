@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { hashPassword } from "@/lib/auth/password";
-import { createSession, SESSION_COOKIE } from "@/lib/auth/session";
+import { authStartedAt, createSession, SESSION_COOKIE } from "@/lib/auth/session";
 import { PANEL_STORE_HEADER, STALE_TAB_MESSAGE, TAB_STORE_FIELD } from "@/lib/auth/tab-store";
 import { eq } from "drizzle-orm";
 import { sha256 } from "@/lib/crypto";
@@ -65,7 +65,7 @@ describe("requirePanelActor", () => {
       .values({ email: "painel@exemplo.com", name: "P", passwordHash: await hashPassword("senha-correta-123") })
       .returning({ id: users.id });
     await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role: "admin" });
-    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
+    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId, await authStartedAt()));
     expect(await requirePanelActor()).toEqual({ storeId, actor: { kind: "user", userId: u!.id, role: "admin" }, mustChangePassword: false });
   });
 
@@ -80,7 +80,7 @@ describe("requirePanelActor", () => {
       { userId: u!.id, storeId: a.storeId, role: "owner" },
       { userId: u!.id, storeId: b.storeId, role: "owner" },
     ]);
-    jar.set(SESSION_COOKIE, await createSession(u!.id, b.storeId));
+    jar.set(SESSION_COOKIE, await createSession(u!.id, b.storeId, await authStartedAt()));
     // Primeira carga da página (documento, sem o cabeçalho) e aba da loja da sessão: abrem normalmente.
     expect(await requirePanelActor()).toMatchObject({ storeId: b.storeId });
     reqHeaders = new Headers({ [PANEL_STORE_HEADER]: b.storeId });
@@ -106,7 +106,7 @@ describe("requirePanelActor", () => {
       { userId: u!.id, storeId: a.storeId, role: "owner" },
       { userId: u!.id, storeId: b.storeId, role: "owner" },
     ]);
-    const token = await createSession(u!.id, a.storeId);
+    const token = await createSession(u!.id, a.storeId, await authStartedAt());
     jar.set(SESSION_COOKIE, token);
     // O papel da renderização RSC (onde o `cache` do React memoriza): uma leitura só por escopo.
     const renderScope = <T,>(read: () => Promise<T>) => {
@@ -150,7 +150,7 @@ describe("requirePanelActor", () => {
       .values({ email: "temporaria@exemplo.com", name: "T", passwordHash: await hashPassword("senha-correta-123"), mustChangePassword: true })
       .returning({ id: users.id });
     await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role: "owner" });
-    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
+    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId, await authStartedAt()));
     expect(await redirectTarget(() => requirePanelActor())).toBe("/admin/senha");
     expect(await requirePanelActor({ allowPasswordChange: true })).toMatchObject({ storeId, mustChangePassword: true });
     // Sair continua possível com a senha temporária.
@@ -227,7 +227,7 @@ describe("rotas do painel com sessão", () => {
       .values({ email: `${role}.${crypto.randomUUID()}@exemplo.com`, name: role, passwordHash: await hashPassword("senha-correta-123") })
       .returning({ id: users.id });
     await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role });
-    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
+    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId, await authStartedAt()));
   }
 
   test("GET /admin/api/products/<id>/file: dono baixa como anexo (pdf, nosniff, no-store); support e tráfego recebem 403; produto de outra loja 404", async () => {
@@ -326,7 +326,7 @@ describe("Equipe e convites: páginas", () => {
       .values({ email: `${role}.${crypto.randomUUID()}@exemplo.com`, name: role, passwordHash: await hashPassword("senha-correta-123") })
       .returning({ id: users.id });
     await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role });
-    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
+    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId, await authStartedAt()));
   }
   const props = { params: Promise.resolve({}), searchParams: Promise.resolve({}) };
 

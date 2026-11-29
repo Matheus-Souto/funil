@@ -5,7 +5,7 @@ import { and, eq } from "drizzle-orm";
 import { ActionError, runAction, type Actor } from "@/lib/actions/core";
 import { changePassword, listTeam, revokeMemberSessions } from "@/lib/auth/account";
 import { hashPassword, verifyPassword } from "@/lib/auth/password";
-import { createSession, lookupSession } from "@/lib/auth/session";
+import { authStartedAt, createSession, lookupSession } from "@/lib/auth/session";
 import { auditLog, membership, session, users } from "@/lib/db/schema";
 import { createStoreWithOwner } from "@/lib/stores";
 import { HEAVY_TEST_MS, createTestDb, seedStore, type TestDb } from "./db";
@@ -41,8 +41,8 @@ describe("account.changePassword", () => {
     const other = await seedStore("Outra");
     const u = await seedUser(storeId, "support", true);
     await t.ownerDb.insert(membership).values({ userId: u.userId, storeId: other.storeId, role: "admin" });
-    await createSession(u.userId, storeId);
-    await createSession(u.userId, other.storeId);
+    await createSession(u.userId, storeId, await authStartedAt());
+    await createSession(u.userId, other.storeId, await authStartedAt());
     const call = { storeId, actor: u.actor, origin: "panel" as const };
 
     expect(await code(runAction(changePassword, call, { currentPassword: "senha-errada-123", newPassword: "senha-nova-4567" }))).toBe("forbidden");
@@ -95,7 +95,7 @@ describe("senha temporária: troca obrigatória", () => {
   test("store:create marca o dono novo; a sessão diz que precisa trocar; usuário existente vinculado não muda", async () => {
     const r = await createStoreWithOwner({ name: "Nova", slug: `nova-${++n}`, ownerEmail: `temp${n}@exemplo.com` });
     expect((await userRow(r.userId)).mustChangePassword).toBe(true);
-    const token = await createSession(r.userId, r.storeId);
+    const token = await createSession(r.userId, r.storeId, await authStartedAt());
     expect(await lookupSession(token)).toMatchObject({ storeId: r.storeId, mustChangePassword: true });
     const { storeId } = await seedStore();
     const existing = await seedUser(storeId);
@@ -112,9 +112,9 @@ describe("equipe: listar e encerrar sessões de um membro (dono)", () => {
     const owner = await seedUser(storeId, "owner");
     const member = await seedUser(storeId, "traffic");
     await t.ownerDb.insert(membership).values({ userId: member.userId, storeId: other.storeId, role: "admin" });
-    await createSession(member.userId, storeId);
-    await createSession(member.userId, storeId);
-    await createSession(member.userId, other.storeId);
+    await createSession(member.userId, storeId, await authStartedAt());
+    await createSession(member.userId, storeId, await authStartedAt());
+    await createSession(member.userId, other.storeId, await authStartedAt());
     const call = { storeId, actor: owner.actor, origin: "panel" as const };
 
     const team = (await runAction(listTeam, call, {})).members;
@@ -148,7 +148,7 @@ describe("equipe: listar e encerrar sessões de um membro (dono)", () => {
     const { storeId } = await seedStore();
     const a = await seedUser(storeId, "owner");
     const b = await seedUser(storeId, "owner");
-    await createSession(b.userId, storeId);
+    await createSession(b.userId, storeId, await authStartedAt());
     const e = await runAction(revokeMemberSessions, { storeId, actor: a.actor, origin: "panel" as const }, { userId: b.userId }).then(
       () => null,
       (x: unknown) => x,
