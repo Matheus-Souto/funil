@@ -27,6 +27,8 @@ type Key = keyof typeof NAME;
 const id = {} as Record<Key, string>;
 /** Link do menu lateral (o mesmo nome existe também nos botões do rodapé). */
 const navLink = (page: Page, name: string) => page.getByRole("navigation", { name: "Navegação do painel" }).getByRole("link", { name });
+/** Papel mostrado no rodapé do menu lateral (nome, papel e e-mail ficam em elementos separados). */
+const roleLabel = (page: Page, label: string) => page.getByRole("complementary", { name: "Menu do painel" }).getByText(label, { exact: true });
 const heading = (page: Page, key: Key) => page.getByRole("heading", { name: `Boas-vindas, ${NAME[key]}` });
 
 let multi: MultiApp;
@@ -138,13 +140,13 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
   test("login abre a última loja usada; 'Suas lojas' troca sem novo login e o papel acompanha a loja", async ({ browser }) => {
     await tab1.goto(`${multi.panelOrigin}/admin`);
     await expect(heading(tab1, "alfa")).toBeVisible();
-    await expect(tab1.getByText(`Você é dono · ${DONO.email}`)).toBeVisible();
+    await expect(roleLabel(tab1, "Você é dono")).toBeVisible();
     const before = (await ctxD.cookies()).find((c) => c.name === SESSION_COOKIE)!.value;
     const audits = (await db((sql) => sql`select count(*)::int as n from audit_log where action = 'account.switchStore'`))[0]!.n;
 
     await switchTo(tab1, "beta");
     // Papel certo: administrador na beta (só o dono altera os dados da loja); a loja anterior era de dono.
-    await expect(tab1.getByText(`Administrador · ${DONO.email}`)).toBeVisible();
+    await expect(roleLabel(tab1, "Administrador")).toBeVisible();
     await tab1.goto(`${multi.panelOrigin}/admin/settings`);
     await expect(tab1.getByText("Só o dono da loja altera estes dados.")).toBeVisible();
 
@@ -167,7 +169,7 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
 
     // Volta para a alfa pelo menu: papel de dono de novo, e a última loja usada acompanha.
     await switchTo(tab1, "alfa");
-    await expect(tab1.getByText(`Você é dono · ${DONO.email}`)).toBeVisible();
+    await expect(roleLabel(tab1, "Você é dono")).toBeVisible();
     expect(await sessionStoreOf(ctxD)).toBe(id.alfa);
     expect(await db((sql) => sql`select last_store_id from users where email = ${DONO.email}`)).toEqual([{ last_store_id: id.alfa }]);
     // A sessão do outro navegador não foi tocada pela troca deste.
@@ -202,7 +204,7 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
     await navLink(tab1, "Pedidos").click();
     await expect(tab1).toHaveURL(`${multi.panelOrigin}/admin`);
     await expect(heading(tab1, "beta")).toBeVisible();
-    await expect(tab1.getByText(`Administrador · ${DONO.email}`)).toBeVisible();
+    await expect(roleLabel(tab1, "Administrador")).toBeVisible();
 
     // Histórico: a aba 1 (beta) vai a Pedidos; a aba 2 troca para a alfa; "voltar" na aba 1 não deixa a tela da beta
     // valer: recarrega na loja da sessão (a alfa).
