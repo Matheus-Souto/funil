@@ -102,6 +102,29 @@ test.describe("várias lojas (MODE=multi)", () => {
     await expect(intruder.getByText(STORES.beta.name)).toHaveCount(0);
     await intruder.close();
 
+    // Credenciais VÁLIDAS da alfa no login do host da beta, num navegador limpo. Vale nos dois estados da rota, escolhido
+    // pela URL final do goto: enquanto a beta serve o formulário, recusa genérica e nenhum cookie de sessão emitido;
+    // quando /admin do host da loja redirecionar ao painel central, o login abre a alfa (nunca a beta).
+    const crossStore = await browser.newPage({ viewport: DESKTOP });
+    const betaLogin = `${multi.storeOrigin("beta")}/admin/login`;
+    await crossStore.goto(betaLogin);
+    const landed = new URL(crossStore.url()).origin;
+    expect([multi.storeOrigin("beta"), multi.panelOrigin], `login da beta abriu em ${crossStore.url()}`).toContain(landed);
+    await crossStore.getByLabel("E-mail").fill(STORES.alfa.email);
+    await crossStore.getByLabel("Senha").fill(STORES.alfa.password);
+    await submitPasswordForm(crossStore, "Entrar", "/admin/login");
+    if (landed === multi.storeOrigin("beta")) {
+      await expect(crossStore.getByText("E-mail ou senha inválidos.")).toBeVisible();
+      expect(new URL(crossStore.url()).origin).toBe(multi.storeOrigin("beta"));
+      expect(new URL(crossStore.url()).pathname).toBe("/admin/login");
+      expect((await crossStore.context().cookies()).filter((c) => c.name === SESSION_COOKIE)).toEqual([]);
+    } else {
+      await expect(crossStore).toHaveURL(`${multi.panelOrigin}/admin`);
+      await expect(crossStore.getByRole("heading", { name: `Boas-vindas, ${STORES.alfa.name}` })).toBeVisible();
+      await expect(crossStore.getByText(STORES.beta.name)).toHaveCount(0);
+    }
+    await crossStore.close();
+
     // Cada sessão abre a própria loja no mesmo host do painel.
     for (const key of ["alfa", "beta"] as const) {
       await owner[key].goto(`${multi.panelOrigin}/admin`);
