@@ -16,7 +16,8 @@ import { DESKTOP, firstLogin, panelFetch, submitPasswordForm } from "./support/p
 const SESSION_COOKIE = "__Host-funil_session";
 /** Mensagem da recusa de uma aba que ficou para trás (src/lib/auth/tab-store.ts). */
 const STALE = "Você trocou de loja em outra aba. Recarregue a página.";
-const UNAVAILABLE = "Esta loja não está disponível para você";
+/** Recusa da troca de loja mostrada no menu (switchStoreAction): a mensagem da ação não vai para a tela. */
+const UNAVAILABLE = "Não foi possível abrir esta loja. Atualize a página e tente de novo.";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 const stamp = Date.now();
@@ -209,13 +210,16 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
     await expect(heading(tab1, "beta")).toBeVisible();
     await expect(roleLabel(tab1, "Administrador")).toBeVisible();
 
-    // Histórico: a aba 1 (beta) vai a Pedidos; a aba 2 troca para a alfa; "voltar" na aba 1 não deixa a tela da beta
-    // valer: recarrega na loja da sessão (a alfa).
+    // Histórico: a aba 1 (beta) vai a Pedidos; a aba 2 troca para a alfa; "voltar" na aba 1 restaura a tela da beta do cache de
+    // navegação do Next (sem pedir nada ao servidor): é uma tela velha, e a primeira navegação a partir dela é recusada pelo
+    // cabeçalho da loja da tela (beta ≠ alfa da sessão) e recarrega a aba inteira na loja da sessão.
     await navLink(tab1, "Pedidos").click();
     await expect(tab1).toHaveURL(`${multi.panelOrigin}/admin/orders`);
     await switchTo(tab2, "alfa");
     await tab1.goBack();
     await expect(tab1).toHaveURL(`${multi.panelOrigin}/admin`);
+    await expect(heading(tab1, "beta")).toBeVisible();
+    await navLink(tab1, "Pedidos").click();
     await expect(heading(tab1, "alfa")).toBeVisible();
     expect(await sessionStoreOf(ctxD)).toBe(id.alfa);
     await tab2.close();
@@ -312,13 +316,12 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
     });
     await page.getByRole("button", { name: "Criar conta e aceitar" }).click();
     const post = await captured;
-    expect(post.headers["next-action"], "cabeçalho da server action").toBeTruthy();
     const replay = await multi.hostRequest("alfa.localhost", invitePath, {
       method: "POST",
       headers: {
         "content-type": post.headers["content-type"]!,
-        "next-action": post.headers["next-action"]!,
-        accept: post.headers.accept ?? "text/x-component",
+        // Formulário já hidratado: server action por fetch (cabeçalho `next-action`); antes disso, POST nativo (o corpo leva o id).
+        ...(post.headers["next-action"] ? { "next-action": post.headers["next-action"], accept: post.headers.accept ?? "text/x-component" } : {}),
         origin: multi.storeOrigin("alfa"),
         ...(post.headers["next-router-state-tree"] ? { "next-router-state-tree": post.headers["next-router-state-tree"] } : {}),
       },
