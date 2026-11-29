@@ -1,5 +1,6 @@
-// Várias lojas (MODE=multi) numa instalação só: cada loja no seu host (<slug>.PLATFORM_DOMAIN ou domínio próprio), com
-// isolamento total no painel (pedidos, ofertas, produtos, compradores), no checkout e por URL direta.
+// Várias lojas (MODE=multi) numa instalação só: o checkout de cada loja no seu host (<slug>.PLATFORM_DOMAIN ou domínio
+// próprio) e o painel num host só, o do painel da plataforma (BASE_URL), com isolamento total entre as lojas no painel
+// (pedidos, ofertas, produtos, compradores), no checkout e por URL direta.
 // A instância multi é própria deste arquivo (e2e/support/multi-app.ts): o app do smoke segue em MODE=single.
 import { test, expect, type Page } from "@playwright/test";
 import postgres from "postgres";
@@ -39,6 +40,8 @@ const STORES: Record<Key, { name: string; slug: string; email: string; password:
   },
 };
 const OTHER: Record<Key, Key> = { alfa: "beta", beta: "alfa" };
+/** Cookie de sessão do painel (src/lib/auth/session.ts). */
+const SESSION_COOKIE = "__Host-funil_session";
 /** Mesmo endereço de oferta nas duas lojas: o slug é único por loja, não na instalação. */
 const SHARED_SLUG = "mesmo-endereco";
 
@@ -66,12 +69,12 @@ test.describe("várias lojas (MODE=multi)", () => {
     }
   });
 
-  test("store:create cria as lojas; cada dono troca a senha temporária no host da sua loja e não entra na outra", async ({ browser }) => {
+  test("store:create cria as lojas; cada dono troca a senha temporária no painel único e só entra na própria loja", async ({ browser }) => {
     for (const key of ["alfa", "beta"] as const) {
       const s = STORES[key];
       const created = await multi.createStore({ name: s.name, slug: s.slug, ownerEmail: s.email });
       owner[key] = await browser.newPage({ viewport: DESKTOP, reducedMotion: "reduce" });
-      await firstLogin(owner[key], multi.storeOrigin(s.slug), { email: s.email, temporaryPassword: created.temporaryPassword, password: s.password, storeName: s.name });
+      await firstLogin(owner[key], multi.panelOrigin, { email: s.email, temporaryPassword: created.temporaryPassword, password: s.password, storeName: s.name });
     }
     // Slug repetido e slug reservado (o serviço de cartão vive em pagar.<domínio>) são recusados.
     const dup = await multi.cli("store:create", ["--name", "Outra", "--slug", "alfa", "--owner-email", `outro.${stamp}@exemplo.com`]);
@@ -81,20 +84,71 @@ test.describe("várias lojas (MODE=multi)", () => {
     expect(reserved.code).toBe(1);
     expect(reserved.stderr).toContain("slug reservado");
 
-    // O dono da alfa não tem vínculo com a beta: o login no host da beta falha com o erro genérico.
+    // Credenciais de uma loja não dão acesso à outra pelo painel único: o e-mail do dono da alfa com a senha do dono da
+    // beta falha com o erro genérico, e as credenciais da alfa abrem a alfa (a pessoa só tem vínculo com ela), sem nada
+    // da beta.
     const intruder = await browser.newPage({ viewport: DESKTOP });
-    await intruder.goto(`${multi.storeOrigin("beta")}/admin/login`);
+    await intruder.goto(`${multi.panelOrigin}/admin/login`);
+    await intruder.getByLabel("E-mail").fill(STORES.alfa.email);
+    await intruder.getByLabel("Senha").fill(STORES.beta.password);
+    await submitPasswordForm(intruder, "Entrar", "/admin/login");
+    await expect(intruder.getByText("E-mail ou senha inválidos.")).toBeVisible();
+    await expect(intruder).toHaveURL(new RegExp(`^${multi.panelOrigin.replace(/\./g, "\\.")}/admin/login`));
     await intruder.getByLabel("E-mail").fill(STORES.alfa.email);
     await intruder.getByLabel("Senha").fill(STORES.alfa.password);
     await submitPasswordForm(intruder, "Entrar", "/admin/login");
-    await expect(intruder.getByText("E-mail ou senha inválidos.")).toBeVisible();
+    await expect(intruder).toHaveURL(`${multi.panelOrigin}/admin`);
+    await expect(intruder.getByRole("heading", { name: `Boas-vindas, ${STORES.alfa.name}` })).toBeVisible();
+    await expect(intruder.getByText(STORES.beta.name)).toHaveCount(0);
     await intruder.close();
 
-    // Cookie preso ao host (comportamento do navegador com o cookie sem Domain): o navegador do dono da alfa não manda a
-    // sessão ao host da beta, que pede login.
-    await owner.alfa.goto(`${multi.storeOrigin("beta")}/admin`);
-    await expect(owner.alfa).toHaveURL(`${multi.storeOrigin("beta")}/admin/login`);
-    await owner.alfa.goto(`${multi.storeOrigin("alfa")}/admin`);
+    // Credenciais VÁLIDAS da alfa no login do host da beta, num navegador limpo. Vale nos dois estados da rota, escolhido
+    // pela URL final COMPLETA do goto (só duas são aceitas; qualquer outra, como um login do painel com query, falha
+    // antes de preencher): no login da beta, recusa genérica e nenhum cookie de sessão emitido; no login do painel
+    // central (quando /admin do host da loja redirecionar para lá), o login abre a alfa (nunca a beta).
+    const crossStore = await browser.newPage({ viewport: DESKTOP });
+    const betaLogin = `${multi.storeOrigin("beta")}/admin/login`;
+    const panelLogin = `${multi.panelOrigin}/admin/login`;
+    await crossStore.goto(betaLogin);
+    const landed = crossStore.url();
+    expect([betaLogin, panelLogin], `login da beta abriu em ${landed}`).toContain(landed);
+    await crossStore.getByLabel("E-mail").fill(STORES.alfa.email);
+    await crossStore.getByLabel("Senha").fill(STORES.alfa.password);
+    await submitPasswordForm(crossStore, "Entrar", "/admin/login");
+    if (landed === betaLogin) {
+      await expect(crossStore.getByText("E-mail ou senha inválidos.")).toBeVisible();
+      expect(crossStore.url()).toBe(`${betaLogin}?erro=credenciais`);
+      expect((await crossStore.context().cookies()).filter((c) => c.name === SESSION_COOKIE)).toEqual([]);
+    } else {
+      await expect(crossStore).toHaveURL(`${multi.panelOrigin}/admin`);
+      await expect(crossStore.getByRole("heading", { name: `Boas-vindas, ${STORES.alfa.name}` })).toBeVisible();
+      await expect(crossStore.getByText(STORES.beta.name)).toHaveCount(0);
+    }
+    await crossStore.close();
+
+    // Cada sessão abre a própria loja no mesmo host do painel.
+    for (const key of ["alfa", "beta"] as const) {
+      await owner[key].goto(`${multi.panelOrigin}/admin`);
+      await expect(owner[key].getByRole("heading", { name: `Boas-vindas, ${STORES[key].name}` })).toBeVisible();
+      await expect(owner[key].getByText(STORES[OTHER[key]].name)).toHaveCount(0);
+    }
+
+    // Fronteira do cookie de sessão entre hosts: a sessão do painel fica presa ao host do painel (cookie `__Host-`, sem
+    // Domain). O primeiro pedido do navegador logado ao host de uma loja sai SEM o cookie, seja qual for o destino da
+    // navegação (hoje o login da loja; depois, o redirecionamento para o painel). Controle positivo: o mesmo jeito de
+    // ler o pedido vê o cookie no host do painel (a leitura não passa por vazia).
+    const firstRequestCookie = async (page: Page, url: string) => {
+      const [req] = await Promise.all([page.waitForRequest((r) => r.url() === url && r.isNavigationRequest()), page.goto(url)]);
+      return (await req.allHeaders()).cookie ?? "";
+    };
+    const sessions = (await owner.alfa.context().cookies()).filter((c) => c.name === SESSION_COOKIE);
+    expect(sessions.map((c) => c.domain)).toEqual([new URL(multi.panelOrigin).hostname]);
+    expect(await firstRequestCookie(owner.alfa, `${multi.panelOrigin}/admin`)).toContain(`${SESSION_COOKIE}=`);
+    for (const slug of ["beta", "alfa"]) {
+      expect(await firstRequestCookie(owner.alfa, `${multi.storeOrigin(slug)}/admin`), slug).not.toContain(SESSION_COOKIE);
+    }
+    // A sessão da alfa segue valendo no painel (e só para a alfa) depois de visitar os hosts das lojas.
+    await owner.alfa.goto(`${multi.panelOrigin}/admin`);
     await expect(owner.alfa.getByRole("heading", { name: `Boas-vindas, ${STORES.alfa.name}` })).toBeVisible();
   });
 
@@ -148,12 +202,12 @@ test.describe("várias lojas (MODE=multi)", () => {
     }
   });
 
-  test("painel: cada loja vê só os próprios pedidos, compradores, ofertas e produtos; id da outra loja na URL não abre nada", async () => {
-    // Cada dono acha o próprio pedido e guarda o id interno (para tentar abri-lo pelo painel da outra loja).
+  test("painel único: cada dono vê só os pedidos, compradores, ofertas e produtos da sua loja; id da outra loja na URL não abre nada", async () => {
+    // Cada dono acha o próprio pedido e guarda o id interno (para tentar abri-lo pela sessão do dono da outra loja).
     for (const key of ["alfa", "beta"] as const) {
       const page = owner[key];
       const s = STORES[key];
-      await page.goto(`${multi.storeOrigin(s.slug)}/admin/orders`);
+      await page.goto(`${multi.panelOrigin}/admin/orders`);
       await expect(page.getByRole("link", { name: `#${codeOf(ids[key].publicId)}` })).toBeVisible();
       await expect(page.getByRole("link", { name: `#${codeOf(ids[OTHER[key]].publicId)}` })).toHaveCount(0);
       await page.getByRole("link", { name: `#${codeOf(ids[key].publicId)}` }).click();
@@ -165,7 +219,7 @@ test.describe("várias lojas (MODE=multi)", () => {
 
     for (const key of ["alfa", "beta"] as const) {
       const page = owner[key];
-      const origin = multi.storeOrigin(STORES[key].slug);
+      const origin = multi.panelOrigin;
       const other = STORES[OTHER[key]];
       const theirs = ids[OTHER[key]];
 
@@ -205,7 +259,7 @@ test.describe("várias lojas (MODE=multi)", () => {
     // loja do dono: o pedido da outra loja não existe para ela.
     for (const key of ["alfa", "beta"] as const) {
       const page = owner[key];
-      const origin = multi.storeOrigin(STORES[key].slug);
+      const origin = multi.panelOrigin;
       const mine = ids[key];
       const theirs = ids[OTHER[key]];
       const url = `${origin}/admin/orders/${mine.orderId}`;

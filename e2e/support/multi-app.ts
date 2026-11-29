@@ -7,9 +7,11 @@
 //   - Asaas falso próprio (e2e/fakes/asaas-server.ts, também Meta/Resend/Telegram falsos), na porta que ele escolher;
 //   - o Next direto com `node` (um PID nosso, sem o `bun run` no meio) em 127.0.0.1, com MODE=multi e
 //     PLATFORM_DOMAIN=localhost.
-// As lojas ficam em http://<slug>.localhost:<porta>: o Chromium resolve *.localhost para o loopback e trata como origem
-// segura (o cookie de sessão do painel é `Secure`). Domínio próprio (store:domain) precisa do mapeamento no navegador
-// (`--host-resolver-rules`, ver `hostResolverArgs`) e não é origem segura: serve ao checkout, não ao painel.
+// O painel fica no host do painel da plataforma (o BASE_URL, http://127.0.0.1:<porta>), como em produção (o dono entra
+// uma vez e troca de loja lá dentro); o Chromium trata o loopback como origem segura (o cookie de sessão do painel é
+// `Secure`). As lojas (checkout, pedido, download, API de integração) ficam em http://<slug>.localhost:<porta>: o Chromium
+// resolve *.localhost para o loopback. Domínio próprio (store:domain) precisa do mapeamento no navegador
+// (`--host-resolver-rules`, ver `hostResolverArgs`) e não é origem segura: serve ao checkout.
 // Do lado do Node (Playwright), `*.localhost` não resolve em toda máquina: `hostRequest` fala com 127.0.0.1 e manda o
 // cabeçalho Host da loja.
 //
@@ -69,6 +71,8 @@ export interface MultiApp {
   port: number;
   /** BASE_URL da instalação (loopback). */
   baseUrl: string;
+  /** Origem do painel da plataforma (o host do BASE_URL, sem loja pelo host): onde os donos usam o painel. */
+  panelOrigin: string;
   /** Asaas falso desta instância (com /__control, /meta etc.). */
   asaasBase: string;
   /** Banco desta instância com o papel dono (loopback): só para conferir o que o app gravou. */
@@ -428,6 +432,7 @@ export async function startMultiApp(name: string, opts: StartOptions = {}): Prom
     return {
       port,
       baseUrl,
+      panelOrigin: new URL(baseUrl).origin,
       asaasBase,
       ownerDbUrl,
       dbName,
