@@ -1,11 +1,11 @@
 // Proxy do Next (antigo middleware): CSP com nonce SÓ nas páginas do comprador (/c checkout e /o pedido), onde roda o
 // Meta Pixel e se digita cartão/CPF (PCI DSS 4.0 6.4.3 / 11.6.1). O Next lê o nonce do header da REQUISIÇÃO e o aplica
 // aos próprios scripts (as páginas são dinâmicas). API, /d e /t.js ficam fora do matcher. O painel (/admin) entra só
-// para o redirecionamento do MODE=multi para o host do painel (`panelHostRedirect`), sem CSP.
+// para repassar o caminho pedido ao layout de /admin (redirecionamento do MODE=multi para o host do painel), sem CSP.
 // Inventário e justificativa de cada script: docs/seguranca-pagamento.md.
 import { NextResponse, type NextRequest } from "next/server";
 import { cardServiceConfigured, env } from "@/lib/env";
-import { panelHostRedirect } from "@/lib/hosts";
+import { PANEL_PATH_HEADER } from "@/lib/hosts";
 
 /**
  * Política das páginas do comprador. `turnstile`: o desafio da Cloudflare pode ser carregado no checkout.
@@ -45,10 +45,13 @@ export function buyerReferrerPolicy(pathname: string, search: URLSearchParams): 
 }
 
 export function proxy(request: NextRequest): NextResponse {
-  // Painel (MODE=multi): só no host do painel; num host de loja, o mesmo caminho lá (`panelHostRedirect`). Sem CSP aqui.
+  // Painel: só repassa o caminho e a query pedidos (sobrescrevendo qualquer valor vindo de fora) para o layout de /admin,
+  // que manda para o host do painel no MODE=multi (`adminHostRedirect`). O redirecionamento não sai daqui: o Next
+  // relativiza o Location de um redirecionamento do proxy para o mesmo host em que o servidor escuta. Sem CSP aqui.
   if (request.nextUrl.pathname === "/admin" || request.nextUrl.pathname.startsWith("/admin/")) {
-    const target = panelHostRedirect(request.nextUrl, request.headers.get("host") ?? "");
-    return target ? NextResponse.redirect(target, 307) : NextResponse.next();
+    const headers = new Headers(request.headers);
+    headers.set(PANEL_PATH_HEADER, `${request.nextUrl.pathname}${request.nextUrl.search}`);
+    return NextResponse.next({ request: { headers } });
   }
   const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64");
   const csp = buyerCsp(nonce, {

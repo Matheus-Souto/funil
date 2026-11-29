@@ -620,6 +620,68 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
     expect(await lookupSession(fresh)).toMatchObject({ storeId: a });
   });
 
+  test("encerramento x login concorrente: login no meio da espera do lock da equipe não volta à loja encerrada", async () => {
+    const { a, b, me } = await twoStores("support", "support");
+    const ownerA = await seedUser(a, "owner");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const isLocked = new Promise<void>((r) => (locked = r));
+    const holder = t.ownerDb.transaction(async (tx) => {
+      await lockTeam(tx, a);
+      locked();
+      await gate;
+    });
+    await isLocked;
+    // O encerramento já abriu a transação (o `now()` dela é este instante) e está parado no lock da equipe de A.
+    let revoked = false;
+    const revoke = runAction(revokeMemberSessions, panel(a, ownerA.actor), { userId: me.userId }).finally(() => (revoked = true));
+    await waitUntil(async () => revoked || (await lockWaiters("advisory")) > 0);
+    expect(revoked).toBe(false);
+    // Login nesse intervalo, numa loja de B: `created_at` posterior ao início da transação do encerramento.
+    const inB = await createSession(me.userId, b);
+    release();
+    await holder;
+    await revoke;
+    // O instante gravado é o de depois do lock: essa sessão começou antes dele e não entra em A.
+    expect((await failure(switchTo(b, { ...me.actor, role: "support" }, inB, a))).code).toBe("forbidden");
+    expect(await lookupSession(inB)).toMatchObject({ storeId: b });
+  });
+
+  test("encerramento x login concorrente: transação de login aberta antes e confirmada depois do encerramento não volta à loja", async () => {
+    const { a, b, me } = await twoStores("support", "support");
+    const ownerA = await seedUser(a, "owner");
+    const token = `tok-${randomUUID()}`;
+    let commit!: () => void;
+    const gate = new Promise<void>((r) => (commit = r));
+    let started!: () => void;
+    const isStarted = new Promise<void>((r) => (started = r));
+    // A transação do login começa (o `created_at` padrão é o início dela) e só grava a sessão depois do encerramento.
+    const login = t.ownerDb.transaction(async (tx) => {
+      await tx.execute(sql`select now()`);
+      started();
+      await gate;
+      await tx.insert(session).values({ idHash: sha256(token), userId: me.userId, storeId: b, expiresAt: sql`now() + interval '1 day'` });
+    });
+    await isStarted;
+    await runAction(revokeMemberSessions, panel(a, ownerA.actor), { userId: me.userId });
+    commit();
+    await login;
+    expect(await lookupSession(token)).toMatchObject({ storeId: b });
+    expect((await failure(switchTo(b, { ...me.actor, role: "support" }, token, a))).code).toBe("forbidden");
+  });
+
+  test("encerramento x login: login iniciado depois do encerramento vale e entra na loja", async () => {
+    const { a, b, me } = await twoStores("support", "support");
+    const ownerA = await seedUser(a, "owner");
+    await runAction(revokeMemberSessions, panel(a, ownerA.actor), { userId: me.userId });
+    const after = await createSession(me.userId, b);
+    await switchTo(b, { ...me.actor, role: "support" }, after, a);
+    expect(await lookupSession(after)).toMatchObject({ storeId: a });
+    const direct = await createSession(me.userId, a);
+    expect(await lookupSession(direct)).toMatchObject({ storeId: a });
+  });
+
   test("lookupSession: sessão em A autenticada antes do encerramento não abre A, mesmo que a linha tenha sobrado", async () => {
     const { a, me } = await twoStores("support", "support");
     await t.ownerDb.update(membership).set({ sessionsRevokedAt: sql`now() + interval '1 second'` }).where(and(eq(membership.userId, me.userId), eq(membership.storeId, a)));

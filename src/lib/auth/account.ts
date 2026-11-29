@@ -129,9 +129,13 @@ export const revokeMemberSessions = defineAction({
     // Sessões que estão nesta loja saem agora. Uma sessão da pessoa noutra loja dela (painel da plataforma) não sai, mas
     // o instante fica no vínculo: autenticada antes dele, ela não volta para esta loja pela troca ("Suas lojas") nem é
     // aceita aqui (`lookupSession`). A troca de loja pega o mesmo lock da equipe desta loja: não passa no meio.
+    // O corte é pelo INÍCIO da autenticação: `session.created_at` é o início da transação do login, e o instante gravado
+    // aqui é o relógio de agora (`clock_timestamp()`), já com o lock da equipe na mão (não o `now()`, que é o início
+    // desta transação e pode ser anterior ao lock). Um login que começou antes deste ponto, mesmo confirmado depois,
+    // fica recusado nesta loja (o lado seguro); um login que começa depois vale.
     await ctx.tx
       .update(membership)
-      .set({ sessionsRevokedAt: sql`now()` })
+      .set({ sessionsRevokedAt: sql`clock_timestamp()` })
       .where(and(eq(membership.storeId, ctx.storeId), eq(membership.userId, userId)));
     const ended = await ctx.tx
       .delete(session)

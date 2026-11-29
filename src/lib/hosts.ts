@@ -25,8 +25,30 @@ export function isPanelHost(host: string, opts: { mode: "single" | "multi"; base
 }
 
 /**
+ * Cabeçalho de requisição com o caminho e a query pedidos, posto pelo proxy (src/proxy.ts) em toda requisição de
+ * `/admin` (sobrescrevendo qualquer valor vindo de fora): o layout de `/admin` não recebe o caminho do Next.
+ */
+export const PANEL_PATH_HEADER = "x-funil-caminho";
+
+/**
+ * Destino do redirecionamento de uma requisição de `/admin` (layout de `/admin`): o caminho vem de `PANEL_PATH_HEADER`.
+ * O redirecionamento é feito pelo app (`redirect()` do layout), não pelo proxy: o Next transforma em relativo o
+ * `Location` de um redirecionamento do proxy cujo host é o mesmo em que o servidor escuta (adapter.js), e com o BASE_URL
+ * igual a esse endereço o navegador voltaria ao host da loja, em laço.
+ */
+export function adminHostRedirect(headers: Headers, e: { MODE: "single" | "multi"; BASE_URL: string } = env): string | null {
+  let url: URL;
+  try {
+    url = new URL(headers.get(PANEL_PATH_HEADER) || "/admin", "http://caminho.invalid");
+  } catch {
+    url = new URL("http://caminho.invalid/admin");
+  }
+  return panelHostRedirect({ pathname: url.pathname, search: url.search }, headers.get("host") ?? "", e);
+}
+
+/**
  * MODE=multi: o painel inteiro fica no host do painel. `/admin` e subpáginas em qualquer outro host (o de uma loja) vão
- * para o mesmo caminho e a mesma query no BASE_URL (307: o BASE_URL pode mudar, nada fica em cache no navegador). Fica
+ * para o mesmo caminho e a mesma query no BASE_URL (redirecionamento temporário: o BASE_URL pode mudar). Fica
  * de fora só a página do convite (`/admin/convite/<token>`): ela precisa da loja do host para montar o `?loja=` e
  * redireciona sozinha. Instalação que passou de `single` mantendo o domínio do checkout como BASE_URL: aquele host É o
  * do painel, nada muda. MODE=single, BASE_URL inválido ou caminho fora do painel: `null`.

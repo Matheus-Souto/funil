@@ -203,6 +203,8 @@ export async function setSessionCookie(token: string): Promise<void> {
  * renderização (server action), cada chamada lê de novo.
  */
 async function readPanelActor(): Promise<PanelActor | null> {
+  // MODE=multi: fora do host do painel não há painel (nem leitura da sessão).
+  if (!sessionHostAllowed((await headers()).get("host") ?? "")) return null;
   const token = (await cookies()).get(SESSION_COOKIE)?.value;
   return token ? lookupSession(token) : null;
 }
