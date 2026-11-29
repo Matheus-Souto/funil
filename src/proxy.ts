@@ -1,9 +1,11 @@
 // Proxy do Next (antigo middleware): CSP com nonce SÓ nas páginas do comprador (/c checkout e /o pedido), onde roda o
 // Meta Pixel e se digita cartão/CPF (PCI DSS 4.0 6.4.3 / 11.6.1). O Next lê o nonce do header da REQUISIÇÃO e o aplica
-// aos próprios scripts (as páginas são dinâmicas). Painel, API, /d e /t.js ficam fora do matcher.
+// aos próprios scripts (as páginas são dinâmicas). API, /d e /t.js ficam fora do matcher. O painel (/admin) entra só
+// para o redirecionamento do MODE=multi para o host do painel (`panelHostRedirect`), sem CSP.
 // Inventário e justificativa de cada script: docs/seguranca-pagamento.md.
 import { NextResponse, type NextRequest } from "next/server";
 import { cardServiceConfigured, env } from "@/lib/env";
+import { panelHostRedirect } from "@/lib/hosts";
 
 /**
  * Política das páginas do comprador. `turnstile`: o desafio da Cloudflare pode ser carregado no checkout.
@@ -43,6 +45,11 @@ export function buyerReferrerPolicy(pathname: string, search: URLSearchParams): 
 }
 
 export function proxy(request: NextRequest): NextResponse {
+  // Painel (MODE=multi): só no host do painel; num host de loja, o mesmo caminho lá (`panelHostRedirect`). Sem CSP aqui.
+  if (request.nextUrl.pathname === "/admin" || request.nextUrl.pathname.startsWith("/admin/")) {
+    const target = panelHostRedirect(request.nextUrl, request.headers.get("host") ?? "");
+    return target ? NextResponse.redirect(target, 307) : NextResponse.next();
+  }
   const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64");
   const csp = buyerCsp(nonce, {
     dev: process.env.NODE_ENV === "development",
@@ -59,5 +66,5 @@ export function proxy(request: NextRequest): NextResponse {
 }
 
 export const config = {
-  matcher: ["/c/:path*", "/o/:path*"],
+  matcher: ["/c/:path*", "/o/:path*", "/admin", "/admin/:path*"],
 };

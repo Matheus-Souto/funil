@@ -380,11 +380,15 @@ loja.com.br`): o app reconhece o domínio, mas o Caddy só atende os nomes lista
    troca a loja ali mesmo, sem novo login, com o papel que a pessoa tem naquela loja. Os links dos convites da equipe
    também apontam para o `DOMAIN` (`/admin/convite/<código>?loja=<id>`); um convite antigo, com o endereço da loja,
    leva para o `DOMAIN` ao ser aberto. O endereço de cada loja continua sendo o do comprador (checkout, página do
-   pedido, downloads, descadastro). `<host da loja>/admin` ainda abre o painel só daquela loja, com login próprio (a
-   sessão vale só no host em que foi feita). Nenhuma loja pode ter slug ou domínio igual ao `DOMAIN` quando ele é
-   subdomínio do `PLATFORM_DOMAIN` (o `store-create` recusa). Instalação que passou de `single` mantendo o domínio do
-   checkout como `DOMAIN`: nesse endereço o login continua entrando na loja dele, e as outras lojas ficam em **Suas
-   lojas**.
+   pedido, downloads, descadastro). O painel e o login existem **só** no `DOMAIN`: `<host da loja>/admin` (e qualquer
+   página abaixo dele) leva ao mesmo endereço no `DOMAIN`, e nenhuma sessão do painel é aberta no endereço de uma loja.
+   Nenhuma loja pode ter slug ou domínio igual ao `DOMAIN` quando ele é subdomínio do `PLATFORM_DOMAIN` (o
+   `store-create` recusa). Instalação que passou de `single` mantendo o domínio do checkout como `DOMAIN`: esse
+   endereço é o do painel; nele o login continua entrando na loja dele, e as outras lojas ficam em **Suas lojas**.
+
+   **Ao atualizar para esta versão, todo mundo entra de novo uma vez** (também no `MODE=single`): a migração apaga as
+   sessões abertas, porque no `MODE=multi` uma sessão aberta antes no endereço de uma loja passaria a valer para o
+   painel inteiro. Nada mais muda: as contas, as senhas e as lojas continuam as mesmas.
 2. Crie cada loja pela linha de comando (a senha temporária do dono aparece uma vez só):
 
    ```sh
@@ -956,10 +960,14 @@ dono" (ou "Sair da loja"). Os tokens MCP que você criou são revogados nesse pa
 
 **Várias lojas.** No `MODE=multi`, quem está em mais de uma loja vê "Suas lojas" no rodapé do menu (e no "Mais", no
 celular). Escolher uma loja troca a loja do painel ali mesmo, sem pedir a senha de novo, com o papel que a pessoa tem
-naquela loja; a sessão é renovada na troca (a anterior deixa de valer). A troca só existe no endereço do painel da
-plataforma (`DOMAIN`). O próximo login no painel da plataforma abre na última loja escolhida. Com outra aba do painel
-aberta na loja anterior, ela não salva nada ("Você trocou de loja em outra aba. Recarregue a página.") e, ao navegar,
-recarrega já na loja atual. "Sair" encerra a sessão deste navegador em todas as lojas.
+naquela loja: a sessão deste navegador continua a mesma e passa a abrir só a loja escolhida. A troca só existe no
+endereço do painel da plataforma (`DOMAIN`). O próximo login no painel da plataforma abre na última loja escolhida. Com
+outra aba do painel aberta na loja anterior, ela não salva nada ("Você trocou de loja em outra aba. Recarregue a
+página.") e, ao navegar, recarrega já na loja atual. "Sair" encerra a sessão deste navegador.
+
+**Encerrar sessões vale por loja.** "Encerrar sessões" de uma pessoa derruba as sessões dela que estão nesta loja. Um
+aparelho dela que está no painel em outra loja continua lá, mas não volta para esta loja por "Suas lojas" sem entrar de
+novo (com a senha).
 
 **Proxy e CDN: não registre a URL de `/admin/convite/`.** O token do convite vai no caminho da URL, como em `/sair/` e
 `/api/mcp/upload/`: desligue o log de URL para `/admin/convite/` no proxy ou CDN. A página já manda

@@ -187,7 +187,7 @@ type SwitchServer = { sessionToken: string; host: string; env?: Pick<typeof env,
  *
  * A troca só muda a loja da linha da sessão deste navegador (o mesmo token): o token é da mesma pessoa e a troca é
  * autorizada aqui; o vínculo e o papel continuam relidos a cada requisição (`lookupSession`), e "Sair" segue apagando
- * uma linha só. O vínculo com a loja escolhida (o id vem do navegador) é conferido sob o lock da equipe DELA, segurado
+ * uma linha só. Sessão autenticada antes do último "Encerrar sessões" da pessoa na loja escolhida não entra nela. O vínculo com a loja escolhida (o id vem do navegador) é conferido sob o lock da equipe DELA, segurado
  * até o commit: uma remoção concorrente (que pega o mesmo lock e apaga as sessões da pessoa naquela loja) ou termina
  * antes, e a troca é recusada, ou espera a troca terminar e apaga também esta sessão, já na loja nova. A loja escolhida
  * vira a última usada (`users.last_store_id`). A auditoria fica na loja de onde a pessoa saiu, só com o id da loja
@@ -214,7 +214,9 @@ export const switchStore = defineAction({
       .where(and(eq(membership.userId, userId), eq(membership.storeId, input.storeId)))
       .limit(1);
     if (!member) throw unavailable();
-    // Só a sessão deste navegador, desta pessoa e desta loja, ainda no prazo: um token de outra sessão não muda nada.
+    // Só a sessão deste navegador, desta pessoa e desta loja, ainda no prazo, e autenticada depois do último "Encerrar
+    // sessões" da pessoa na loja escolhida (lido sob o mesmo lock, na própria condição: precisão do banco, sem passar
+    // pelo relógio do JS). Um token de outra sessão ou anterior ao encerramento não muda nada.
     const [moved] = await ctx.tx
       .update(session)
       .set({ storeId: input.storeId })
@@ -224,6 +226,7 @@ export const switchStore = defineAction({
           eq(session.userId, userId),
           eq(session.storeId, ctx.storeId),
           gt(session.expiresAt, sql`now()`),
+          sql`${session.createdAt} > coalesce((select m.sessions_revoked_at from ${membership} m where m.user_id = ${userId} and m.store_id = ${input.storeId}), '-infinity'::timestamptz)`,
         ),
       )
       .returning({ idHash: session.idHash });

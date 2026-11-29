@@ -7,6 +7,9 @@ import { db, ownerDb } from "@/lib/db/client";
 import { auditLog, membership, store, users } from "@/lib/db/schema";
 import { env, isLoopbackUrl } from "@/lib/env";
 import { log } from "@/lib/log";
+import { isPanelHost, normalizeHost } from "@/lib/hosts";
+
+export { isPanelHost, normalizeHost };
 
 export interface ResolvedStore {
   id: string;
@@ -18,10 +21,6 @@ export interface ResolveOptions {
   platformDomain?: string;
 }
 
-/** Minúsculas, sem porta e sem ponto final. */
-export function normalizeHost(host: string): string {
-  return host.trim().toLowerCase().replace(/:\d+$/, "").replace(/\.$/, "");
-}
 
 const cols = { id: store.id, slug: store.slug, name: store.name };
 
@@ -44,22 +43,6 @@ export async function resolveStore(
   if (!slug || slug.includes(".")) return null;
   const [bySlug] = await db.select(cols).from(store).where(eq(store.slug, slug)).limit(1);
   return bySlug ?? null;
-}
-
-/**
- * Host do painel da plataforma: no MODE=multi, o host do BASE_URL (ex.: `app.plataforma.com.br`). Lá o login não tem
- * loja pelo host (ver `loginOnPanelHost`). Quem chama confere antes o `resolveStore`: se o host também é de uma loja
- * (instalação que passou de `single` mantendo o domínio do checkout), vale a loja.
- */
-export function isPanelHost(host: string, opts: { mode: "single" | "multi"; baseUrl: string } = { mode: env.MODE, baseUrl: env.BASE_URL }): boolean {
-  if (opts.mode !== "multi") return false;
-  const h = normalizeHost(host);
-  if (!h) return false;
-  try {
-    return h === normalizeHost(new URL(opts.baseUrl).hostname);
-  } catch {
-    return false;
-  }
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

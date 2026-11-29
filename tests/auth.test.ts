@@ -2,7 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { ActionError } from "@/lib/actions/core";
 import { hashPassword, verifyPassword } from "@/lib/auth/password";
 import { loginForHost } from "@/lib/auth/login-host";
-import { createSession, login, loginOnPanelHost, lookupSession, verifyCredentials } from "@/lib/auth/session";
+import { createSession, login, loginOnPanelHost, lookupSession, sessionHostAllowed, verifyCredentials } from "@/lib/auth/session";
 import { sha256 } from "@/lib/crypto";
 import { loginAttempt, membership, session, store, users } from "@/lib/db/schema";
 import { HEAVY_TEST_MS, createTestDb, seedStore, type TestDb } from "./db";
@@ -295,15 +295,24 @@ describe("loginForHost (a escolha do caminho feita pelo loginAction)", () => {
     expect(await lookupSession(token!)).toMatchObject({ storeId: zeta!.id });
   });
 
-  test("host de loja: só entra quem é da loja; host desconhecido nem confere a senha", async () => {
-    await t.ownerDb.insert(store).values({ name: "A", slug: `a-${++n}`, domain: "loja-a.com" });
-    const b = await seedStore("B");
-    const u = await seedUser(b.storeId);
-    expect(await loginForHost("loja-a.com", { email: u.email, password: PASSWORD }, multi)).toBeNull();
-    expect(await loginForHost("outra.com", { email: u.email, password: PASSWORD }, multi)).toBeNull();
-    // Só a tentativa na loja-a conta no limite; o host desconhecido sai antes de conferir a senha.
-    const rows = await t.ownerDb.select().from(loginAttempt).where(eq(loginAttempt.emailHash, sha256(u.email)));
-    expect(rows).toHaveLength(1);
+  test("MODE=multi, host de loja (domínio próprio ou subdomínio) ou desconhecido: nada de login, nem conferência de senha, nem sessão", async () => {
+    const [a] = await t.ownerDb.insert(store).values({ name: "A", slug: `a-${++n}`, domain: "loja-a.com" }).returning();
+    const u = await seedUser(a!.id);
+    for (const host of ["loja-a.com", `${a!.slug}.plataforma.com`, "outra.com"]) {
+      expect(await loginForHost(host, { email: u.email, password: PASSWORD }, multi), host).toBeNull();
+    }
+    expect(await t.ownerDb.select().from(loginAttempt).where(eq(loginAttempt.emailHash, sha256(u.email)))).toEqual([]);
+    expect(await t.ownerDb.select().from(session).where(eq(session.userId, u.userId))).toEqual([]);
+    // No host do painel, a mesma pessoa entra (na loja dela).
+    expect(await lookupSession((await loginForHost("app.plataforma.com", { email: u.email, password: PASSWORD }, multi))!)).toMatchObject({ storeId: a!.id });
+  });
+
+  test("sessionHostAllowed: MODE=multi só o host do painel (inclusive o migrado de single); MODE=single qualquer host", () => {
+    const m = { mode: "multi" as const, baseUrl: "https://app.plataforma.com" };
+    expect(sessionHostAllowed("APP.plataforma.com:443", m)).toBe(true);
+    for (const h of ["alfa.plataforma.com", "loja-a.com", ""]) expect(sessionHostAllowed(h, m), h).toBe(false);
+    expect(sessionHostAllowed("checkout.minhaloja.com", { mode: "multi", baseUrl: "https://checkout.minhaloja.com" })).toBe(true);
+    expect(sessionHostAllowed("loja-a.com", { mode: "single", baseUrl: "https://app.plataforma.com" })).toBe(true);
   });
 
   test("single: sem painel à parte; o host do BASE_URL abre só a loja da instalação", async () => {

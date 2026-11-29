@@ -4,7 +4,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ActionError, runAction } from "@/lib/actions/core";
 import { loginForHost } from "@/lib/auth/login-host";
-import { createSession, destroySession, MAX_EMAIL_LENGTH, MAX_PASSWORD_LENGTH, setSessionCookie } from "@/lib/auth/session";
+import { createSession, destroySession, MAX_EMAIL_LENGTH, MAX_PASSWORD_LENGTH, panelUrl, sessionHostAllowed, setSessionCookie } from "@/lib/auth/session";
 import { clientIpFrom } from "@/lib/client-ip";
 import { env } from "@/lib/env";
 import { inviteStoreFor, setupFirstRun } from "@/lib/stores";
@@ -19,6 +19,8 @@ export async function loginAction(form: FormData): Promise<void> {
     redirect("/admin/login?erro=credenciais");
   }
   const h = await headers();
+  // MODE=multi: login só no host do painel (o proxy já manda o /admin dos hosts de loja para lá).
+  if (!sessionHostAllowed(h.get("host") ?? "")) redirect(panelUrl("/admin/login"));
   const token = await loginForHost(h.get("host") ?? "", { email: field(form, "email"), password: field(form, "password") });
   if (!token) redirect("/admin/login?erro=credenciais");
   await setSessionCookie(token);

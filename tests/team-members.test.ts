@@ -604,6 +604,30 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
     }
   });
 
+  test("Encerrar sessões em A com o aparelho em B: continua em B, mas não volta para A sem novo login; o aparelho em A cai", async () => {
+    const { a, b, me } = await twoStores("support", "support");
+    const ownerA = await seedUser(a, "owner");
+    const inB = await createSession(me.userId, b); // aparelho que está no painel em B
+    // `me.token` é o aparelho em A.
+    expect(await runAction(revokeMemberSessions, panel(a, ownerA.actor), { userId: me.userId })).toEqual({ revoked: 1 });
+    expect(await lookupSession(me.token)).toBeNull();
+    expect(await lookupSession(inB)).toMatchObject({ storeId: b });
+    expect((await failure(switchTo(b, { ...me.actor, role: "support" }, inB, a))).code).toBe("forbidden");
+    expect(await lookupSession(inB)).toMatchObject({ storeId: b });
+    // Sessão autenticada depois do encerramento (novo login) entra em A pela troca.
+    const fresh = await createSession(me.userId, b);
+    await switchTo(b, { ...me.actor, role: "support" }, fresh, a);
+    expect(await lookupSession(fresh)).toMatchObject({ storeId: a });
+  });
+
+  test("lookupSession: sessão em A autenticada antes do encerramento não abre A, mesmo que a linha tenha sobrado", async () => {
+    const { a, me } = await twoStores("support", "support");
+    await t.ownerDb.update(membership).set({ sessionsRevokedAt: sql`now() + interval '1 second'` }).where(and(eq(membership.userId, me.userId), eq(membership.storeId, a)));
+    expect(await lookupSession(me.token)).toBeNull();
+    await t.ownerDb.update(membership).set({ sessionsRevokedAt: sql`now() - interval '1 hour'` }).where(and(eq(membership.userId, me.userId), eq(membership.storeId, a)));
+    expect(await lookupSession(me.token)).toMatchObject({ storeId: a });
+  });
+
   test("só a sessão deste navegador: token de outra pessoa, de outra loja ou vazio é recusado", async () => {
     const { a, b, me } = await twoStores("owner", "owner");
     const someone = await personIn([[a, "admin"]]);

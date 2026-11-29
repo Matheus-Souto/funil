@@ -1,10 +1,13 @@
-import { and, asc, desc, eq, gt, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
+import { cache } from "react";
 import { ActionError, type Actor } from "@/lib/actions/core";
 import type { Role } from "@/lib/actions/permissions";
 import { randomToken, sha256 } from "@/lib/crypto";
 import { db } from "@/lib/db/client";
+import { env } from "@/lib/env";
+import { isPanelHost } from "@/lib/hosts";
 import { loginAttempt, membership, session, store, users } from "@/lib/db/schema";
 import { hashPassword, verifyPassword } from "./password";
 import { PANEL_STORE_HEADER, STALE_TAB_MESSAGE } from "./tab-store";
@@ -40,7 +43,10 @@ export async function createSession(userId: string, storeId: string): Promise<st
   return token;
 }
 
-/** Sessão válida e não expirada + membership ainda existente (papel atual). Senão, `null`. */
+/**
+ * Sessão válida e não expirada + membership ainda existente (papel atual) + autenticada depois do último "Encerrar
+ * sessões" da pessoa nesta loja (`membership.sessions_revoked_at`). Senão, `null`.
+ */
 export async function lookupSession(token: string): Promise<PanelActor | null> {
   if (!token) return null;
   const [row] = await db
@@ -48,7 +54,13 @@ export async function lookupSession(token: string): Promise<PanelActor | null> {
     .from(session)
     .innerJoin(membership, and(eq(membership.userId, session.userId), eq(membership.storeId, session.storeId)))
     .innerJoin(users, eq(users.id, session.userId))
-    .where(and(eq(session.idHash, sha256(token)), gt(session.expiresAt, sql`now()`)))
+    .where(
+      and(
+        eq(session.idHash, sha256(token)),
+        gt(session.expiresAt, sql`now()`),
+        or(isNull(membership.sessionsRevokedAt), gt(session.createdAt, membership.sessionsRevokedAt)),
+      ),
+    )
     .limit(1);
   if (!row) return null;
   return { storeId: row.storeId, actor: { kind: "user", userId: row.userId, role: row.role as Role }, mustChangePassword: row.mustChangePassword };
@@ -161,15 +173,51 @@ export async function loginOnPanelHost(input: { email: string; password: string 
 /** Atributos do cookie de sessão: os mesmos na emissão e na expiração (`__Host-`: Secure, Path=/ e sem Domain). */
 const SESSION_COOKIE_ATTRS = { httpOnly: true, secure: true, sameSite: "lax", path: "/" } as const;
 
-/** Grava o cookie de sessão (só em server action ou route handler). */
+/**
+ * MODE=multi: sessão do painel só no host do painel (BASE_URL). Uma sessão emitida no host de uma loja teria o mesmo
+ * alcance de plataforma ("Suas lojas") presa a um host que não é o do painel. MODE=single: qualquer host.
+ */
+export function sessionHostAllowed(host: string, e: { mode: "single" | "multi"; baseUrl: string } = { mode: env.MODE, baseUrl: env.BASE_URL }): boolean {
+  return e.mode !== "multi" || isPanelHost(host, e);
+}
+
+/** Endereço do painel no BASE_URL (MODE=multi), para mandar quem chegou por um host de loja. */
+export function panelUrl(path: string): string {
+  return `${new URL(env.BASE_URL).origin}${path}`;
+}
+
+/** Grava o cookie de sessão (só em server action ou route handler). MODE=multi: só no host do painel. */
 export async function setSessionCookie(token: string): Promise<void> {
+  if (!sessionHostAllowed((await headers()).get("host") ?? "")) {
+    // Defesa além do proxy (que manda o /admin dos hosts de loja para o painel): nenhum cookie fora do host do painel.
+    await deleteSession(token);
+    throw new Error("sessão do painel só no host do painel (MODE=multi)");
+  }
   (await cookies()).set(SESSION_COOKIE, token, { ...SESSION_COOKIE_ATTRS, maxAge: SESSION_DAYS * 86_400 });
 }
 
-/** Ator do painel a partir do cookie, ou `null`. Usado por toda página e ação do painel. */
-export async function getPanelActor(): Promise<PanelActor | null> {
+/**
+ * Ator do painel a partir do cookie, ou `null`. Usado por toda página e ação do painel. Uma leitura só por renderização
+ * (`cache` do React): o layout (a loja da aba, `data-loja`) e a página (os dados) usam a MESMA leitura, então uma troca
+ * de loja em outra aba no meio da renderização não deixa a tela com os dados de uma loja e a marca de outra. Fora de uma
+ * renderização (server action), cada chamada lê de novo.
+ */
+async function readPanelActor(): Promise<PanelActor | null> {
   const token = (await cookies()).get(SESSION_COOKIE)?.value;
   return token ? lookupSession(token) : null;
+}
+let cachedRead = cache(readPanelActor);
+
+export function getPanelActor(): Promise<PanelActor | null> {
+  return cachedRead();
+}
+
+/**
+ * Só para testes: o `cache` do React só memoriza dentro de uma renderização RSC, que o teste não tem. `scope` faz o papel
+ * dela (uma leitura por "renderização"); sem argumento, volta ao `cache` do React.
+ */
+export function setPanelActorCacheForTests(scope?: (read: typeof readPanelActor) => typeof readPanelActor): void {
+  cachedRead = scope ? scope(readPanelActor) : cache(readPanelActor);
 }
 
 /**
@@ -178,6 +226,9 @@ export async function getPanelActor(): Promise<PanelActor | null> {
  * (só a própria tela de troca passa `allowPasswordChange`); com sessão devolve a loja e o ator para `runAction`.
  */
 export async function requirePanelActor(opts: { allowPasswordChange?: boolean; checksTabItself?: boolean } = {}): Promise<PanelActor> {
+  // MODE=multi: o painel só existe no host do painel. O proxy já manda o /admin dos hosts de loja para lá; aqui é a
+  // defesa de quem chegar mesmo assim (nem a sessão é lida).
+  if (!sessionHostAllowed((await headers()).get("host") ?? "")) redirect(panelUrl("/admin"));
   const panel = await getPanelActor();
   if (!panel) redirect("/admin/login");
   if (panel.mustChangePassword && !opts.allowPasswordChange) redirect(CHANGE_PASSWORD_PATH);

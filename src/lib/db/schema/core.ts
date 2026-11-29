@@ -57,6 +57,11 @@ export const membership = pgTable(
       .notNull()
       .references(() => store.id, { onDelete: "cascade" }),
     role: text("role").notNull(),
+    /**
+     * "Encerrar sessões" desta pessoa nesta loja: sessão autenticada antes deste instante (`session.created_at`) não
+     * abre esta loja, nem pela troca de loja ("Suas lojas") vinda de outra loja da pessoa. Nula = nunca encerradas.
+     */
+    sessionsRevokedAt: timestamp("sessions_revoked_at", { withTimezone: true }),
   },
   (t) => [
     unique("membership_user_store_unique").on(t.userId, t.storeId),

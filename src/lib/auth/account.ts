@@ -111,7 +111,7 @@ export const listTeam = defineAction({
  */
 export const revokeMemberSessions = defineAction({
   name: "team.revokeSessions",
-  description: "Encerra todas as sessões de um membro da loja no painel (ele precisa entrar de novo).",
+  description: "Encerra as sessões de um membro nesta loja do painel (ele precisa entrar de novo para abrir esta loja).",
   input: z.object({ userId: z.uuid() }),
   permission: "team.manage",
   sensitive: true,
@@ -126,6 +126,13 @@ export const revokeMemberSessions = defineAction({
     if (!m) throw new ActionError("not_found", "Membro não encontrado");
     // P1, como em `team.changeRole`: um sócio não derruba o outro (o próprio caso já foi recusado acima).
     if (m.role === "owner") throw new ActionError("forbidden", "Um dono não encerra as sessões de outro dono");
+    // Sessões que estão nesta loja saem agora. Uma sessão da pessoa noutra loja dela (painel da plataforma) não sai, mas
+    // o instante fica no vínculo: autenticada antes dele, ela não volta para esta loja pela troca ("Suas lojas") nem é
+    // aceita aqui (`lookupSession`). A troca de loja pega o mesmo lock da equipe desta loja: não passa no meio.
+    await ctx.tx
+      .update(membership)
+      .set({ sessionsRevokedAt: sql`now()` })
+      .where(and(eq(membership.storeId, ctx.storeId), eq(membership.userId, userId)));
     const ended = await ctx.tx
       .delete(session)
       .where(and(eq(session.userId, userId), eq(session.storeId, ctx.storeId)))
