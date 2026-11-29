@@ -40,6 +40,8 @@ const STORES: Record<Key, { name: string; slug: string; email: string; password:
   },
 };
 const OTHER: Record<Key, Key> = { alfa: "beta", beta: "alfa" };
+/** Cookie de sessão do painel (src/lib/auth/session.ts). */
+const SESSION_COOKIE = "__Host-funil_session";
 /** Mesmo endereço de oferta nas duas lojas: o slug é único por loja, não na instalação. */
 const SHARED_SLUG = "mesmo-endereco";
 
@@ -106,6 +108,24 @@ test.describe("várias lojas (MODE=multi)", () => {
       await expect(owner[key].getByRole("heading", { name: `Boas-vindas, ${STORES[key].name}` })).toBeVisible();
       await expect(owner[key].getByText(STORES[OTHER[key]].name)).toHaveCount(0);
     }
+
+    // Fronteira do cookie de sessão entre hosts: a sessão do painel fica presa ao host do painel (cookie `__Host-`, sem
+    // Domain). O primeiro pedido do navegador logado ao host de uma loja sai SEM o cookie, seja qual for o destino da
+    // navegação (hoje o login da loja; depois, o redirecionamento para o painel). Controle positivo: o mesmo jeito de
+    // ler o pedido vê o cookie no host do painel (a leitura não passa por vazia).
+    const firstRequestCookie = async (page: Page, url: string) => {
+      const [req] = await Promise.all([page.waitForRequest((r) => r.url() === url && r.isNavigationRequest()), page.goto(url)]);
+      return (await req.allHeaders()).cookie ?? "";
+    };
+    const sessions = (await owner.alfa.context().cookies()).filter((c) => c.name === SESSION_COOKIE);
+    expect(sessions.map((c) => c.domain)).toEqual([new URL(multi.panelOrigin).hostname]);
+    expect(await firstRequestCookie(owner.alfa, `${multi.panelOrigin}/admin`)).toContain(`${SESSION_COOKIE}=`);
+    for (const slug of ["beta", "alfa"]) {
+      expect(await firstRequestCookie(owner.alfa, `${multi.storeOrigin(slug)}/admin`), slug).not.toContain(SESSION_COOKIE);
+    }
+    // A sessão da alfa segue valendo no painel (e só para a alfa) depois de visitar os hosts das lojas.
+    await owner.alfa.goto(`${multi.panelOrigin}/admin`);
+    await expect(owner.alfa.getByRole("heading", { name: `Boas-vindas, ${STORES.alfa.name}` })).toBeVisible();
   });
 
   test("cada loja configura Pix manual, produto e ofertas pelo próprio painel (o mesmo endereço nas duas)", async () => {
