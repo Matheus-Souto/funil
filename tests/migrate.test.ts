@@ -7,6 +7,7 @@ import postgres from "postgres";
 import { requireOwnerUrl } from "@/lib/db/client";
 import { migrate } from "@/lib/db/migrate";
 import { env } from "@/lib/env";
+import { HEAVY_TEST_MS } from "./db";
 
 const TESTS_LOCK = 7_303_001; // o mesmo de tests/db.ts: o papel `app` é global no servidor Postgres
 
@@ -16,6 +17,8 @@ const at = (url: string, database: string) => {
   return u.toString();
 };
 
+// Orçamento de teste pesado: duas migrações completas, ao mesmo tempo, num banco recém-criado. Medido nas rodadas do verify:
+// 1,0–1,9 s com a máquina normal; passou dos 5 s padrão do bun com a máquina carregada (é o trabalho do teste, não espera).
 test("duas migrações simultâneas no mesmo banco: ambas terminam e cada migration é aplicada uma vez", async () => {
   const owner = requireOwnerUrl();
   const name = `test_${randomBytes(6).toString("hex")}`;
@@ -44,8 +47,10 @@ test("duas migrações simultâneas no mesmo banco: ambas terminam e cada migrat
     await admin.unsafe(`drop database if exists "${name}" with (force)`);
     await admin.end();
   }
-});
+}, HEAVY_TEST_MS);
 
+// Orçamento de teste pesado: uma migração completa num banco recém-criado e mais três reaplicações (uma barrada pelo
+// lock_timeout). Medido nas rodadas do verify: 1,2–2,9 s, sem folga para os 5 s padrão do bun com a máquina carregada.
 test("rls.sql e permissões do card com lock_timeout curto: tabela presa por outra sessão faz a migração falhar rápido, sem fila de travas; depois aplica igual", async () => {
   const owner = requireOwnerUrl();
   const name = `test_${randomBytes(6).toString("hex")}`;
@@ -90,4 +95,4 @@ test("rls.sql e permissões do card com lock_timeout curto: tabela presa por out
     await admin.unsafe(`drop database if exists "${name}" with (force)`);
     await admin.end();
   }
-});
+}, HEAVY_TEST_MS);
