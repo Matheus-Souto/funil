@@ -1,16 +1,16 @@
-# Cobrança de apps pelo funil, fase 1: PeticionaAqui (design)
+# Cobrança de apps pelo funil, fase 1: AppExemplo (design)
 
-Data: 24/11/2026. Dono: Matheus. Integração do lado do app: o desenvolvedor do app (no repositório do PeticionaAqui).
+Data: 24/11/2026. Dono: Matheus. Integração do lado do app: o desenvolvedor do app (no repositório do AppExemplo).
 
 ## 1. Intenção
 
-O PeticionaAqui é um SaaS para advogados. A pessoa cria a conta no app, usa 7 dias grátis sem cartão e depois paga.
-O Matheus quer que **a cobrança do PeticionaAqui passe pelo funil** por dois motivos:
+O AppExemplo é um SaaS para advogados. A pessoa cria a conta no app, usa 7 dias grátis sem cartão e depois paga.
+O Matheus quer que **a cobrança do AppExemplo passe pelo funil** por dois motivos:
 
 1. **Rastreamento e métricas num lugar só:** saber de qual anúncio do Meta veio cada cadastro e cada pagamento, mandar
    os eventos ao Meta e ver os números no painel do funil.
 2. **Validar o funil como cobrança de apps:** o funil deixa de vender só PDF e passa a cobrar para um app que tem conta
-   de usuário. O PeticionaAqui é o primeiro cliente desse formato. Outros apps do Matheus vêm depois.
+   de usuário. O AppExemplo é o primeiro cliente desse formato. Outros apps do Matheus vêm depois.
 
 O app continua sendo a **fonte da verdade do plano e do acesso**. O funil cobra, rastreia e avisa o app.
 
@@ -36,7 +36,7 @@ O app continua sendo a **fonte da verdade do plano e do acesso**. O funil cobra,
 **Não objetivos (fase 1)**
 - Recorrência mensal, troca de plano, proporcional, boleto, nota fiscal.
 - Cadastro de lojas pelo painel ou cobrança da plataforma (lojas continuam pela CLI `store-create`).
-- Recuperação por e-mail e captura de contato na loja do PeticionaAqui (o app já fala com o cliente).
+- Recuperação por e-mail e captura de contato na loja do AppExemplo (o app já fala com o cliente).
 - Abrir o funil para vendedores de fora.
 
 **Antiobjetivos (seria um fracasso mesmo funcionando)**
@@ -57,8 +57,8 @@ O app continua sendo a **fonte da verdade do plano e do acesso**. O funil cobra,
   por loja, cada um com o `webhookToken` da sua loja.
 - Sem boleto (decisão do dono). Pix e cartão, como hoje.
 - O checkout de hoje exige CPF para o Asaas e só aceita CPF (`requireCpf` em `src/lib/checkout.ts`). **Decisão do
-  dono (24/11/2026): a loja do PeticionaAqui aceita CPF ou CNPJ** (ver 7.4).
-- O pagamento do plano anual chega a R$ 4.970,00 e é **à vista** na fase 1 (parcelado é fase 3; o PeticionaAqui
+  dono (24/11/2026): a loja do AppExemplo aceita CPF ou CNPJ** (ver 7.4).
+- O pagamento do plano anual chega a R$ 4.970,00 e é **à vista** na fase 1 (parcelado é fase 3; o AppExemplo
   também define "anual cobrado de uma vez"). Oferta `app` trava `maxInstallments = 1`: no parcelado o Asaas cria uma
   cobrança por parcela e estorno de uma parcela não muda o pedido.
 
@@ -68,7 +68,7 @@ O app continua sendo a **fonte da verdade do plano e do acesso**. O funil cobra,
 |---|---|---|---|
 | **A. API servidor a servidor** (estilo Stripe Checkout) | O servidor do app chama a API do funil com uma chave da loja para registrar o início do teste e para criar um pagamento. O funil devolve uma URL curta de pagamento. Aviso de volta por webhook assinado | O app faz uma chamada antes de redirecionar. Em troca: conta não vai na URL nem pode ser forjada, origem vai de servidor para servidor, nome e e-mail chegam preenchidos, uma chave só | **Escolhida pelo dono** |
 | B. Link assinado pelo app | O app monta o link do checkout com a conta e uma assinatura HMAC; o início do teste continua precisando da API | Um passo a menos no pagamento, mas dois mecanismos de segurança, origem na URL e link reaproveitável até vencer | Descartada |
-| C. Cobrar direto no app (Asaas no PeticionaAqui) | O app liga o Asaas nas tabelas que já tem | Sem rastreamento nem métricas no funil, não valida o funil para apps | Descartada (contraria o porquê) |
+| C. Cobrar direto no app (Asaas no AppExemplo) | O app liga o Asaas nas tabelas que já tem | Sem rastreamento nem métricas no funil, não valida o funil para apps | Descartada (contraria o porquê) |
 
 Rastreamento: entre "só o pagamento" e "o caminho inteiro (teste + pagamento)", o dono escolheu **o caminho inteiro**:
 o pagamento costuma chegar 7 dias ou mais depois do clique, no limite da janela de atribuição do Meta, então o início
@@ -84,14 +84,14 @@ do teste é o evento que as campanhas conseguem otimizar.
 5. Rastrear o caminho inteiro (abordagem B do rastreamento): início do teste + pagamento.
 6. Integração pela API servidor a servidor (abordagem A).
 7. O desenvolvedor do app implementa o lado do app; o funil entrega um contrato de integração escrito.
-8. O checkout do PeticionaAqui aceita **CPF ou CNPJ** (escritórios pagam pela empresa).
+8. O checkout do AppExemplo aceita **CPF ou CNPJ** (escritórios pagam pela empresa).
 
 ## 7. Design
 
 ### 7.1 Várias lojas em produção
 
 - Produção passa de `MODE=single` para `MODE=multi`. A loja Kids continua respondendo em `checkout.moradah.com.br`
-  (via `store.domain`) e no `pagar.` atual. A loja PeticionaAqui é criada pela CLI com domínio próprio.
+  (via `store.domain`) e no `pagar.` atual. A loja AppExemplo é criada pela CLI com domínio próprio.
 - **Falta no código:** uma forma de definir o domínio de uma loja que já existe (hoje o domínio só entra no
   `store-create`). Proposta: comando de CLI `store-domain --slug <slug> --domain <host>` (operador da plataforma,
   como o `store-create`), não ação do painel. Auditado.
@@ -101,11 +101,11 @@ do teste é o evento que as campanhas conseguem otimizar.
   Turnstile, e um caminho de volta.
   **Proposta (call do assistente):** `PLATFORM_DOMAIN=checkout.moradah.com.br`; a Kids fica com `domain =
   checkout.moradah.com.br` e o `pagar.checkout.moradah.com.br` continua o mesmo, então a Kids não muda de endereço.
-  O `pagar.` continua `pagar.checkout.moradah.com.br`, então o `CARD_ORIGIN` não muda. O PeticionaAqui entra com
+  O `pagar.` continua `pagar.checkout.moradah.com.br`, então o `CARD_ORIGIN` não muda. O AppExemplo entra com
   domínio próprio.
-- **Domínio do checkout do PeticionaAqui (call do assistente):** `checkout.peticionaaqui.com.br` como `store.domain`.
+- **Domínio do checkout do AppExemplo (call do assistente):** `checkout.appexemplo.com.br` como `store.domain`.
   O cartão continua no `pagar.` único da plataforma (`pagar.checkout.moradah.com.br`), dentro do iframe: não é da
-  marca, mas o comprador não vê esse endereço. (Na conversa o assistente citou `pagar.peticionaaqui.com.br`; no `multi`
+  marca, mas o comprador não vê esse endereço. (Na conversa o assistente citou `pagar.appexemplo.com.br`; no `multi`
   o `pagar.` é um só para todas as lojas, então o nome da marca vai no domínio do checkout.) A lista de hostnames do
   Turnstile ganha esse domínio, e o Caddy ganha o bloco do domínio (lista fixa, sem curinga).
 - **Teste:** um E2E com duas lojas lado a lado (isolamento de pedidos, webhook do Asaas da outra loja ignorado, painel de
@@ -156,7 +156,7 @@ Chamado pelo servidor do app quando a pessoa clica em pagar.
 - Oferta `app` só usa Pix do Asaas e cartão (call do assistente): o Pix manual muda o valor (centavos únicos) e é
   liberado por uma pessoa no painel, o que faria o app liberar plano por ação humana.
 
-- **CPF ou CNPJ:** configuração por loja (`store.accept_cnpj`, desligada por padrão; ligada na loja do PeticionaAqui).
+- **CPF ou CNPJ:** configuração por loja (`store.accept_cnpj`, desligada por padrão; ligada na loja do AppExemplo).
   Com ela, o campo vira "CPF ou CNPJ", a validação aceita os dois (já existe `validCnpj` em
   `src/lib/payments/manual.ts`, a reaproveitar), e o cliente do Asaas é criado com o documento informado. Vale para Pix
   do Asaas e para o titular do cartão no serviço `card` (conferir se o Asaas aceita CNPJ no titular). A loja Kids não
@@ -225,7 +225,7 @@ Documento `docs/integracao-apps.md` (no funil), em português, para quem impleme
 3. Os dois endpoints com exemplos `curl` e respostas, erros (`401`, `404` oferta, `409`, `422`, `429`) e limites.
 4. Como guardar a origem no cadastro (cookies `_fbc`, `_fbp`, UTMs da URL de entrada) e o snippet de exemplo.
 5. Webhook: eventos, corpo, verificação da assinatura com exemplo em TypeScript (Web Crypto) e idempotência pelo `id`.
-6. O que o app faz em cada evento (no PeticionaAqui: `creditar_recarga_peticao` com o `pedido` como chave; ativar o
+6. O que o app faz em cada evento (no AppExemplo: `creditar_recarga_peticao` com o `pedido` como chave; ativar o
    plano anual sem recriar o teste).
 7. Ambiente de teste: loja de teste, Asaas sandbox, "Enviar teste".
 8. Lista de conferência antes de ir para produção.
@@ -240,7 +240,7 @@ Documento `docs/integracao-apps.md` (no funil), em português, para quem impleme
 4. **Contrato** `docs/integracao-apps.md` (pode ir junto do PR 2).
 5. PR de verificação: E2E com um app falso (recebe o webhook, confere assinatura) cobrindo teste → pagamento Pix →
    aviso.
-6. Migração da produção para `MODE=multi` e criação da loja PeticionaAqui: operação com o dono, fora de PR.
+6. Migração da produção para `MODE=multi` e criação da loja AppExemplo: operação com o dono, fora de PR.
 
 ## 9. Deixado para quem constrói
 

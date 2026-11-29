@@ -1,5 +1,5 @@
-import { and, asc, desc, eq, gt, lt, sql } from "drizzle-orm";
-import { cookies } from "next/headers";
+import { and, asc, desc, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
+import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ActionError, type Actor } from "@/lib/actions/core";
 import type { Role } from "@/lib/actions/permissions";
@@ -7,6 +7,7 @@ import { randomToken, sha256 } from "@/lib/crypto";
 import { db, type Tx } from "@/lib/db/client";
 import { loginAttempt, membership, session, store, users } from "@/lib/db/schema";
 import { hashPassword, verifyPassword } from "./password";
+import { PANEL_STORE_HEADER, STALE_TAB_MESSAGE } from "./tab-store";
 
 export const SESSION_COOKIE = "__Host-funil_session";
 const SESSION_DAYS = 30;
@@ -32,18 +33,21 @@ export const CHANGE_PASSWORD_PATH = "/admin/senha";
  * troca de loja apaga a sessão anterior na mesma transação); `opts.expiresAt`: mantém o prazo da sessão anterior em vez
  * de abrir outros 30 dias.
  */
-export async function createSession(userId: string, storeId: string, opts: { tx?: Tx; expiresAt?: Date } = {}): Promise<string> {
+export async function createSession(userId: string, storeId: string, opts: { tx?: Tx; expiresAt?: Date; family?: string } = {}): Promise<string> {
   const token = randomToken(32);
+  const idHash = sha256(token);
   await (opts.tx ?? db).insert(session).values({
-    idHash: sha256(token),
+    idHash,
     userId,
     storeId,
     expiresAt: opts.expiresAt ?? sql`now() + make_interval(days => ${SESSION_DAYS})`,
+    // Sessão nova (login, aceite, troca de senha) começa a própria família; a troca de loja passa a família da anterior.
+    family: opts.family ?? idHash,
   });
   return token;
 }
 
-/** Sessão válida e não expirada + membership ainda existente (papel atual). Senão, `null`. */
+/** Sessão válida (não expirada, não girada pela troca de loja) + membership ainda existente (papel atual). Senão, `null`. */
 export async function lookupSession(token: string): Promise<PanelActor | null> {
   if (!token) return null;
   const [row] = await db
@@ -51,14 +55,29 @@ export async function lookupSession(token: string): Promise<PanelActor | null> {
     .from(session)
     .innerJoin(membership, and(eq(membership.userId, session.userId), eq(membership.storeId, session.storeId)))
     .innerJoin(users, eq(users.id, session.userId))
-    .where(and(eq(session.idHash, sha256(token)), gt(session.expiresAt, sql`now()`)))
+    .where(and(eq(session.idHash, sha256(token)), gt(session.expiresAt, sql`now()`), isNull(session.revokedAt)))
     .limit(1);
   if (!row) return null;
   return { storeId: row.storeId, actor: { kind: "user", userId: row.userId, role: row.role as Role }, mustChangePassword: row.mustChangePassword };
 }
 
+/**
+ * "Sair": apaga a família inteira da sessão deste token (o login e as sessões que a troca de loja girou a partir dele),
+ * achada mesmo por um token já girado. Trava a linha do token antes (`for update`): uma troca de loja em andamento com o
+ * mesmo token termina antes, e a sucessora que ela criou entra na exclusão; se o "Sair" vem antes, a troca não acha mais
+ * a sessão e não cria sucessora.
+ */
 export async function deleteSession(token: string): Promise<void> {
-  await db.delete(session).where(eq(session.idHash, sha256(token)));
+  await db.transaction(async (tx) => {
+    const [row] = await tx
+      .select({ idHash: session.idHash, family: session.family })
+      .from(session)
+      .where(eq(session.idHash, sha256(token)))
+      .for("update");
+    if (!row) return;
+    const family = row.family ?? row.idHash;
+    await tx.delete(session).where(or(eq(session.idHash, row.idHash), eq(session.idHash, family), eq(session.family, family)));
+  });
 }
 
 const normalizeEmail = (email: string) => email.trim().toLowerCase();
@@ -183,16 +202,37 @@ export async function getPanelActor(): Promise<PanelActor | null> {
  * sem sessão válida redireciona para /admin/login; com senha temporária ainda não trocada, para a troca de senha
  * (só a própria tela de troca passa `allowPasswordChange`); com sessão devolve a loja e o ator para `runAction`.
  */
-export async function requirePanelActor(opts: { allowPasswordChange?: boolean } = {}): Promise<PanelActor> {
+export async function requirePanelActor(opts: { allowPasswordChange?: boolean; checksTabItself?: boolean } = {}): Promise<PanelActor> {
   const panel = await getPanelActor();
   if (!panel) redirect("/admin/login");
   if (panel.mustChangePassword && !opts.allowPasswordChange) redirect(CHANGE_PASSWORD_PATH);
+  // Página pedida por uma aba renderizada noutra loja (a pessoa trocou de loja em outra aba e esta navegou): numa
+  // navegação o layout do painel não é renderizado de novo, então a aba recarrega inteira (`/admin/outra-loja`). Server
+  // action não passa por aqui: a recusa com mensagem fica em `assertTabStore`, antes da ação.
+  const h = await headers();
+  const tab = h.get(PANEL_STORE_HEADER);
+  // `checksTabItself`: rota que responde a recusa ela mesma (o upload devolve 409 com a mensagem, não uma página).
+  if (!opts.checksTabItself && tab !== null && tab !== panel.storeId && !h.has("next-action")) redirect(OTHER_STORE_PATH);
   return panel;
 }
+
+/** Fora do grupo (panel): recarrega a aba inteira na loja da sessão. */
+export const OTHER_STORE_PATH = "/admin/outra-loja";
 
 /** Depois de trocar a senha (todas as sessões do usuário foram apagadas): sessão nova só para este navegador. */
 export async function renewSessionCookie(panel: PanelActor): Promise<void> {
   await setSessionCookie(await createSession(panel.actor.userId, panel.storeId));
+}
+
+/**
+ * Mutação do painel vinda de uma tela renderizada noutra loja (a pessoa trocou de loja em outra aba: o cookie é um só
+ * por navegador): recusa antes de qualquer gravação. A aba manda a loja em que foi renderizada no cabeçalho
+ * `PANEL_STORE_HEADER` (ver `(panel)/tab-store.tsx`); o valor vem do navegador, mas só é comparado com a loja da sessão,
+ * nunca usado para escolher a loja. Sem o cabeçalho também recusa (tela de fora do painel ou sem JavaScript).
+ */
+export async function assertTabStore(panel: PanelActor, tabStore?: string | null): Promise<void> {
+  const value = tabStore === undefined ? (await headers()).get(PANEL_STORE_HEADER) : tabStore;
+  if (value !== panel.storeId) throw new ActionError("conflict", STALE_TAB_MESSAGE, { staleTab: true });
 }
 
 /** Token do cookie de sessão deste navegador (vazio sem cookie). Só para quem gira a sessão (troca de loja). */

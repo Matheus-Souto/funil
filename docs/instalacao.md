@@ -956,8 +956,10 @@ dono" (ou "Sair da loja"). Os tokens MCP que você criou são revogados nesse pa
 
 **Várias lojas.** No `MODE=multi`, quem está em mais de uma loja vê "Suas lojas" no rodapé do menu (e no "Mais", no
 celular). Escolher uma loja troca a loja do painel ali mesmo, sem pedir a senha de novo, com o papel que a pessoa tem
-naquela loja; a sessão é renovada na troca (a anterior deixa de valer). O próximo login no painel da plataforma abre na
-última loja escolhida.
+naquela loja; a sessão é renovada na troca (a anterior deixa de valer). A troca só existe no endereço do painel da
+plataforma (`DOMAIN`). O próximo login no painel da plataforma abre na última loja escolhida. Com outra aba do painel
+aberta na loja anterior, ela não salva nada ("Você trocou de loja em outra aba. Recarregue a página.") e, ao navegar,
+recarrega já na loja atual. "Sair" encerra a sessão deste navegador em todas as lojas.
 
 **Proxy e CDN: não registre a URL de `/admin/convite/`.** O token do convite vai no caminho da URL, como em `/sair/` e
 `/api/mcp/upload/`: desligue o log de URL para `/admin/convite/` no proxy ou CDN. A página já manda

@@ -5,6 +5,7 @@ import { ActionError, runAction } from "@/lib/actions/core";
 import { ackAlert, alertSeller, listAlerts, listDeliveryFailures } from "@/lib/alerts";
 import { hashPassword } from "@/lib/auth/password";
 import { createSession, lookupSession, SESSION_COOKIE } from "@/lib/auth/session";
+import { PANEL_STORE_HEADER, STALE_TAB_MESSAGE } from "@/lib/auth/tab-store";
 import { connectionsStatus } from "@/lib/connections";
 import { sha256 } from "@/lib/crypto";
 import { withStore } from "@/lib/db/client";
@@ -30,15 +31,23 @@ import { createFakeAsaas } from "./fakes/asaas";
 import { panelCall, seedManyOrders, seedOrder, seedPanelStore, type PanelStore } from "./panel-helpers";
 
 // Cookies e cabeçalhos controláveis no lugar dos do Next (que só existem dentro de uma requisição): as server actions da
-// Equipe e do aceite do convite leem a sessão e gravam o cookie.
+// Equipe e do aceite do convite leem a sessão e gravam o cookie. O cabeçalho da loja da aba (`PANEL_STORE_HEADER`) vem,
+// por padrão, da loja da sessão do cookie (a aba renderizada na loja atual); `tabStore` simula uma aba de outra loja.
 const jar = new Map<string, string>();
+let tabStore: string | null | undefined;
 mock.module("next/headers", () => ({
   cookies: async () => ({
     get: (name: string) => (jar.has(name) ? { name, value: jar.get(name)! } : undefined),
     set: (name: string, value: string) => void jar.set(name, value),
     delete: (name: string) => void jar.delete(name),
   }),
-  headers: async () => new Headers({ host: "localhost:3000" }),
+  headers: async () => {
+    const h = new Headers({ host: "localhost:3000", "next-action": "teste" });
+    const cookie = jar.get(SESSION_COOKIE);
+    const tab = tabStore !== undefined ? tabStore : cookie ? ((await lookupSession(cookie))?.storeId ?? null) : null;
+    if (tab) h.set(PANEL_STORE_HEADER, tab);
+    return h;
+  },
 }));
 
 let t: TestDb;
@@ -49,7 +58,10 @@ afterAll(async () => {
   setAsaasFetchForTests();
   await t.drop();
 });
-afterEach(() => setAsaasFetchForTests());
+afterEach(() => {
+  setAsaasFetchForTests();
+  tabStore = undefined;
+});
 
 const codeOf = (e: unknown) => (e instanceof ActionError ? e.code : String(e));
 const fails = (p: Promise<unknown>) => p.then(() => "ok", codeOf);
@@ -919,6 +931,47 @@ describe("Equipe e convites: server actions", () => {
     expect(now).toMatchObject({ storeId, actor: { kind: "user", userId: u!.id, role: "traffic" } });
   });
 
+  test("duas abas: depois de trocar de loja em outra aba, o formulário antigo não grava em loja nenhuma", async () => {
+    const actions = await import("@/app/admin/(panel)/actions");
+    const a = await seedStore("Loja A");
+    const b = await seedStore("Loja B");
+    const me = await member(a.storeId, "owner");
+    await t.ownerDb.insert(membership).values({ userId: me.userId, storeId: b.storeId, role: "owner" });
+    // A outra aba trocou para B: o cookie (um só por navegador) agora é da sessão de B; esta aba foi renderizada em A.
+    jar.set(SESSION_COOKIE, await createSession(me.userId, b.storeId));
+    tabStore = a.storeId;
+    const pix = { key: "pix@loja-a.com.br", name: "Loja A", city: "Sao Paulo" };
+    const settings = { storeName: "Nome errado" };
+    const results = [
+      await actions.savePixManualAction(pix),
+      await actions.updateSettingsAction(settings),
+      await actions.createOfferAction({ name: "Oferta de A", slug: "oferta-a", priceCents: 990, methods: ["pix"], pixMode: "manual", productIds: [] }),
+      await actions.createMcpTokenAction({ name: "agente", role: "reader" }),
+      await actions.inviteAction({ email: newEmail(), role: "support" }),
+    ];
+    for (const r of results) expect(r).toEqual({ ok: false, error: STALE_TAB_MESSAGE, code: "conflict" });
+    // Nada mudou no banco, nem em B (a loja da sessão) nem em A.
+    for (const storeId of [a.storeId, b.storeId]) {
+      expect(await t.ownerDb.select().from(integration).where(eq(integration.storeId, storeId))).toEqual([]);
+      expect(await t.ownerDb.select().from(offer).where(eq(offer.storeId, storeId))).toEqual([]);
+      expect(await t.ownerDb.select().from(mcpToken).where(eq(mcpToken.storeId, storeId))).toEqual([]);
+      expect(await t.ownerDb.select().from(teamInvite).where(eq(teamInvite.storeId, storeId))).toEqual([]);
+    }
+    const names = await t.ownerDb.select({ name: store.name }).from(store).where(eq(store.id, b.storeId));
+    expect(names).toEqual([{ name: "Loja B" }]);
+    // Sem o cabeçalho (tela de fora do painel ou sem JavaScript) também recusa.
+    tabStore = null;
+    expect(await actions.savePixManualAction(pix)).toEqual({ ok: false, error: STALE_TAB_MESSAGE, code: "conflict" });
+    // A troca de loja a partir da aba antiga também é recusada com a mesma mensagem.
+    tabStore = a.storeId;
+    expect(await actions.switchStoreAction(a.storeId)).toEqual({ ok: false, error: STALE_TAB_MESSAGE, code: "conflict" });
+    // A aba recarregada (renderizada em B) grava em B.
+    tabStore = b.storeId;
+    expect(await actions.savePixManualAction(pix)).toMatchObject({ ok: true });
+    expect(await t.ownerDb.select().from(integration).where(eq(integration.storeId, b.storeId))).toHaveLength(1);
+    expect(await t.ownerDb.select().from(integration).where(eq(integration.storeId, a.storeId))).toEqual([]);
+  });
+
   test("switchStoreAction: no MODE=single (o dos testes) a troca é recusada; cookie e sessão continuam os mesmos", async () => {
     const { switchStoreAction } = await import("@/app/admin/(panel)/actions");
     const a = await seedStore();
@@ -1034,7 +1087,7 @@ describe("server actions das chaves de integração (cartão do app em Conexões
   test("createIntegrationKeyAction cria token com papel integration (a chave volta só no data); revokeIntegrationKeyAction só revoga chave integration", async () => {
     const { createIntegrationKeyAction, createMcpTokenAction, revokeIntegrationKeyAction } = await import("@/app/admin/(panel)/actions");
     const { storeId } = await ownerLoggedIn();
-    const created = await createIntegrationKeyAction("PeticionaAqui");
+    const created = await createIntegrationKeyAction("AppExemplo");
     expect(created).toMatchObject({ ok: true, message: "Chave criada." });
     if (!created.ok) return;
     expect(created.data.role).toBe("integration");

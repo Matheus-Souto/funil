@@ -64,17 +64,29 @@ export const membership = pgTable(
   ],
 );
 
-export const session = pgTable("session", {
-  idHash: text("id_hash").primaryKey(),
-  userId: uuid("user_id")
-    .notNull()
-    .references(() => users.id, { onDelete: "cascade" }),
-  storeId: uuid("store_id")
-    .notNull()
-    .references(() => store.id, { onDelete: "cascade" }),
-  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const session = pgTable(
+  "session",
+  {
+    idHash: text("id_hash").primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    storeId: uuid("store_id")
+      .notNull()
+      .references(() => store.id, { onDelete: "cascade" }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    /**
+     * Família da sessão do navegador: o `id_hash` da sessão do login, herdado pelas sessões que a troca de loja gira a
+     * partir dela. Sair com qualquer token da família (inclusive um já girado) apaga a família inteira. Nula (sessões
+     * anteriores a esta coluna) = a família é o próprio `id_hash`.
+     */
+    family: text("family"),
+    /** Girada pela troca de loja: não abre mais o painel, mas continua achando a família para o "Sair". */
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (t) => [index("session_family_idx").on(t.family)],
+);
 
 // Com RLS (enable_store_rls na migration).
 export const auditLog = pgTable("audit_log", {

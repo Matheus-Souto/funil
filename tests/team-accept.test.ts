@@ -9,7 +9,7 @@ import { hashPassword, verifyPassword } from "@/lib/auth/password";
 import { UNKNOWN_IP } from "@/lib/client-ip";
 import { sha256 } from "@/lib/crypto";
 import { auditLog, loginAttempt, membership, teamInvite, users } from "@/lib/db/schema";
-import { acceptInvite, inviteInfo } from "@/lib/team/accept";
+import { NO_INVITE_STORE, acceptInvite, inviteInfo } from "@/lib/team/accept";
 import { TEAM, inviteTokenHash } from "@/lib/team/rules";
 import { HEAVY_TEST_MS, createTestDb, seedStore, type TestDb } from "./db";
 
@@ -441,3 +441,38 @@ async function waitForAdvisoryWaiter(): Promise<void> {
     await new Promise<void>((r) => setImmediate(r));
   }
 }
+
+describe("convite sem loja conhecida (NO_INVITE_STORE: ?loja= inexistente ou host sem loja)", () => {
+  const signature = (e: ActionError) => `${e.code}|${e.message}`;
+
+  test("aceite: a mesma validação, o mesmo limite por IP e a mesma recusa de um token inválido numa loja que existe", async () => {
+    const { storeId } = await seedStore();
+    const bad = { token: newToken(), mode: "new" as const, name: "", password: "curta" };
+    const unknown = { token: newToken(), mode: "new" as const, name: "Pessoa", password: NEW_PASSWORD };
+    // Entrada inválida: a mesma resposta com e sem loja (a validação vem antes de olhar a loja).
+    expect(signature(await failure(runAction(acceptInvite, publicCall(NO_INVITE_STORE), bad)))).toBe(signature(await failure(runAction(acceptInvite, publicCall(storeId), bad))));
+    // Token que não existe: a mesma recusa com e sem loja.
+    expect(signature(await failure(runAction(acceptInvite, publicCall(NO_INVITE_STORE), unknown)))).toBe(signature(await failure(runAction(acceptInvite, publicCall(storeId), unknown))));
+    expect((await failure(runAction(acceptInvite, publicCall(NO_INVITE_STORE), unknown))).message).toBe(GONE);
+    // O limite por IP conta igual: estourado sem loja, recusa também numa loja que existe (e vice-versa).
+    const ip = newIp();
+    for (let i = 0; i < TEAM.acceptPerIp; i++) await failure(runAction(acceptInvite, publicCall(NO_INVITE_STORE, ip), unknown));
+    expect((await failure(runAction(acceptInvite, publicCall(storeId, ip), unknown))).code).toBe("rate_limited");
+    expect((await failure(runAction(acceptInvite, publicCall(NO_INVITE_STORE, ip), unknown))).code).toBe("rate_limited");
+    // Um convite de verdade não vale pela loja nula (o par loja/token não existe).
+    const inv = await seedInvite(storeId);
+    expect((await failure(runAction(acceptInvite, publicCall(NO_INVITE_STORE), { token: inv.token, mode: "new", name: "Pessoa", password: NEW_PASSWORD }))).message).toBe(GONE);
+    expect((await inviteRow(inv.inviteId)).status).toBe("pending");
+  }, HEAVY_TEST_MS);
+
+  test("página: o mesmo nada de um token inválido, contando no limite por IP", async () => {
+    const { storeId } = await seedStore();
+    const inv = await seedInvite(storeId);
+    expect(await runAction(inviteInfo, publicCall(NO_INVITE_STORE), { token: inv.token })).toBeNull();
+    const ip = newIp();
+    for (let i = 0; i < TEAM.inviteInfoPerIp; i++) await runAction(inviteInfo, publicCall(NO_INVITE_STORE, ip), { token: newToken() });
+    // Limite gasto pela loja nula: a página da loja de verdade também responde nada para este IP.
+    expect(await runAction(inviteInfo, publicCall(storeId, ip), { token: inv.token })).toBeNull();
+    expect(await runAction(inviteInfo, publicCall(storeId), { token: inv.token })).not.toBeNull();
+  });
+});

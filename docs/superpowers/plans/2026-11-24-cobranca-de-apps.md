@@ -1,8 +1,8 @@
-# Cobrança de apps pelo funil, fase 1 (PeticionaAqui): plano de implementação
+# Cobrança de apps pelo funil, fase 1 (AppExemplo): plano de implementação
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** o funil passa a cobrar para um app com conta de usuário: registra o início do teste e cria pagamentos pela API, cobra o plano anual e pacotes fixos de créditos, avisa o app por webhook assinado e mostra a conversão teste → pagante por campanha, com o PeticionaAqui como segunda loja em produção.
+**Goal:** o funil passa a cobrar para um app com conta de usuário: registra o início do teste e cria pagamentos pela API, cobra o plano anual e pacotes fixos de créditos, avisa o app por webhook assinado e mostra a conversão teste → pagante por campanha, com o AppExemplo como segunda loja em produção.
 
 **Architecture:** chave de integração = token da loja (`mcp_token`) com o papel novo `integration`, que só abre a API `/api/integracao/v1/*`. Oferta ganha `delivery = 'app'`: sem PDF, à vista, só Pix do Asaas ou cartão, com `app_code`. O app cria uma sessão de pagamento (servidor a servidor) e redireciona para `/c/<oferta>?s=<id>`; o pedido pago enfileira `notify_app` em vez de `deliver_order`. O início do teste vira `app_trial` + evento `StartTrial` no Meta.
 
@@ -77,7 +77,7 @@
   3. Antes de reiniciar: `docker compose exec app store-domain --slug <slug da Kids> --domain checkout.moradah.com.br` (funciona com `MODE=multi` passado por `-e`, como no smoke).
   4. Reiniciar `app` e `card`; conferir `/api/health`, abrir `/c/<oferta>` da Kids, `pagar.checkout.moradah.com.br/form.js`, login no painel.
   5. Caminho de volta: `.env` antigo + `docker compose up -d` (o `store.domain` preenchido não atrapalha o `single`).
-  6. Nova loja: `store-create --name PeticionaAqui --slug peticionaaqui --owner-email <e-mail> --domain checkout.peticionaaqui.com.br`; DNS (nuvem cinza) e `Caddyfile.local` (lista fixa) com o domínio novo; hostname no widget do Turnstile; segundo webhook no Asaas com o `webhookToken` da loja nova.
+  6. Nova loja: `store-create --name AppExemplo --slug appexemplo --owner-email <e-mail> --domain checkout.appexemplo.com.br`; DNS (nuvem cinza) e `Caddyfile.local` (lista fixa) com o domínio novo; hostname no widget do Turnstile; segundo webhook no Asaas com o `webhookToken` da loja nova.
 - [ ] **Step 2:** `bun run check` → OK; commit `docs(lojas): roteiro para passar a produção para várias lojas`.
 
 > PR 1 = Tasks 1–2. **PR de verificação V1** (separado, depois do merge do PR 1, toca `e2e/` e talvez `scripts/verify.sh`): E2E com duas lojas lado a lado (pedidos isolados, webhook do Asaas de uma loja ignorado pela outra com 200, painel de uma sem dados da outra). Desenho do V1 combinado com o dono antes, porque o verify hoje sobe o app em `single`.
@@ -279,10 +279,10 @@
 - Create: `docs/integracao-apps.md`
 - Modify: `docs/instalacao.md` (link na seção de Conexões)
 
-- [ ] **Step 1:** escrever o contrato (§7.10, oito partes), com: exemplos `curl` reais dos dois endpoints e das respostas de erro da Task 4; o corpo exato dos eventos da Task 9; verificação da assinatura em TypeScript com Web Crypto (`crypto.subtle.importKey` HMAC SHA-256, comparação em tempo constante, janela de 5 min); idempotência pelo `id`; o que o PeticionaAqui faz em cada evento (`creditar_recarga_peticao(tenant, quantidade, pedido)` com o `pedido` como chave; ativar plano anual sem recriar o teste; `pagamento.reembolsado` e `pagamento.contestado` tiram o que foi liberado; `pagamento.restabelecido` devolve); como guardar a origem no cadastro (UTMs da URL de entrada, cookies `_fbc` e `_fbp`); lista de conferência de produção. Nenhum segredo real; chaves de exemplo sem formato de segredo (usar `<CHAVE_DA_LOJA>`).
+- [ ] **Step 1:** escrever o contrato (§7.10, oito partes), com: exemplos `curl` reais dos dois endpoints e das respostas de erro da Task 4; o corpo exato dos eventos da Task 9; verificação da assinatura em TypeScript com Web Crypto (`crypto.subtle.importKey` HMAC SHA-256, comparação em tempo constante, janela de 5 min); idempotência pelo `id`; o que o AppExemplo faz em cada evento (`creditar_recarga_peticao(tenant, quantidade, pedido)` com o `pedido` como chave; ativar plano anual sem recriar o teste; `pagamento.reembolsado` e `pagamento.contestado` tiram o que foi liberado; `pagamento.restabelecido` devolve); como guardar a origem no cadastro (UTMs da URL de entrada, cookies `_fbc` e `_fbp`); lista de conferência de produção. Nenhum segredo real; chaves de exemplo sem formato de segredo (usar `<CHAVE_DA_LOJA>`).
 - [ ] **Step 2:** conferir cada exemplo contra o código das Tasks 4, 6, 7 e 9 (nomes de campos, códigos HTTP). `bun run check` → OK.
 - [ ] **Step 3:** commit `docs(apps): contrato de integração para apps`.
 
 > PR 2 = Tasks 3–13. **PR de verificação V2** (depois do merge do PR 2): E2E com um app falso em `e2e/fakes/` que recebe o webhook e confere a assinatura, cobrindo teste → sessão → Pix do Asaas falso pago → `pagamento.confirmado`, e sessão vencida.
 >
-> **Operação com o dono (fora de PR):** migração da produção (roteiro da Task 2), criação da loja PeticionaAqui, ofertas `start_anual`, `plus_anual`, `firma_anual` e pacotes de créditos com os preços aprovados pelo desenvolvedor do app, `accept_cnpj` ligado, chave e webhook configurados.
+> **Operação com o dono (fora de PR):** migração da produção (roteiro da Task 2), criação da loja AppExemplo, ofertas `start_anual`, `plus_anual`, `firma_anual` e pacotes de créditos com os preços aprovados pelo desenvolvedor do app, `accept_cnpj` ligado, chave e webhook configurados.

@@ -8,7 +8,8 @@ import { createSession, destroySession, MAX_EMAIL_LENGTH, MAX_PASSWORD_LENGTH, s
 import { clientIpFrom } from "@/lib/client-ip";
 import { env } from "@/lib/env";
 import { inviteStoreFor, setupFirstRun } from "@/lib/stores";
-import { acceptInvite } from "@/lib/team/accept";
+import { acceptInvite, NO_INVITE_STORE } from "@/lib/team/accept";
+import { inviteAcceptUrl } from "@/lib/team/invites";
 
 const field = (f: FormData, k: string) => (typeof f.get(k) === "string" ? (f.get(k) as string) : "");
 
@@ -81,13 +82,16 @@ export async function acceptInviteAction(_prev: AcceptState, form: FormData): Pr
   if (token.length > 200 || password.length > MAX_PASSWORD_LENGTH || name.length > 100) return { error: ACCEPT_ERROR.invalid_input, ...keep };
   if (mode === "new" && password !== field(form, "confirmPassword")) return { error: "As senhas não conferem.", ...keep };
   const h = await headers();
-  const found = (await inviteStoreFor(h.get("host") ?? "", field(form, "loja") || undefined))?.store;
-  if (!found) return { gone: true };
+  const where = await inviteStoreFor(h.get("host") ?? "", field(form, "loja") || undefined);
+  // Host de loja no MODE=multi (página aberta antes do painel único): o aceite é no host do painel. Nada é consumido
+  // nem nenhum cookie emitido aqui.
+  if (where?.moveToPanel) redirect(inviteAcceptUrl({ id: where.store.id, domain: null, slug: where.store.slug }, token));
   let out: { userId: string; storeId: string };
   try {
     out = await runAction(
       acceptInvite,
-      { storeId: found.id, actor: { kind: "public" }, origin: "public", server: { ip: clientIpFrom(h, env.TRUST_PROXY) } },
+      // Sem loja: o mesmo caminho (validação e limite por IP) numa loja sem convites, com a mesma recusa (`NO_INVITE_STORE`).
+      { storeId: where?.store.id ?? NO_INVITE_STORE, actor: { kind: "public" }, origin: "public", server: { ip: clientIpFrom(h, env.TRUST_PROXY) } },
       mode === "new" ? { token, mode, name, password } : { token, mode, password },
     );
   } catch (e) {

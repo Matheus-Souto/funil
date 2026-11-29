@@ -7,7 +7,7 @@ import { env } from "@/lib/env";
 import { dateTimeSP } from "@/lib/format";
 import { inviteStoreFor } from "@/lib/stores";
 import { inviteAcceptUrl } from "@/lib/team/invites";
-import { inviteInfo } from "@/lib/team/accept";
+import { inviteInfo, NO_INVITE_STORE } from "@/lib/team/accept";
 import { Art } from "../../blocks";
 import { BrandLogo } from "../../brand";
 import s from "../../panel.module.css";
@@ -30,9 +30,12 @@ export default async function InvitePage({ params, searchParams }: { params: Pro
   const where = await inviteStoreFor(h.get("host") ?? "", typeof loja === "string" ? loja : undefined);
   if (where?.moveToPanel) redirect(inviteAcceptUrl({ id: where.store.id, domain: null, slug: where.store.slug }, token.slice(0, 200)));
   const found = where?.store ?? null;
-  const info = found
-    ? await runAction(inviteInfo, { storeId: found.id, actor: { kind: "public" }, origin: "public", server: { ip: clientIpFrom(h, env.TRUST_PROXY) } }, { token: token.slice(0, 200) })
-    : null;
+  // Sem loja: o mesmo caminho (com o limite por IP) numa loja sem convites, para a página não dizer se a loja existe.
+  const info = await runAction(
+    inviteInfo,
+    { storeId: found?.id ?? NO_INVITE_STORE, actor: { kind: "public" }, origin: "public", server: { ip: clientIpFrom(h, env.TRUST_PROXY) } },
+    { token: token.slice(0, 200) },
+  );
   return (
     <div className={`${s.root} ${s.auth}`}>
       <header className={s.authTop}>
@@ -48,7 +51,7 @@ export default async function InvitePage({ params, searchParams }: { params: Pro
               {info.storeName} convidou você como {info.roleLabel}
             </h1>
             <p className={s.authLead}>O convite vale até {dateTimeSP(info.expiresAt)}.</p>
-            <AcceptForm token={token} storeId={found!.id} email={info.email} hasAccount={info.hasAccount} />
+            <AcceptForm token={token} storeId={found?.id ?? NO_INVITE_STORE} email={info.email} hasAccount={info.hasAccount} />
           </>
         ) : (
           <>

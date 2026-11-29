@@ -1396,7 +1396,7 @@ export function AppCard({
                 value={keyName}
                 required
                 maxLength={60}
-                placeholder="Nome da chave (ex.: PeticionaAqui produção)"
+                placeholder="Nome da chave (ex.: Meu app (produção))"
                 onChange={(e) => setKeyName(e.target.value)}
               />
               {/* Com um segredo ou chave na tela, outro "copie agora" o apagaria antes de ser copiado. */}

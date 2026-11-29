@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { PANEL_STORE_HEADER, STALE_TAB_MESSAGE } from "@/lib/auth/tab-store";
 import { handleProductUpload } from "@/lib/catalog/upload-http";
 import { listProducts } from "@/lib/catalog/products";
 import { runAction, type Actor } from "@/lib/actions/core";
@@ -29,7 +30,8 @@ const list = (storeId: string) => runAction(listProducts, { storeId, actor: acto
 function upload(body: BodyInit | null, panel: PanelActor, query = "name=Curso&fileName=curso.pdf", headers: Record<string, string> = {}) {
   const req = new Request(`http://localhost/admin/api/products/upload?${query}`, {
     method: "POST",
-    headers: { "content-type": "application/pdf", ...headers },
+    // A tela que envia é da loja da sessão (a aba renderizada nela); `headers` pode trocar para simular outra aba.
+    headers: { "content-type": "application/pdf", [PANEL_STORE_HEADER]: panel.storeId, ...headers },
     body,
     // @ts-expect-error necessário para corpo em stream no runtime
     duplex: "half",
@@ -82,6 +84,20 @@ describe("rota de upload do PDF", () => {
     const res = await upload(body, asPanel(storeId), undefined, { "content-length": String(LIMIT + 1) });
     expect(res.status).toBe(413);
     expect(state.pulls).toBe(0);
+  });
+
+  test("tela de outra loja (troca de loja em outra aba) ou sem o cabeçalho: 409 com a mensagem, sem ler o corpo nem criar nada", async () => {
+    const { storeId } = await seedStore();
+    const other = await seedStore();
+    for (const tab of [other.storeId, ""]) {
+      const { state, body } = endless();
+      const res = await upload(body, asPanel(storeId), undefined, { [PANEL_STORE_HEADER]: tab });
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: STALE_TAB_MESSAGE });
+      expect(state.pulls).toBe(0);
+    }
+    expect(await list(storeId)).toEqual([]);
+    expect(await list(other.storeId)).toEqual([]);
   });
 
   test("sem permissão products.write: 403 sem ler o corpo", async () => {

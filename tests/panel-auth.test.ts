@@ -4,6 +4,7 @@ import { join, relative } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { hashPassword } from "@/lib/auth/password";
 import { createSession, SESSION_COOKIE } from "@/lib/auth/session";
+import { PANEL_STORE_HEADER } from "@/lib/auth/tab-store";
 import { membership, users } from "@/lib/db/schema";
 import { createTestDb, seedStore, type TestDb } from "./db";
 
@@ -15,8 +16,9 @@ mock.module("next/headers", () => ({
     set: () => undefined,
     delete: (name: string) => void jar.delete(name),
   }),
-  headers: async () => new Headers(),
+  headers: async () => reqHeaders,
 }));
+let reqHeaders = new Headers();
 
 const { requirePanelActor } = await import("@/lib/auth/session");
 
@@ -27,7 +29,10 @@ beforeAll(async () => {
 afterAll(async () => {
   await t.drop();
 });
-beforeEach(() => jar.clear());
+beforeEach(() => {
+  jar.clear();
+  reqHeaders = new Headers();
+});
 
 const PANEL_DIR = join(import.meta.dir, "..", "src", "app", "admin", "(panel)");
 const files = [...new Glob("**/*.{ts,tsx}").scanSync(PANEL_DIR)].sort();
@@ -60,6 +65,31 @@ describe("requirePanelActor", () => {
     await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role: "admin" });
     jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
     expect(await requirePanelActor()).toEqual({ storeId, actor: { kind: "user", userId: u!.id, role: "admin" }, mustChangePassword: false });
+  });
+
+  test("aba renderizada noutra loja (troca em outra aba): a página recarrega a aba inteira; server action e rota que responde sozinha não", async () => {
+    const a = await seedStore();
+    const b = await seedStore();
+    const [u] = await t.ownerDb
+      .insert(users)
+      .values({ email: `abas.${crypto.randomUUID()}@exemplo.com`, name: "Abas", passwordHash: await hashPassword("senha-correta-123") })
+      .returning({ id: users.id });
+    await t.ownerDb.insert(membership).values([
+      { userId: u!.id, storeId: a.storeId, role: "owner" },
+      { userId: u!.id, storeId: b.storeId, role: "owner" },
+    ]);
+    jar.set(SESSION_COOKIE, await createSession(u!.id, b.storeId));
+    // Primeira carga da página (documento, sem o cabeçalho) e aba da loja da sessão: abrem normalmente.
+    expect(await requirePanelActor()).toMatchObject({ storeId: b.storeId });
+    reqHeaders = new Headers({ [PANEL_STORE_HEADER]: b.storeId });
+    expect(await requirePanelActor()).toMatchObject({ storeId: b.storeId });
+    // Navegação de uma aba renderizada em A: recarga inteira (o layout com a sidebar de A não é reaproveitado).
+    reqHeaders = new Headers({ [PANEL_STORE_HEADER]: a.storeId });
+    expect(await redirectTarget(() => requirePanelActor())).toBe("/admin/outra-loja");
+    // Server action e o upload (`checksTabItself`) não redirecionam: a recusa com mensagem fica com eles.
+    expect(await requirePanelActor({ checksTabItself: true })).toMatchObject({ storeId: b.storeId });
+    reqHeaders = new Headers({ [PANEL_STORE_HEADER]: a.storeId, "next-action": "abc" });
+    expect(await requirePanelActor()).toMatchObject({ storeId: b.storeId });
   });
 
   test("senha temporária: toda página/ação vai para a troca de senha; só a tela de troca passa", async () => {

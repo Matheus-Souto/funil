@@ -2,6 +2,7 @@
 
 // Server actions do painel. TODAS começam por requirePanelActor() (o layout não protege ações: elas são endpoints POST)
 // e só chamam runAction com o ator da sessão. Nenhuma regra de negócio aqui.
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ActionError, runAction, type Action } from "@/lib/actions/core";
 import { ackAlert } from "@/lib/alerts";
@@ -9,7 +10,7 @@ import { rotateAppWebhookSecret, saveAppWebhook, testAppWebhook } from "@/lib/ap
 import { resendAppNotice } from "@/lib/apps/webhook";
 import { changePassword, revokeMemberSessions } from "@/lib/auth/account";
 import { PASSWORD_REFUSALS } from "@/lib/auth/confirm";
-import { currentSessionToken, destroySession, renewSessionCookie, requirePanelActor, setSessionCookie, type PanelActor } from "@/lib/auth/session";
+import { assertTabStore, currentSessionToken, destroySession, renewSessionCookie, requirePanelActor, setSessionCookie, type PanelActor } from "@/lib/auth/session";
 import { archiveCoupon, createCoupon, updateCoupon } from "@/lib/coupons/actions";
 import { createOffer, setOfferPixel, setOfferProducts, setOfferSlug, updateOffer, updateOfferPrice } from "@/lib/catalog/offers";
 import { saveSmtp, testSmtp } from "@/lib/delivery/mailer";
@@ -49,8 +50,14 @@ function describe(e: ActionError): string {
   return e.message;
 }
 
+/**
+ * Ponto único das mutações do painel: toda server action que muda dados passa por aqui. Antes da ação, confere que a
+ * tela foi renderizada na loja da sessão (`assertTabStore`): depois de trocar de loja em outra aba, um formulário antigo
+ * não grava na loja nova.
+ */
 async function call<I, O>(panel: PanelActor, action: Action<I, O>, input: unknown, message?: (o: O) => string): Promise<ActionResult<O>> {
   try {
+    await assertTabStore(panel);
     const data = await runAction(action, { storeId: panel.storeId, actor: panel.actor, origin: "panel" }, input);
     return { ok: true, data, ...(message ? { message: message(data) } : {}) };
   } catch (e) {
@@ -169,15 +176,18 @@ export async function leaveStoreAction() {
 export async function switchStoreAction(storeId: string) {
   const panel = await requirePanelActor();
   try {
+    await assertTabStore(panel);
+    const host = (await headers()).get("host") ?? "";
     const out = await runAction(
       switchStore,
-      { storeId: panel.storeId, actor: panel.actor, origin: "panel", server: { sessionToken: await currentSessionToken() } },
+      { storeId: panel.storeId, actor: panel.actor, origin: "panel", server: { sessionToken: await currentSessionToken(), host } },
       { storeId },
     );
     await setSessionCookie(out.token);
   } catch (e) {
     if (!(e instanceof ActionError)) throw e;
-    return { ok: false as const, error: "Não foi possível abrir esta loja. Atualize a página e tente de novo.", code: e.code };
+    const error = (e.details as { staleTab?: boolean } | undefined)?.staleTab ? e.message : "Não foi possível abrir esta loja. Atualize a página e tente de novo.";
+    return { ok: false as const, error, code: e.code };
   }
   redirect("/admin");
 }

@@ -1,16 +1,15 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ActionError, runAction } from "@/lib/actions/core";
 import { hasPermission } from "@/lib/actions/permissions";
 import { CHANGE_PASSWORD_PATH, getPanelActor, getPanelIdentity } from "@/lib/auth/session";
-import { env } from "@/lib/env";
 import { errorFields, log } from "@/lib/log";
 import { pendingApprovalsCount } from "@/lib/mcp/approvals";
 import { orderCounts } from "@/lib/orders/panel";
 import { ROLE_LABEL } from "@/lib/orders/labels";
-import { needsSetup } from "@/lib/stores";
+import { isPanelHost, needsSetup } from "@/lib/stores";
 import { accountStores } from "@/lib/team/members";
 import { PIcon } from "../icons";
 import s from "../panel.module.css";
@@ -18,6 +17,8 @@ import { logoutAction } from "./actions";
 import { TabBar, type NavEntry } from "./nav";
 import { BrandLogo } from "../brand";
 import { PanelShell } from "./sidebar";
+import { TabStore } from "./tab-store";
+import { tabStoreScript } from "@/lib/auth/tab-store";
 
 export const dynamic = "force-dynamic";
 
@@ -78,11 +79,16 @@ export default async function PanelLayout({ children }: { children: ReactNode })
       return [];
     },
   );
-  const stores = env.MODE === "multi" && mine.length > 1 ? mine.map((x) => ({ storeId: x.storeId, name: x.name, current: x.current })) : [];
+  // A troca só vale no host do painel (`account.switchStore` recusa nos outros): fora dele, "Suas lojas" não aparece.
+  const onPanelHost = isPanelHost((await headers()).get("host") ?? "");
+  const stores = onPanelHost && mine.length > 1 ? mine.map((x) => ({ storeId: x.storeId, name: x.name, current: x.current })) : [];
   const canLeave = mine.find((x) => x.current)?.canLeave ?? false;
 
   return (
     <div className={s.root}>
+      {/* Antes de qualquer script do painel: o `fetch` da aba passa a mandar a loja em que ela foi renderizada. */}
+      <script dangerouslySetInnerHTML={{ __html: tabStoreScript(panel.storeId) }} />
+      <TabStore storeId={panel.storeId} />
       <a href="#conteudo" className={s.srOnly}>
         Pular para o conteúdo
       </a>

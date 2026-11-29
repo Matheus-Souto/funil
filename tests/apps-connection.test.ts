@@ -291,7 +291,7 @@ describe("chaves de integração", () => {
   test("a tela de Tokens MCP (padrão) não lista as chaves integration; o cartão do app lista só elas", async () => {
     const { panel } = await ownerStore();
     const mcp = await runAction(createMcpToken, panel, { name: "Claude da loja", role: "reader" });
-    const key = await runAction(createMcpToken, panel, { name: "PeticionaAqui", role: "integration" });
+    const key = await runAction(createMcpToken, panel, { name: "AppExemplo", role: "integration" });
     expect((await runAction(listMcpTokens, panel, {})).map((x) => x.id)).toEqual([mcp.id]);
     expect((await runAction(listMcpTokens, panel, { kind: "mcp" })).map((x) => x.id)).toEqual([mcp.id]);
     expect((await runAction(listMcpTokens, panel, { kind: "integration" })).map((x) => x.id)).toEqual([key.id]);
@@ -300,7 +300,7 @@ describe("chaves de integração", () => {
   test("revogar com onlyRole integration não alcança token do MCP; alcança a chave", async () => {
     const { storeId, panel } = await ownerStore();
     const mcp = await runAction(createMcpToken, panel, { name: "Claude da loja", role: "reader" });
-    const key = await runAction(createMcpToken, panel, { name: "PeticionaAqui", role: "integration" });
+    const key = await runAction(createMcpToken, panel, { name: "AppExemplo", role: "integration" });
     expect(await code(runAction(revokeMcpToken, panel, { id: mcp.id, onlyRole: "integration" }))).toBe("not_found");
     expect(await runAction(revokeMcpToken, panel, { id: key.id, onlyRole: "integration" })).toEqual({ revoked: true });
     const rows = await withStore(storeId, (tx) => tx.select({ id: mcpToken.id, revokedAt: mcpToken.revokedAt }).from(mcpToken));
