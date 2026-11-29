@@ -18,7 +18,6 @@ import { TabBar, type NavEntry } from "./nav";
 import { BrandLogo } from "../brand";
 import { PanelShell } from "./sidebar";
 import { TabStore } from "./tab-store";
-import { tabStoreScript } from "@/lib/auth/tab-store";
 
 export const dynamic = "force-dynamic";
 
@@ -86,8 +85,10 @@ export default async function PanelLayout({ children }: { children: ReactNode })
 
   return (
     <div className={s.root}>
-      {/* Antes de qualquer script do painel: o `fetch` da aba passa a mandar a loja em que ela foi renderizada. */}
-      <script dangerouslySetInnerHTML={{ __html: tabStoreScript(panel.storeId) }} />
+      {/* Primeira carga: no parse do HTML (antes da hidratação) o `fetch` da aba passa a mandar a loja da tela. Síncrono
+          de propósito: um `fetch` logo depois do carregamento já sai com a loja (arquivo pequeno, de mesma origem). */}
+      {/* eslint-disable-next-line @next/next/no-sync-scripts */}
+      <script src="/admin/aba.js" data-loja={panel.storeId} />
       <TabStore storeId={panel.storeId} />
       <a href="#conteudo" className={s.srOnly}>
         Pular para o conteúdo

@@ -4,7 +4,7 @@ import { join, relative } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { hashPassword } from "@/lib/auth/password";
 import { createSession, SESSION_COOKIE } from "@/lib/auth/session";
-import { PANEL_STORE_HEADER } from "@/lib/auth/tab-store";
+import { PANEL_STORE_HEADER, STALE_TAB_MESSAGE, TAB_STORE_FIELD } from "@/lib/auth/tab-store";
 import { membership, users } from "@/lib/db/schema";
 import { createTestDb, seedStore, type TestDb } from "./db";
 
@@ -216,7 +216,7 @@ describe("rotas do painel com sessão", () => {
     await seedOrder(s, { status: "pending", name: "Cliente Pendente" });
     await seedOrder(s, { status: "expired", name: "Cliente Expirado" });
     await login(s.storeId, "owner");
-    const ok = await GET(new Request("http://localhost/admin/orders.csv?status=paid&status=pending"));
+    const ok = await GET(new Request(`http://localhost/admin/orders.csv?status=paid&status=pending&${TAB_STORE_FIELD}=${s.storeId}`));
     expect(ok.status).toBe(200);
     expect(ok.headers.get("content-type")).toBe("text/csv; charset=utf-8");
     // As linhas da planilha: só os dois status pedidos (o cabeçalho fica na 1ª linha).
@@ -226,8 +226,33 @@ describe("rotas do painel com sessão", () => {
     expect(body).toContain("Cliente Pago");
     expect(body).toContain("Cliente Pendente");
     expect(body).not.toContain("Cliente Expirado");
-    const bad = await GET(new Request("http://localhost/admin/orders.csv?status=pago"));
+    const bad = await GET(new Request(`http://localhost/admin/orders.csv?status=pago&${TAB_STORE_FIELD}=${s.storeId}`));
     expect(bad.status).toBe(400);
+  });
+
+  test("GET /admin/orders.csv: só da loja da tela (link ou fetch da aba); faltando ou de outra loja, 409 sem gerar nada", async () => {
+    const { GET } = await import("@/app/admin/orders.csv/route");
+    const { seedOrder, seedPanelStore } = await import("./panel-helpers");
+    const s = await seedPanelStore();
+    const other = await seedPanelStore("Outra");
+    await seedOrder(s, { status: "paid", name: "Cliente da Loja" });
+    await login(s.storeId, "owner");
+    const csv = (q: string, headers: Record<string, string> = {}) => GET(new Request(`http://localhost/admin/orders.csv${q}`, { headers }));
+    for (const r of [await csv(""), await csv(`?${TAB_STORE_FIELD}=${other.storeId}`), await csv("", { [PANEL_STORE_HEADER]: other.storeId })]) {
+      expect(r.status).toBe(409);
+      expect(await r.text()).toBe(STALE_TAB_MESSAGE);
+    }
+    // Pelo cabeçalho do fetch da aba (o link de download leva a loja na query).
+    const byHeader = await csv("", { [PANEL_STORE_HEADER]: s.storeId });
+    expect(byHeader.status).toBe(200);
+    expect(await byHeader.text()).toContain("Cliente da Loja");
+  });
+
+  test("GET /admin/orders.csv: sem orders.export continua 403 (antes da conferência da loja da tela)", async () => {
+    const { GET } = await import("@/app/admin/orders.csv/route");
+    const { storeId } = await seedStore();
+    await login(storeId, "traffic");
+    expect((await GET(new Request("http://localhost/admin/orders.csv"))).status).toBe(403);
   });
 });
 

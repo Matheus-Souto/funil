@@ -295,13 +295,6 @@
       "when": 1795907344388,
       "tag": "0041_user_last_store",
       "breakpoints": true
-    },
-    {
-      "idx": 42,
-      "version": "7",
-      "when": 1795917191031,
-      "tag": "0042_session_family",
-      "breakpoints": true
     }
   ]
 }

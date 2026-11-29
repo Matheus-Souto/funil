@@ -8,9 +8,13 @@ import { hasPermission, type Role } from "@/lib/actions/permissions";
 import type { Tx } from "@/lib/db/client";
 import { membership } from "@/lib/db/schema";
 
-/** Lock da transação por loja: toda mutação de equipe passa por aqui antes de conferir donos e assentos. */
+/**
+ * Lock da transação por loja: toda mutação de equipe passa por aqui antes de conferir donos e assentos. O id vai em
+ * minúsculas: `z.uuid()` aceita maiúsculas e o Postgres compara uuid sem caixa, então a mesma loja escrita de dois jeitos
+ * daria duas chaves de lock diferentes (e duas mutações da mesma equipe sem se esperar).
+ */
 export async function lockTeam(tx: Tx, storeId: string): Promise<void> {
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"team:" + storeId}))`);
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"team:" + storeId.trim().toLowerCase()}))`);
 }
 
 /** Papel da pessoa nesta loja, ou `null` sem vínculo. */

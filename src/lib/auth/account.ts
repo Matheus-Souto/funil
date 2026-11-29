@@ -41,8 +41,8 @@ export const changePassword = defineAction({
   async run(ctx, _input, prepared) {
     const userId = userIdOf(ctx.actor);
     await ctx.tx.update(users).set({ passwordHash: prepared.passwordHash, mustChangePassword: false }).where(eq(users.id, userId));
-    const ended = await ctx.tx.delete(session).where(eq(session.userId, userId)).returning({ revokedAt: session.revokedAt });
-    return { userId, sessionsEnded: ended.filter((x) => x.revokedAt === null).length };
+    const ended = await ctx.tx.delete(session).where(eq(session.userId, userId)).returning({ idHash: session.idHash });
+    return { userId, sessionsEnded: ended.length };
   },
 });
 
@@ -60,7 +60,7 @@ export const listTeam = defineAction({
     const active = ctx.tx
       .select({ userId: session.userId, n: count().as("n") })
       .from(session)
-      .where(and(eq(session.storeId, ctx.storeId), gt(session.expiresAt, sql`now()`), isNull(session.revokedAt)))
+      .where(and(eq(session.storeId, ctx.storeId), gt(session.expiresAt, sql`now()`)))
       .groupBy(session.userId)
       .as("active");
     // Tokens MCP ainda ativos que cada pessoa criou nesta loja (o aviso de quantos serão revogados ao rebaixar/remover).
@@ -129,8 +129,7 @@ export const revokeMemberSessions = defineAction({
     const ended = await ctx.tx
       .delete(session)
       .where(and(eq(session.userId, userId), eq(session.storeId, ctx.storeId)))
-      .returning({ revokedAt: session.revokedAt });
-    // Sessões já giradas pela troca de loja saem junto, mas não contam como encerradas agora.
-    return { revoked: ended.filter((x) => x.revokedAt === null).length };
+      .returning({ idHash: session.idHash });
+    return { revoked: ended.length };
   },
 });

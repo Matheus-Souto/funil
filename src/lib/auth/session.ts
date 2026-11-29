@@ -1,10 +1,10 @@
-import { and, asc, desc, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, lt, sql } from "drizzle-orm";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ActionError, type Actor } from "@/lib/actions/core";
 import type { Role } from "@/lib/actions/permissions";
 import { randomToken, sha256 } from "@/lib/crypto";
-import { db, type Tx } from "@/lib/db/client";
+import { db } from "@/lib/db/client";
 import { loginAttempt, membership, session, store, users } from "@/lib/db/schema";
 import { hashPassword, verifyPassword } from "./password";
 import { PANEL_STORE_HEADER, STALE_TAB_MESSAGE } from "./tab-store";
@@ -28,26 +28,19 @@ export type PanelActor = {
 /** Tela de troca de senha (fora do grupo do painel, para a troca obrigatória não entrar em laço). */
 export const CHANGE_PASSWORD_PATH = "/admin/senha";
 
-/**
- * Cria a sessão (guarda só sha256 do token) e devolve o token para o cookie. `opts.tx`: na transação de quem chama (a
- * troca de loja apaga a sessão anterior na mesma transação); `opts.expiresAt`: mantém o prazo da sessão anterior em vez
- * de abrir outros 30 dias.
- */
-export async function createSession(userId: string, storeId: string, opts: { tx?: Tx; expiresAt?: Date; family?: string } = {}): Promise<string> {
+/** Cria a sessão (guarda só sha256 do token) e devolve o token para o cookie. */
+export async function createSession(userId: string, storeId: string): Promise<string> {
   const token = randomToken(32);
-  const idHash = sha256(token);
-  await (opts.tx ?? db).insert(session).values({
-    idHash,
+  await db.insert(session).values({
+    idHash: sha256(token),
     userId,
     storeId,
-    expiresAt: opts.expiresAt ?? sql`now() + make_interval(days => ${SESSION_DAYS})`,
-    // Sessão nova (login, aceite, troca de senha) começa a própria família; a troca de loja passa a família da anterior.
-    family: opts.family ?? idHash,
+    expiresAt: sql`now() + make_interval(days => ${SESSION_DAYS})`,
   });
   return token;
 }
 
-/** Sessão válida (não expirada, não girada pela troca de loja) + membership ainda existente (papel atual). Senão, `null`. */
+/** Sessão válida e não expirada + membership ainda existente (papel atual). Senão, `null`. */
 export async function lookupSession(token: string): Promise<PanelActor | null> {
   if (!token) return null;
   const [row] = await db
@@ -55,29 +48,14 @@ export async function lookupSession(token: string): Promise<PanelActor | null> {
     .from(session)
     .innerJoin(membership, and(eq(membership.userId, session.userId), eq(membership.storeId, session.storeId)))
     .innerJoin(users, eq(users.id, session.userId))
-    .where(and(eq(session.idHash, sha256(token)), gt(session.expiresAt, sql`now()`), isNull(session.revokedAt)))
+    .where(and(eq(session.idHash, sha256(token)), gt(session.expiresAt, sql`now()`)))
     .limit(1);
   if (!row) return null;
   return { storeId: row.storeId, actor: { kind: "user", userId: row.userId, role: row.role as Role }, mustChangePassword: row.mustChangePassword };
 }
 
-/**
- * "Sair": apaga a família inteira da sessão deste token (o login e as sessões que a troca de loja girou a partir dele),
- * achada mesmo por um token já girado. Trava a linha do token antes (`for update`): uma troca de loja em andamento com o
- * mesmo token termina antes, e a sucessora que ela criou entra na exclusão; se o "Sair" vem antes, a troca não acha mais
- * a sessão e não cria sucessora.
- */
 export async function deleteSession(token: string): Promise<void> {
-  await db.transaction(async (tx) => {
-    const [row] = await tx
-      .select({ idHash: session.idHash, family: session.family })
-      .from(session)
-      .where(eq(session.idHash, sha256(token)))
-      .for("update");
-    if (!row) return;
-    const family = row.family ?? row.idHash;
-    await tx.delete(session).where(or(eq(session.idHash, row.idHash), eq(session.idHash, family), eq(session.family, family)));
-  });
+  await db.delete(session).where(eq(session.idHash, sha256(token)));
 }
 
 const normalizeEmail = (email: string) => email.trim().toLowerCase();
@@ -180,15 +158,12 @@ export async function loginOnPanelHost(input: { email: string; password: string 
   return createSession(cred.userId, member.storeId);
 }
 
+/** Atributos do cookie de sessão: os mesmos na emissão e na expiração (`__Host-`: Secure, Path=/ e sem Domain). */
+const SESSION_COOKIE_ATTRS = { httpOnly: true, secure: true, sameSite: "lax", path: "/" } as const;
+
 /** Grava o cookie de sessão (só em server action ou route handler). */
 export async function setSessionCookie(token: string): Promise<void> {
-  (await cookies()).set(SESSION_COOKIE, token, {
-    httpOnly: true,
-    secure: true,
-    sameSite: "lax",
-    path: "/",
-    maxAge: SESSION_DAYS * 86_400,
-  });
+  (await cookies()).set(SESSION_COOKIE, token, { ...SESSION_COOKIE_ATTRS, maxAge: SESSION_DAYS * 86_400 });
 }
 
 /** Ator do painel a partir do cookie, ou `null`. Usado por toda página e ação do painel. */
@@ -244,7 +219,8 @@ export async function destroySession(): Promise<void> {
   const jar = await cookies();
   const token = jar.get(SESSION_COOKIE)?.value;
   if (token) await deleteSession(token);
-  jar.delete(SESSION_COOKIE);
+  // Expira com os mesmos atributos da emissão (um cookie `__Host-` sem Secure ou com outro Path não substituiria o atual).
+  jar.set(SESSION_COOKIE, "", { ...SESSION_COOKIE_ATTRS, maxAge: 0, expires: new Date(0) });
 }
 
 /** Quem está no painel (usuário; nome, endereço e cor da loja) para a moldura e os links. Tabelas globais, sem RLS. */

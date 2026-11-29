@@ -1,7 +1,7 @@
 // Gerir a equipe (spec "Equipe e convites", seções 4.1, 4.2, 7 e 8): trocar papel, remover, sair da loja e as lojas da
 // própria conta. Toda mutação pega `lockTeam` e relê, sob o lock, o papel ATUAL de quem age (`requireCurrentManager`).
 // `users`, `membership`, `session` e `store` são globais (sem RLS): toda consulta filtra pela loja e pelo usuário.
-import { and, asc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { ActionError, defineAction, type Actor } from "@/lib/actions/core";
 import type { Role } from "@/lib/actions/permissions";
@@ -12,7 +12,6 @@ import { isPanelHost } from "@/lib/stores";
 import { revokeInvitesSentBy } from "./invites";
 import { lockTeam, memberRole, requireCurrentManager } from "./lock";
 import { confirmOwnPassword, MAX_PASSWORD, PASSWORD_FOR_ROLE } from "@/lib/auth/confirm";
-import { createSession } from "@/lib/auth/session";
 import { sha256 } from "@/lib/crypto";
 import { canGrant, needsPassword, ownerCount, revokeTokensCreatedBy } from "./rules";
 
@@ -33,11 +32,10 @@ async function dropMember(tx: Tx, storeId: string, userId: string): Promise<{ se
   const ended = await tx
     .delete(session)
     .where(and(eq(session.storeId, storeId), eq(session.userId, userId)))
-    .returning({ revokedAt: session.revokedAt });
+    .returning({ idHash: session.idHash });
   const tokensRevoked = await revokeTokensCreatedBy(tx, storeId, userId);
   await revokeInvitesSentBy(tx, storeId, userId);
-  // Sessões já giradas pela troca de loja saem junto, mas não contam como encerradas agora.
-  return { sessionsEnded: ended.filter((x) => x.revokedAt === null).length, tokensRevoked };
+  return { sessionsEnded: ended.length, tokensRevoked };
 }
 
 /**
@@ -187,26 +185,23 @@ type SwitchServer = { sessionToken: string; host: string; env?: Pick<typeof env,
  * BASE_URL): o cookie é preso ao host, e num host de loja ele passaria a operar outra loja ali. Na instalação que passou
  * de `single` mantendo o domínio do checkout como BASE_URL, esse host é o do painel e a troca vale.
  *
- * O vínculo com a loja escolhida é conferido aqui (o id vem do navegador) sob o lock da equipe DELA, segurado até o
- * commit: uma remoção concorrente (que pega o mesmo lock e apaga as sessões da pessoa naquela loja) ou termina antes, e
- * a troca é recusada, ou espera a troca terminar e apaga também a sessão nova. Sem isso, a sessão criada depois da
- * remoção voltaria a valer numa readmissão. O papel da sessão nova é o daquela loja (`lookupSession` relê o vínculo).
- *
- * A sessão gira: a de quem chama fica revogada (não abre mais nada, mas guarda a família para o "Sair") e a nova, com
- * outro token, o MESMO prazo e a mesma família, é criada na mesma transação. A atualização trava a linha do token: um
- * "Sair" simultâneo com o mesmo cookie espera e apaga a família inteira, sucessora incluída (`deleteSession`). A loja
- * escolhida vira a última usada (`users.last_store_id`). A auditoria fica na loja de onde a pessoa saiu, só com o id da
- * loja escolhida e o papel (nunca o token).
+ * A troca só muda a loja da linha da sessão deste navegador (o mesmo token): o token é da mesma pessoa e a troca é
+ * autorizada aqui; o vínculo e o papel continuam relidos a cada requisição (`lookupSession`), e "Sair" segue apagando
+ * uma linha só. O vínculo com a loja escolhida (o id vem do navegador) é conferido sob o lock da equipe DELA, segurado
+ * até o commit: uma remoção concorrente (que pega o mesmo lock e apaga as sessões da pessoa naquela loja) ou termina
+ * antes, e a troca é recusada, ou espera a troca terminar e apaga também esta sessão, já na loja nova. A loja escolhida
+ * vira a última usada (`users.last_store_id`). A auditoria fica na loja de onde a pessoa saiu, só com o id da loja
+ * escolhida e o papel (nunca o token).
  */
 export const switchStore = defineAction({
   name: "account.switchStore",
-  description: "Troca a loja da sessão do painel (MODE=multi, host do painel) por outra loja em que a pessoa tem vínculo, sem novo login. A sessão atual é encerrada e uma nova é aberta na loja escolhida.",
+  description: "Troca a loja da sessão do painel (MODE=multi, host do painel) por outra loja em que a pessoa tem vínculo, sem novo login.",
   input: z.object({ storeId: z.uuid() }),
   permission: "account.self",
   // `account.self` está em TOKEN_DENIED: um token nunca chega aqui (e a ação não aparece no MCP).
   auditInput: (i) => ({ to: i.storeId }),
   auditResult: (o: { role: Role }) => ({ role: o.role }),
-  async run(ctx, input, _prepared, server?: SwitchServer): Promise<{ token: string; storeId: string; role: Role }> {
+  async run(ctx, input, _prepared, server?: SwitchServer): Promise<{ storeId: string; role: Role }> {
     const userId = userIdOf(ctx.actor);
     const e = server?.env ?? env;
     if (e.MODE !== "multi" || !server?.sessionToken) throw unavailable();
@@ -219,23 +214,21 @@ export const switchStore = defineAction({
       .where(and(eq(membership.userId, userId), eq(membership.storeId, input.storeId)))
       .limit(1);
     if (!member) throw unavailable();
-    // Só a sessão deste navegador, desta pessoa e desta loja, ainda válida: um token de outra sessão não gira nada.
-    const [old] = await ctx.tx
+    // Só a sessão deste navegador, desta pessoa e desta loja, ainda no prazo: um token de outra sessão não muda nada.
+    const [moved] = await ctx.tx
       .update(session)
-      .set({ revokedAt: sql`now()` })
+      .set({ storeId: input.storeId })
       .where(
         and(
           eq(session.idHash, sha256(server.sessionToken)),
           eq(session.userId, userId),
           eq(session.storeId, ctx.storeId),
-          isNull(session.revokedAt),
           gt(session.expiresAt, sql`now()`),
         ),
       )
-      .returning({ idHash: session.idHash, family: session.family, expiresAt: session.expiresAt });
-    if (!old) throw unavailable();
-    const token = await createSession(userId, input.storeId, { tx: ctx.tx, expiresAt: old.expiresAt, family: old.family ?? old.idHash });
+      .returning({ idHash: session.idHash });
+    if (!moved) throw unavailable();
     await ctx.tx.update(users).set({ lastStoreId: input.storeId }).where(eq(users.id, userId));
-    return { token, storeId: input.storeId, role: member.role as Role };
+    return { storeId: input.storeId, role: member.role as Role };
   },
 });

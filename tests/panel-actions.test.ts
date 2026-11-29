@@ -5,7 +5,7 @@ import { ActionError, runAction } from "@/lib/actions/core";
 import { ackAlert, alertSeller, listAlerts, listDeliveryFailures } from "@/lib/alerts";
 import { hashPassword } from "@/lib/auth/password";
 import { createSession, lookupSession, SESSION_COOKIE } from "@/lib/auth/session";
-import { PANEL_STORE_HEADER, STALE_TAB_MESSAGE } from "@/lib/auth/tab-store";
+import { PANEL_STORE_HEADER, STALE_TAB_MESSAGE, TAB_STORE_FIELD } from "@/lib/auth/tab-store";
 import { connectionsStatus } from "@/lib/connections";
 import { sha256 } from "@/lib/crypto";
 import { withStore } from "@/lib/db/client";
@@ -35,10 +35,16 @@ import { panelCall, seedManyOrders, seedOrder, seedPanelStore, type PanelStore }
 // por padrão, da loja da sessão do cookie (a aba renderizada na loja atual); `tabStore` simula uma aba de outra loja.
 const jar = new Map<string, string>();
 let tabStore: string | null | undefined;
+const cookieOpts = new Map<string, Record<string, unknown>>();
 mock.module("next/headers", () => ({
   cookies: async () => ({
     get: (name: string) => (jar.has(name) ? { name, value: jar.get(name)! } : undefined),
-    set: (name: string, value: string) => void jar.set(name, value),
+    // Cookie com maxAge 0 é a expiração: sai do jar (os atributos ficam em `cookieOpts` para o teste conferir).
+    set: (name: string, value: string, opts?: Record<string, unknown>) => {
+      cookieOpts.set(name, opts ?? {});
+      if (opts?.maxAge === 0) jar.delete(name);
+      else jar.set(name, value);
+    },
     delete: (name: string) => void jar.delete(name),
   }),
   headers: async () => {
@@ -970,6 +976,72 @@ describe("Equipe e convites: server actions", () => {
     expect(await actions.savePixManualAction(pix)).toMatchObject({ ok: true });
     expect(await t.ownerDb.select().from(integration).where(eq(integration.storeId, b.storeId))).toHaveLength(1);
     expect(await t.ownerDb.select().from(integration).where(eq(integration.storeId, a.storeId))).toEqual([]);
+  });
+
+  test("troca de senha: o formulário traz a loja da tela; faltando ou de outra loja, recusa antes de mexer na senha", async () => {
+    const { changePasswordFormAction } = await import("@/app/admin/(panel)/actions");
+    const a = await seedStore();
+    const b = await seedStore();
+    const OLD = "senha-antiga-123";
+    const [u] = await t.ownerDb.insert(users).values({ email: newEmail(), name: "Pessoa", passwordHash: await hashPassword(OLD) }).returning({ id: users.id });
+    await t.ownerDb.insert(membership).values([
+      { userId: u!.id, storeId: a.storeId, role: "owner" },
+      { userId: u!.id, storeId: b.storeId, role: "owner" },
+    ]);
+    const token = await createSession(u!.id, b.storeId);
+    jar.set(SESSION_COOKIE, token);
+    const hashOf = async () => (await t.ownerDb.select({ h: users.passwordHash }).from(users).where(eq(users.id, u!.id)))[0]!.h;
+    const before = await hashOf();
+    const form = (tab: string | null) => {
+      const f = new FormData();
+      f.set("currentPassword", OLD);
+      f.set("newPassword", "senha-nova-456789");
+      f.set("confirmPassword", "senha-nova-456789");
+      if (tab !== null) f.set(TAB_STORE_FIELD, tab);
+      return f;
+    };
+    // Tela renderizada em A (a outra aba trocou para B) e formulário sem o campo: recusa, senha e sessão intactas.
+    for (const tab of [a.storeId, null, ""]) {
+      expect(await redirectOf(() => changePasswordFormAction(form(tab)))).toBe("/admin/senha?erro=outra-aba");
+    }
+    expect(await hashOf()).toBe(before);
+    expect(await lookupSession(token)).toMatchObject({ storeId: b.storeId });
+    // Tela da loja da sessão: troca.
+    expect(await redirectOf(() => changePasswordFormAction(form(b.storeId)))).toBe("/admin/senha?ok=1");
+    expect(await hashOf()).not.toBe(before);
+  });
+
+  test("troca obrigatória da senha temporária numa aba válida: troca e desliga a obrigação", async () => {
+    const { changePasswordFormAction } = await import("@/app/admin/(panel)/actions");
+    const { storeId } = await seedStore();
+    const TEMP = "temporaria-123456";
+    const [u] = await t.ownerDb
+      .insert(users)
+      .values({ email: newEmail(), name: "Nova", passwordHash: await hashPassword(TEMP), mustChangePassword: true })
+      .returning({ id: users.id });
+    await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role: "owner" });
+    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
+    const f = new FormData();
+    f.set("currentPassword", TEMP);
+    f.set("newPassword", "senha-definitiva-123");
+    f.set("confirmPassword", "senha-definitiva-123");
+    f.set(TAB_STORE_FIELD, storeId);
+    expect(await redirectOf(() => changePasswordFormAction(f))).toBe("/admin/senha?ok=1");
+    const [row] = await t.ownerDb.select({ must: users.mustChangePassword }).from(users).where(eq(users.id, u!.id));
+    expect(row!.must).toBe(false);
+    expect(await lookupSession(jar.get(SESSION_COOKIE)!)).toMatchObject({ storeId, mustChangePassword: false });
+  });
+
+  test("Sair: apaga a sessão e expira o cookie com os mesmos atributos da emissão (Secure, HttpOnly, Path=/, sem Domain)", async () => {
+    const { logoutAction } = await import("@/app/admin/(panel)/actions");
+    const { storeId } = await seedStore();
+    const me = await member(storeId, "support");
+    expect(await redirectOf(() => logoutAction())).toBe("/admin/login");
+    expect(jar.has(SESSION_COOKIE)).toBe(false);
+    expect(await lookupSession(me.token)).toBeNull();
+    const opts = cookieOpts.get(SESSION_COOKIE)!;
+    expect(opts).toMatchObject({ httpOnly: true, secure: true, sameSite: "lax", path: "/", maxAge: 0 });
+    expect("domain" in opts).toBe(false);
   });
 
   test("switchStoreAction: no MODE=single (o dos testes) a troca é recusada; cookie e sessão continuam os mesmos", async () => {

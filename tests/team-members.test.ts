@@ -11,6 +11,7 @@ import { createSession, deleteSession, lookupSession } from "@/lib/auth/session"
 import { sha256 } from "@/lib/crypto";
 import { approvalRequest, auditLog, mcpToken, membership, session, store, teamInvite, users } from "@/lib/db/schema";
 import { createMcpToken, revokeMcpToken } from "@/lib/mcp/tokens";
+import { lockTeam } from "@/lib/team/lock";
 import { accountStores, changeRole, leaveStore, removeMember, switchStore } from "@/lib/team/members";
 import { createTestDb, seedStore, type TestDb } from "./db";
 
@@ -435,49 +436,64 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
     runAction(switchStore, { ...panel(from, actor), server: { sessionToken, host: opts.host ?? PANEL, env: opts.env ?? multi } }, { storeId });
   const lastStoreOf = async (userId: string) => (await t.ownerDb.select({ v: users.lastStoreId }).from(users).where(eq(users.id, userId)))[0]!.v;
   const sessionsIn = async (userId: string, storeId: string) => (await sessionsOf(userId)).filter((x) => x.storeId === storeId);
-  async function twoStores(roleB: MemberRole = "support") {
-    const a = await seedStore("Loja A");
-    const b = await seedStore("Loja B");
+  async function twoStores(roleA: MemberRole = "owner", roleB: MemberRole = "support") {
+    const a = (await seedStore("Loja A")).storeId;
+    const b = (await seedStore("Loja B")).storeId;
     const me = await personIn([
-      [a.storeId, "owner"],
-      [b.storeId, roleB],
+      [a, roleA],
+      [b, roleB],
     ]);
-    return { a: a.storeId, b: b.storeId, me };
+    return { a, b, me };
+  }
+  /** Transação que segura o lock da equipe de `storeId` (com a grafia dada) até `release()`. */
+  async function holdTeamLock(storeId: string, work?: (tx: Parameters<Parameters<typeof t.ownerDb.transaction>[0]>[0]) => Promise<void>) {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const isLocked = new Promise<void>((r) => (locked = r));
+    const done = t.ownerDb.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"team:" + storeId}))`);
+      if (work) await work(tx);
+      locked();
+      await held;
+    });
+    await isLocked;
+    return { release, done };
   }
 
-  test("loja com vínculo: sessão nova na loja escolhida, com o papel de lá; o token antigo deixa de valer", async () => {
+  test("loja com vínculo: o mesmo token passa a operar só a loja escolhida, com o papel de lá", async () => {
     const { a, b, me } = await twoStores();
-    const [before] = await t.ownerDb.select({ expiresAt: session.expiresAt }).from(session).where(eq(session.idHash, sha256(me.token)));
-
+    const [before] = await sessionsOf(me.userId);
     const out = await switchTo(a, me.actor, me.token, b);
-    expect(out).toMatchObject({ storeId: b, role: "support" });
-    expect(out.token).not.toBe(me.token);
-    expect(await lookupSession(out.token)).toMatchObject({ storeId: b, actor: { kind: "user", userId: me.userId, role: "support" } });
-    // O token antigo não serve em loja nenhuma (fica revogado, guardando a família para o "Sair").
-    expect(await lookupSession(me.token)).toBeNull();
-    const [oldRow] = await t.ownerDb.select().from(session).where(eq(session.idHash, sha256(me.token)));
-    expect(oldRow!.revokedAt).not.toBeNull();
-    // A sessão nova mantém o prazo e a família da anterior (trocar não estica a sessão).
-    const [newRow] = await t.ownerDb.select().from(session).where(eq(session.idHash, sha256(out.token)));
-    expect(newRow!.expiresAt.getTime()).toBe(before!.expiresAt.getTime());
-    expect(newRow!.family).toBe(oldRow!.family);
-    expect(newRow!.revokedAt).toBeNull();
+    expect(out).toEqual({ storeId: b, role: "support" });
+    expect(await lookupSession(me.token)).toMatchObject({ storeId: b, actor: { kind: "user", userId: me.userId, role: "support" } });
+    // A mesma linha: uma sessão só, agora em B, com o mesmo prazo (trocar não estica a sessão).
+    const rows = await sessionsOf(me.userId);
+    expect(rows.map((x) => [x.idHash, x.storeId])).toEqual([[sha256(me.token), b]]);
+    expect(rows[0]!.expiresAt.getTime()).toBe(before!.expiresAt.getTime());
     expect(await lastStoreOf(me.userId)).toBe(b);
     // Auditoria na loja de onde a pessoa saiu: só o id da loja escolhida e o papel, nunca o token.
     const [audit] = await auditsOf(a, "account.switchStore");
     expect(audit).toMatchObject({ ok: true, input: { to: b, result: { role: "support" } } });
-    expect(JSON.stringify(audit)).not.toContain(out.token);
     expect(JSON.stringify(audit)).not.toContain(me.token);
-    // O token girado não gira de novo.
+    // A sessão já não é de A: trocar "a partir de A" com ela não acha nada.
     expect((await failure(switchTo(a, me.actor, me.token, b))).code).toBe("forbidden");
-
-    // De volta: a sessão nova gira de novo e o papel volta a ser o de dono.
-    const back = await switchTo(b, { ...me.actor, role: "support" }, out.token, a);
-    expect(await lookupSession(back.token)).toMatchObject({ storeId: a, actor: { role: "owner" } });
-    expect(await lookupSession(out.token)).toBeNull();
+    // De volta: o papel volta a ser o de dono.
+    await switchTo(b, { ...me.actor, role: "support" }, me.token, a);
+    expect(await lookupSession(me.token)).toMatchObject({ storeId: a, actor: { role: "owner" } });
   });
 
-  test("loja alheia e loja inexistente: a mesma recusa, sem girar a sessão nem mudar a última loja", async () => {
+  test("Sair depois da troca apaga a sessão (uma linha só)", async () => {
+    const { a, b, me } = await twoStores();
+    const other = await createSession(me.userId, a); // outro aparelho: continua
+    await switchTo(a, me.actor, me.token, b);
+    await deleteSession(me.token);
+    expect(await lookupSession(me.token)).toBeNull();
+    expect(await sessionsIn(me.userId, b)).toEqual([]);
+    expect(await lookupSession(other)).toMatchObject({ storeId: a });
+  });
+
+  test("loja alheia e loja inexistente: a mesma recusa, sem mudar a sessão nem a última loja", async () => {
     const a = await seedStore("Minha");
     const other = await seedStore("Alheia");
     await seedUser(other.storeId, "owner");
@@ -486,72 +502,57 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
     expect(new Set(errs.map((e) => `${e.code}|${e.message}`)).size).toBe(1);
     expect(errs[0]!.code).toBe("forbidden");
     expect(await lookupSession(me.token)).toMatchObject({ storeId: a.storeId });
-    expect(await sessionsOf(me.userId)).toHaveLength(1);
     expect(await lastStoreOf(me.userId)).toBeNull();
-    // As recusas ficam na auditoria da loja atual (sem token).
-    const audits = await auditsOf(a.storeId, "account.switchStore");
-    expect(audits.map((x) => x.ok)).toEqual([false, false]);
+    expect((await auditsOf(a.storeId, "account.switchStore")).map((x) => x.ok)).toEqual([false, false]);
   });
 
-  test("só no host do painel: host de loja (com o cookie preso a ele) é recusado com a mesma recusa; a instalação migrada de single vale", async () => {
+  test("só no host do painel: host de loja é recusado com a mesma recusa; a instalação migrada de single vale", async () => {
     const { a, b, me } = await twoStores();
     const [slugA] = await t.ownerDb.select({ slug: store.slug }).from(store).where(eq(store.id, a));
     const refusals = [];
     for (const host of [`${slugA!.slug}.plataforma.com`, "loja-a.com.br", "", "outro.example.com"]) refusals.push(await failure(switchTo(a, me.actor, me.token, b, { host })));
     expect(new Set(refusals.map((e) => `${e.code}|${e.message}`)).size).toBe(1);
     expect(await lookupSession(me.token)).toMatchObject({ storeId: a });
-    expect(await sessionsOf(me.userId)).toHaveLength(1);
     // BASE_URL que também é o domínio do checkout da loja (passou de single): esse host é o do painel.
-    const migrated = { MODE: "multi" as const, BASE_URL: "https://checkout.minhaloja.com" };
-    const out = await switchTo(a, me.actor, me.token, b, { host: "CHECKOUT.minhaloja.com:443", env: migrated });
-    expect(await lookupSession(out.token)).toMatchObject({ storeId: b });
+    await switchTo(a, me.actor, me.token, b, { host: "CHECKOUT.minhaloja.com:443", env: { MODE: "multi", BASE_URL: "https://checkout.minhaloja.com" } });
+    expect(await lookupSession(me.token)).toMatchObject({ storeId: b });
   });
 
   test("vínculo removido: a troca para aquela loja é recusada", async () => {
-    const { a, b, me } = await twoStores("traffic");
+    const { a, b, me } = await twoStores("owner", "traffic");
     await t.ownerDb.delete(membership).where(and(eq(membership.userId, me.userId), eq(membership.storeId, b)));
     expect((await failure(switchTo(a, me.actor, me.token, b))).code).toBe("forbidden");
     expect(await lookupSession(me.token)).toMatchObject({ storeId: a });
   });
 
-  test("corrida com a remoção (remoção primeiro): a troca espera o lock da equipe da loja e é recusada; a readmissão não reativa sessão nenhuma", async () => {
+  test("corrida com a remoção (remoção primeiro): a troca espera o lock da equipe de B e é recusada; a readmissão não traz sessão nenhuma", async () => {
     const { a, b, me } = await twoStores();
-    let release!: () => void;
-    const held = new Promise<void>((r) => (release = r));
-    let locked!: () => void;
-    const isLocked = new Promise<void>((r) => (locked = r));
-    // A remoção, como `team.remove` faz: lock da equipe da loja B, vínculo e sessões da pessoa em B apagados, commit adiado.
-    const removal = t.ownerDb.transaction(async (tx) => {
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${"team:" + b}))`);
+    // A remoção, como `team.remove` faz: lock da equipe de B, vínculo e sessões da pessoa em B apagados, commit adiado.
+    const removal = await holdTeamLock(b, async (tx) => {
       await tx.delete(membership).where(and(eq(membership.userId, me.userId), eq(membership.storeId, b)));
       await tx.delete(session).where(and(eq(session.userId, me.userId), eq(session.storeId, b)));
-      locked();
-      await held;
     });
-    await isLocked;
     const sw = code(switchTo(a, me.actor, me.token, b));
-    // A troca está parada no lock da equipe de B (sem ele, leria o vínculo ainda visível e criaria a sessão em B).
+    // Parada no lock (sem ele, leria o vínculo ainda visível e levaria a sessão para B).
     await waitForLockWaiter("advisory");
-    release();
-    await removal;
+    removal.release();
+    await removal.done;
     expect(await sw).toBe("forbidden");
     expect(await sessionsIn(me.userId, b)).toEqual([]);
     expect(await lookupSession(me.token)).toMatchObject({ storeId: a });
-    // Readmitida em B: nenhuma sessão de B volta a valer; precisa de uma sessão nova (troca ou login).
     await t.ownerDb.insert(membership).values({ userId: me.userId, storeId: b, role: "support" });
     expect(await sessionsIn(me.userId, b)).toEqual([]);
-    const again = await switchTo(a, me.actor, me.token, b);
-    expect(await lookupSession(again.token)).toMatchObject({ storeId: b });
+    expect(await lookupSession(me.token)).toMatchObject({ storeId: a });
   });
 
-  test("corrida com a remoção (troca primeiro): a remoção espera a troca e apaga também a sessão nova", async () => {
-    const { a, b, me } = await twoStores();
+  test("corrida com a remoção (troca primeiro): a remoção espera a troca e apaga a sessão já em B; readmitida, a sessão não volta", async () => {
+    const { a, b, me } = await twoStores("support", "support");
     const owner = await seedUser(b, "owner");
     let release!: () => void;
     const held = new Promise<void>((r) => (release = r));
     let locked!: () => void;
     const isLocked = new Promise<void>((r) => (locked = r));
-    // Segura a linha da sessão de quem troca: a troca pega o lock da equipe de B e para no UPDATE da sessão.
+    // Segura a linha da sessão: a troca pega o lock da equipe de B e para no UPDATE da sessão, com o lock na mão.
     const holder = t.ownerDb.transaction(async (tx) => {
       await tx.execute(sql`select 1 from session where id_hash = ${sha256(me.token)} for update`);
       locked();
@@ -560,111 +561,70 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
     await isLocked;
     const sw = switchTo(a, me.actor, me.token, b);
     await waitForLockWaiter("transactionid");
-    // A remoção chega com a troca já dentro do lock da equipe de B: espera.
     let removed = false;
     const removal = runAction(removeMember, panel(b, owner.actor), { userId: me.userId }).finally(() => (removed = true));
     await waitUntil(async () => removed || (await lockWaiters("advisory")) > 0);
     expect(removed).toBe(false);
     release();
     await holder;
-    const out = await sw;
+    expect(await sw).toMatchObject({ storeId: b });
     await removal;
-    expect(await lookupSession(out.token)).toBeNull();
-    expect((await sessionsIn(me.userId, b)).filter((x) => x.revokedAt === null)).toEqual([]);
-    // Readmitida: a sessão criada pela troca não volta a valer (foi apagada pela remoção).
+    expect(await lookupSession(me.token)).toBeNull();
+    expect(await sessionsOf(me.userId)).toEqual([]);
     await t.ownerDb.insert(membership).values({ userId: me.userId, storeId: b, role: "support" });
-    expect(await lookupSession(out.token)).toBeNull();
+    expect(await lookupSession(me.token)).toBeNull();
   });
 
-  test("Sair depois da troca, com o cookie antigo: apaga também a sessão sucessora (família)", async () => {
-    const { a, b, me } = await twoStores();
-    const out = await switchTo(a, me.actor, me.token, b);
-    const other = await createSession(me.userId, a); // outro aparelho: outra família, continua
-    await deleteSession(me.token);
-    expect(await lookupSession(out.token)).toBeNull();
-    expect(await t.ownerDb.select().from(session).where(eq(session.idHash, sha256(me.token)))).toEqual([]);
-    expect(await lookupSession(other)).toMatchObject({ storeId: a });
-  });
-
-  test("Sair e trocar ao mesmo tempo, as duas ordens: a sucessora nunca sobra", async () => {
-    // Troca primeiro (segura a linha do token até o commit); o "Sair" com o cookie antigo espera e apaga a família.
-    {
+  test("o lock da equipe vale para qualquer grafia do id (z.uuid aceita maiúsculas): uma trava em MAIÚSCULAS segura a troca em minúsculas, e vice-versa", async () => {
+    for (const [held, asked] of [
+      ["upper", "lower"],
+      ["lower", "upper"],
+    ] as const) {
       const { a, b, me } = await twoStores();
+      const spell = (v: string, k: "upper" | "lower") => (k === "upper" ? v.toUpperCase() : v.toLowerCase());
+      // Quem segura usa o lockTeam de verdade, com a grafia dada.
       let release!: () => void;
-      const held = new Promise<void>((r) => (release = r));
+      const gate = new Promise<void>((r) => (release = r));
       let locked!: () => void;
       const isLocked = new Promise<void>((r) => (locked = r));
-      // Atrasa o commit da troca: ela pega o lock da equipe de B, gira a sessão e só termina depois deste lock.
-      const blocker = t.ownerDb.transaction(async (tx) => {
-        await tx.execute(sql`select 1 from users where id = ${me.userId} for update`);
+      const holder = t.ownerDb.transaction(async (tx) => {
+        await lockTeam(tx, spell(b, held));
         locked();
-        await held;
+        await gate;
       });
       await isLocked;
-      const sw = switchTo(a, me.actor, me.token, b);
-      await waitForLockWaiter("transactionid");
-      let loggedOut = false;
-      const logout = deleteSession(me.token).finally(() => (loggedOut = true));
-      await waitUntil(async () => loggedOut || (await lockWaiters("transactionid")) > 1);
-      expect(loggedOut).toBe(false);
+      let finished = false;
+      const sw = switchTo(a, me.actor, me.token, spell(b, asked)).finally(() => (finished = true));
+      await waitUntil(async () => finished || (await lockWaiters("advisory")) > 0);
+      expect([held, asked, finished]).toEqual([held, asked, false]);
       release();
-      await blocker;
-      const out = await sw;
-      await logout;
-      expect(await lookupSession(out.token)).toBeNull();
-      expect(await sessionsOf(me.userId)).toEqual([]);
-    }
-    // "Sair" primeiro (apaga a família e faz commit): a troca com o mesmo token não acha a sessão e não cria sucessora.
-    {
-      const { a, b, me } = await twoStores();
-      await deleteSession(me.token);
-      expect((await failure(switchTo(a, me.actor, me.token, b))).code).toBe("forbidden");
-      expect(await sessionsOf(me.userId)).toEqual([]);
+      await holder;
+      expect(await sw).toMatchObject({ role: "support" });
+      expect(await lookupSession(me.token)).toMatchObject({ storeId: b });
     }
   });
 
-  test("só gira a sessão deste navegador: token de outra pessoa, de outra loja ou vazio é recusado", async () => {
-    const a = await seedStore();
-    const b = await seedStore();
-    const me = await personIn([
-      [a.storeId, "owner"],
-      [b.storeId, "owner"],
-    ]);
-    const someone = await personIn([[a.storeId, "admin"]]);
-    const mineInB = await createSession(me.userId, b.storeId);
-    for (const token of [someone.token, mineInB, ""]) {
-      expect((await failure(switchTo(a.storeId, me.actor, token, b.storeId))).code).toBe("forbidden");
-    }
-    expect(await lookupSession(someone.token)).not.toBeNull();
-    expect(await lookupSession(mineInB)).not.toBeNull();
-    expect(await lookupSession(me.token)).not.toBeNull();
+  test("só a sessão deste navegador: token de outra pessoa, de outra loja ou vazio é recusado", async () => {
+    const { a, b, me } = await twoStores("owner", "owner");
+    const someone = await personIn([[a, "admin"]]);
+    const mineInB = await createSession(me.userId, b);
+    for (const token of [someone.token, mineInB, ""]) expect((await failure(switchTo(a, me.actor, token, b))).code).toBe("forbidden");
+    expect(await lookupSession(someone.token)).toMatchObject({ storeId: a });
+    expect(await lookupSession(mineInB)).toMatchObject({ storeId: b });
+    expect(await lookupSession(me.token)).toMatchObject({ storeId: a });
   });
 
   test("MODE=single: recusada (nada muda no modo de uma loja)", async () => {
-    const { a, b, me } = await twoStores("owner");
+    const { a, b, me } = await twoStores("owner", "owner");
     expect((await failure(switchTo(a, me.actor, me.token, b, { env: { MODE: "single", BASE_URL: `https://${PANEL}` } }))).code).toBe("forbidden");
     expect(await lookupSession(me.token)).toMatchObject({ storeId: a });
   });
 
   test("token MCP nunca troca de loja (account.self fica fora do MCP), nem com o papel de dono", async () => {
-    const { a, b, me } = await twoStores("owner");
+    const { a, b, me } = await twoStores("owner", "owner");
     const tokenActor: Actor = { kind: "token", tokenId: randomUUID(), role: "owner" };
     expect(await code(runAction(switchStore, { storeId: a, actor: tokenActor, origin: "mcp", server: { sessionToken: me.token, host: PANEL, env: multi } }, { storeId: b }))).toBe("forbidden");
-    expect(await lookupSession(me.token)).not.toBeNull();
-  });
-
-  test("Equipe: sessão girada não conta como ativa nem como encerrada", async () => {
-    const a = (await seedStore()).storeId;
-    const b = (await seedStore()).storeId;
-    const me = await personIn([
-      [a, "support"],
-      [b, "support"],
-    ]);
-    const owner = await seedUser(a, "owner");
-    await switchTo(a, me.actor, me.token, b);
-    const team = await runAction(listTeam, panel(a, owner.actor), {});
-    expect(team.members.find((x) => x.userId === me.userId)).toMatchObject({ activeSessions: 0 });
-    expect(await runAction(revokeMemberSessions, panel(a, owner.actor), { userId: me.userId })).toEqual({ revoked: 0 });
+    expect(await lookupSession(me.token)).toMatchObject({ storeId: a });
   });
 });
 
