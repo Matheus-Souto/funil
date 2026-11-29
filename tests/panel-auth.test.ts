@@ -3,8 +3,11 @@ import { readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { hashPassword } from "@/lib/auth/password";
-import { createSession, SESSION_COOKIE } from "@/lib/auth/session";
-import { membership, users } from "@/lib/db/schema";
+import { authStartedAt, createSession, SESSION_COOKIE } from "@/lib/auth/session";
+import { PANEL_STORE_HEADER, STALE_TAB_MESSAGE, TAB_STORE_FIELD } from "@/lib/auth/tab-store";
+import { eq } from "drizzle-orm";
+import { sha256 } from "@/lib/crypto";
+import { membership, session, users } from "@/lib/db/schema";
 import { createTestDb, seedStore, type TestDb } from "./db";
 
 // Jar controlável no lugar de `cookies()` (que só existe dentro de uma requisição do Next).
@@ -15,8 +18,9 @@ mock.module("next/headers", () => ({
     set: () => undefined,
     delete: (name: string) => void jar.delete(name),
   }),
-  headers: async () => new Headers(),
+  headers: async () => reqHeaders,
 }));
+let reqHeaders = new Headers();
 
 const { requirePanelActor } = await import("@/lib/auth/session");
 
@@ -27,7 +31,10 @@ beforeAll(async () => {
 afterAll(async () => {
   await t.drop();
 });
-beforeEach(() => jar.clear());
+beforeEach(() => {
+  jar.clear();
+  reqHeaders = new Headers();
+});
 
 const PANEL_DIR = join(import.meta.dir, "..", "src", "app", "admin", "(panel)");
 const files = [...new Glob("**/*.{ts,tsx}").scanSync(PANEL_DIR)].sort();
@@ -58,8 +65,82 @@ describe("requirePanelActor", () => {
       .values({ email: "painel@exemplo.com", name: "P", passwordHash: await hashPassword("senha-correta-123") })
       .returning({ id: users.id });
     await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role: "admin" });
-    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
+    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId, await authStartedAt()));
     expect(await requirePanelActor()).toEqual({ storeId, actor: { kind: "user", userId: u!.id, role: "admin" }, mustChangePassword: false });
+  });
+
+  test("aba renderizada noutra loja (troca em outra aba): a página recarrega a aba inteira; server action e rota que responde sozinha não", async () => {
+    const a = await seedStore();
+    const b = await seedStore();
+    const [u] = await t.ownerDb
+      .insert(users)
+      .values({ email: `abas.${crypto.randomUUID()}@exemplo.com`, name: "Abas", passwordHash: await hashPassword("senha-correta-123") })
+      .returning({ id: users.id });
+    await t.ownerDb.insert(membership).values([
+      { userId: u!.id, storeId: a.storeId, role: "owner" },
+      { userId: u!.id, storeId: b.storeId, role: "owner" },
+    ]);
+    jar.set(SESSION_COOKIE, await createSession(u!.id, b.storeId, await authStartedAt()));
+    // Primeira carga da página (documento, sem o cabeçalho) e aba da loja da sessão: abrem normalmente.
+    expect(await requirePanelActor()).toMatchObject({ storeId: b.storeId });
+    reqHeaders = new Headers({ [PANEL_STORE_HEADER]: b.storeId });
+    expect(await requirePanelActor()).toMatchObject({ storeId: b.storeId });
+    // Navegação de uma aba renderizada em A: recarga inteira (o layout com a sidebar de A não é reaproveitado).
+    reqHeaders = new Headers({ [PANEL_STORE_HEADER]: a.storeId });
+    expect(await redirectTarget(() => requirePanelActor())).toBe("/admin/outra-loja");
+    // Server action e o upload (`checksTabItself`) não redirecionam: a recusa com mensagem fica com eles.
+    expect(await requirePanelActor({ checksTabItself: true })).toMatchObject({ storeId: b.storeId });
+    reqHeaders = new Headers({ [PANEL_STORE_HEADER]: a.storeId, "next-action": "abc" });
+    expect(await requirePanelActor()).toMatchObject({ storeId: b.storeId });
+  });
+
+  test("uma leitura do ator por renderização: o layout (data-loja da aba) e a página veem a mesma loja, mesmo com a troca no meio", async () => {
+    const { setPanelActorCacheForTests } = await import("@/lib/auth/session");
+    const a = await seedStore("Loja A");
+    const b = await seedStore("Loja B");
+    const [u] = await t.ownerDb
+      .insert(users)
+      .values({ email: `render.${crypto.randomUUID()}@exemplo.com`, name: "Render", passwordHash: await hashPassword("senha-correta-123") })
+      .returning({ id: users.id });
+    await t.ownerDb.insert(membership).values([
+      { userId: u!.id, storeId: a.storeId, role: "owner" },
+      { userId: u!.id, storeId: b.storeId, role: "owner" },
+    ]);
+    const token = await createSession(u!.id, a.storeId, await authStartedAt());
+    jar.set(SESSION_COOKIE, token);
+    // O papel da renderização RSC (onde o `cache` do React memoriza): uma leitura só por escopo.
+    const renderScope = <T,>(read: () => Promise<T>) => {
+      let once: Promise<T> | undefined;
+      return () => (once ??= read());
+    };
+    /** Primeiro valor da prop `name` na árvore de elementos devolvida pelo layout (sem rodar os componentes filhos). */
+    const propIn = (node: unknown, name: string): unknown => {
+      if (Array.isArray(node)) {
+        for (const n of node) {
+          const v = propIn(n, name);
+          if (v !== undefined) return v;
+        }
+        return undefined;
+      }
+      if (!node || typeof node !== "object") return undefined;
+      const props = (node as { props?: Record<string, unknown> }).props;
+      if (!props) return undefined;
+      return name in props ? props[name] : propIn(props.children, name);
+    };
+    setPanelActorCacheForTests(renderScope);
+    try {
+      const { default: PanelLayout } = (await import(join(PANEL_DIR, "layout.tsx"))) as { default: (p: { children: unknown }) => Promise<unknown> };
+      const tree = await PanelLayout({ children: null });
+      // Outra aba troca para B entre a leitura do layout e a da página.
+      await t.ownerDb.update(session).set({ storeId: b.storeId }).where(eq(session.idHash, sha256(token)));
+      const page = await requirePanelActor();
+      expect([propIn(tree, "data-loja"), page.storeId]).toEqual([a.storeId, a.storeId]);
+      // A próxima renderização lê de novo: já é B (e a aba renderizada em A recarrega ao navegar).
+      setPanelActorCacheForTests(renderScope);
+      expect((await requirePanelActor()).storeId).toBe(b.storeId);
+    } finally {
+      setPanelActorCacheForTests();
+    }
   });
 
   test("senha temporária: toda página/ação vai para a troca de senha; só a tela de troca passa", async () => {
@@ -69,7 +150,7 @@ describe("requirePanelActor", () => {
       .values({ email: "temporaria@exemplo.com", name: "T", passwordHash: await hashPassword("senha-correta-123"), mustChangePassword: true })
       .returning({ id: users.id });
     await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role: "owner" });
-    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
+    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId, await authStartedAt()));
     expect(await redirectTarget(() => requirePanelActor())).toBe("/admin/senha");
     expect(await requirePanelActor({ allowPasswordChange: true })).toMatchObject({ storeId, mustChangePassword: true });
     // Sair continua possível com a senha temporária.
@@ -146,7 +227,7 @@ describe("rotas do painel com sessão", () => {
       .values({ email: `${role}.${crypto.randomUUID()}@exemplo.com`, name: role, passwordHash: await hashPassword("senha-correta-123") })
       .returning({ id: users.id });
     await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role });
-    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
+    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId, await authStartedAt()));
   }
 
   test("GET /admin/api/products/<id>/file: dono baixa como anexo (pdf, nosniff, no-store); support e tráfego recebem 403; produto de outra loja 404", async () => {
@@ -186,7 +267,7 @@ describe("rotas do painel com sessão", () => {
     await seedOrder(s, { status: "pending", name: "Cliente Pendente" });
     await seedOrder(s, { status: "expired", name: "Cliente Expirado" });
     await login(s.storeId, "owner");
-    const ok = await GET(new Request("http://localhost/admin/orders.csv?status=paid&status=pending"));
+    const ok = await GET(new Request(`http://localhost/admin/orders.csv?status=paid&status=pending&${TAB_STORE_FIELD}=${s.storeId}`));
     expect(ok.status).toBe(200);
     expect(ok.headers.get("content-type")).toBe("text/csv; charset=utf-8");
     // As linhas da planilha: só os dois status pedidos (o cabeçalho fica na 1ª linha).
@@ -196,8 +277,33 @@ describe("rotas do painel com sessão", () => {
     expect(body).toContain("Cliente Pago");
     expect(body).toContain("Cliente Pendente");
     expect(body).not.toContain("Cliente Expirado");
-    const bad = await GET(new Request("http://localhost/admin/orders.csv?status=pago"));
+    const bad = await GET(new Request(`http://localhost/admin/orders.csv?status=pago&${TAB_STORE_FIELD}=${s.storeId}`));
     expect(bad.status).toBe(400);
+  });
+
+  test("GET /admin/orders.csv: só da loja da tela (link ou fetch da aba); faltando ou de outra loja, 409 sem gerar nada", async () => {
+    const { GET } = await import("@/app/admin/orders.csv/route");
+    const { seedOrder, seedPanelStore } = await import("./panel-helpers");
+    const s = await seedPanelStore();
+    const other = await seedPanelStore("Outra");
+    await seedOrder(s, { status: "paid", name: "Cliente da Loja" });
+    await login(s.storeId, "owner");
+    const csv = (q: string, headers: Record<string, string> = {}) => GET(new Request(`http://localhost/admin/orders.csv${q}`, { headers }));
+    for (const r of [await csv(""), await csv(`?${TAB_STORE_FIELD}=${other.storeId}`), await csv("", { [PANEL_STORE_HEADER]: other.storeId })]) {
+      expect(r.status).toBe(409);
+      expect(await r.text()).toBe(STALE_TAB_MESSAGE);
+    }
+    // Pelo cabeçalho do fetch da aba (o link de download leva a loja na query).
+    const byHeader = await csv("", { [PANEL_STORE_HEADER]: s.storeId });
+    expect(byHeader.status).toBe(200);
+    expect(await byHeader.text()).toContain("Cliente da Loja");
+  });
+
+  test("GET /admin/orders.csv: sem orders.export continua 403 (antes da conferência da loja da tela)", async () => {
+    const { GET } = await import("@/app/admin/orders.csv/route");
+    const { storeId } = await seedStore();
+    await login(storeId, "traffic");
+    expect((await GET(new Request("http://localhost/admin/orders.csv"))).status).toBe(403);
   });
 });
 
@@ -220,7 +326,7 @@ describe("Equipe e convites: páginas", () => {
       .values({ email: `${role}.${crypto.randomUUID()}@exemplo.com`, name: role, passwordHash: await hashPassword("senha-correta-123") })
       .returning({ id: users.id });
     await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role });
-    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
+    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId, await authStartedAt()));
   }
   const props = { params: Promise.resolve({}), searchParams: Promise.resolve({}) };
 

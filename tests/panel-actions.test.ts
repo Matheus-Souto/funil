@@ -4,7 +4,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { ActionError, runAction } from "@/lib/actions/core";
 import { ackAlert, alertSeller, listAlerts, listDeliveryFailures } from "@/lib/alerts";
 import { hashPassword } from "@/lib/auth/password";
-import { createSession, lookupSession, SESSION_COOKIE } from "@/lib/auth/session";
+import { authStartedAt, createSession, lookupSession, SESSION_COOKIE } from "@/lib/auth/session";
+import { PANEL_STORE_HEADER, STALE_TAB_MESSAGE, TAB_STORE_FIELD } from "@/lib/auth/tab-store";
 import { connectionsStatus } from "@/lib/connections";
 import { sha256 } from "@/lib/crypto";
 import { withStore } from "@/lib/db/client";
@@ -30,15 +31,29 @@ import { createFakeAsaas } from "./fakes/asaas";
 import { panelCall, seedManyOrders, seedOrder, seedPanelStore, type PanelStore } from "./panel-helpers";
 
 // Cookies e cabeçalhos controláveis no lugar dos do Next (que só existem dentro de uma requisição): as server actions da
-// Equipe e do aceite do convite leem a sessão e gravam o cookie.
+// Equipe e do aceite do convite leem a sessão e gravam o cookie. O cabeçalho da loja da aba (`PANEL_STORE_HEADER`) vem,
+// por padrão, da loja da sessão do cookie (a aba renderizada na loja atual); `tabStore` simula uma aba de outra loja.
 const jar = new Map<string, string>();
+let tabStore: string | null | undefined;
+const cookieOpts = new Map<string, Record<string, unknown>>();
 mock.module("next/headers", () => ({
   cookies: async () => ({
     get: (name: string) => (jar.has(name) ? { name, value: jar.get(name)! } : undefined),
-    set: (name: string, value: string) => void jar.set(name, value),
+    // Cookie com maxAge 0 é a expiração: sai do jar (os atributos ficam em `cookieOpts` para o teste conferir).
+    set: (name: string, value: string, opts?: Record<string, unknown>) => {
+      cookieOpts.set(name, opts ?? {});
+      if (opts?.maxAge === 0) jar.delete(name);
+      else jar.set(name, value);
+    },
     delete: (name: string) => void jar.delete(name),
   }),
-  headers: async () => new Headers({ host: "localhost:3000" }),
+  headers: async () => {
+    const h = new Headers({ host: "localhost:3000", "next-action": "teste" });
+    const cookie = jar.get(SESSION_COOKIE);
+    const tab = tabStore !== undefined ? tabStore : cookie ? ((await lookupSession(cookie))?.storeId ?? null) : null;
+    if (tab) h.set(PANEL_STORE_HEADER, tab);
+    return h;
+  },
 }));
 
 let t: TestDb;
@@ -49,7 +64,10 @@ afterAll(async () => {
   setAsaasFetchForTests();
   await t.drop();
 });
-afterEach(() => setAsaasFetchForTests());
+afterEach(() => {
+  setAsaasFetchForTests();
+  tabStore = undefined;
+});
 
 const codeOf = (e: unknown) => (e instanceof ActionError ? e.code : String(e));
 const fails = (p: Promise<unknown>) => p.then(() => "ok", codeOf);
@@ -799,7 +817,7 @@ describe("Equipe e convites: server actions", () => {
   async function member(storeId: string, role: "owner" | "admin" | "support" | "traffic", login = true) {
     const [u] = await t.ownerDb.insert(users).values({ email: newEmail(), name: `Pessoa ${role}`, passwordHash: "x" }).returning({ id: users.id });
     await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role });
-    const token = await createSession(u!.id, storeId);
+    const token = await createSession(u!.id, storeId, await authStartedAt());
     if (login) jar.set(SESSION_COOKIE, token);
     return { userId: u!.id, token };
   }
@@ -919,6 +937,147 @@ describe("Equipe e convites: server actions", () => {
     expect(now).toMatchObject({ storeId, actor: { kind: "user", userId: u!.id, role: "traffic" } });
   });
 
+  test("duas abas: depois de trocar de loja em outra aba, o formulário antigo não grava em loja nenhuma", async () => {
+    const actions = await import("@/app/admin/(panel)/actions");
+    const a = await seedStore("Loja A");
+    const b = await seedStore("Loja B");
+    const me = await member(a.storeId, "owner");
+    await t.ownerDb.insert(membership).values({ userId: me.userId, storeId: b.storeId, role: "owner" });
+    // A outra aba trocou para B: o cookie (um só por navegador) agora é da sessão de B; esta aba foi renderizada em A.
+    jar.set(SESSION_COOKIE, await createSession(me.userId, b.storeId, await authStartedAt()));
+    tabStore = a.storeId;
+    const pix = { key: "pix@loja-a.com.br", name: "Loja A", city: "Sao Paulo" };
+    const settings = { storeName: "Nome errado" };
+    const results = [
+      await actions.savePixManualAction(pix),
+      await actions.updateSettingsAction(settings),
+      await actions.createOfferAction({ name: "Oferta de A", slug: "oferta-a", priceCents: 990, methods: ["pix"], pixMode: "manual", productIds: [] }),
+      await actions.createMcpTokenAction({ name: "agente", role: "reader" }),
+      await actions.inviteAction({ email: newEmail(), role: "support" }),
+    ];
+    for (const r of results) expect(r).toEqual({ ok: false, error: STALE_TAB_MESSAGE, code: "conflict" });
+    // Nada mudou no banco, nem em B (a loja da sessão) nem em A.
+    for (const storeId of [a.storeId, b.storeId]) {
+      expect(await t.ownerDb.select().from(integration).where(eq(integration.storeId, storeId))).toEqual([]);
+      expect(await t.ownerDb.select().from(offer).where(eq(offer.storeId, storeId))).toEqual([]);
+      expect(await t.ownerDb.select().from(mcpToken).where(eq(mcpToken.storeId, storeId))).toEqual([]);
+      expect(await t.ownerDb.select().from(teamInvite).where(eq(teamInvite.storeId, storeId))).toEqual([]);
+    }
+    const names = await t.ownerDb.select({ name: store.name }).from(store).where(eq(store.id, b.storeId));
+    expect(names).toEqual([{ name: "Loja B" }]);
+    // Sem o cabeçalho (tela de fora do painel ou sem JavaScript) também recusa.
+    tabStore = null;
+    expect(await actions.savePixManualAction(pix)).toEqual({ ok: false, error: STALE_TAB_MESSAGE, code: "conflict" });
+    // A troca de loja a partir da aba antiga também é recusada com a mesma mensagem.
+    tabStore = a.storeId;
+    expect(await actions.switchStoreAction(a.storeId)).toEqual({ ok: false, error: STALE_TAB_MESSAGE, code: "conflict" });
+    // A aba recarregada (renderizada em B) grava em B.
+    tabStore = b.storeId;
+    expect(await actions.savePixManualAction(pix)).toMatchObject({ ok: true });
+    expect(await t.ownerDb.select().from(integration).where(eq(integration.storeId, b.storeId))).toHaveLength(1);
+    expect(await t.ownerDb.select().from(integration).where(eq(integration.storeId, a.storeId))).toEqual([]);
+  });
+
+  test("troca de senha: o formulário traz a loja da tela; faltando ou de outra loja, recusa antes de mexer na senha", async () => {
+    const { changePasswordFormAction } = await import("@/app/admin/(panel)/actions");
+    const a = await seedStore();
+    const b = await seedStore();
+    const OLD = "senha-antiga-123";
+    const [u] = await t.ownerDb.insert(users).values({ email: newEmail(), name: "Pessoa", passwordHash: await hashPassword(OLD) }).returning({ id: users.id });
+    await t.ownerDb.insert(membership).values([
+      { userId: u!.id, storeId: a.storeId, role: "owner" },
+      { userId: u!.id, storeId: b.storeId, role: "owner" },
+    ]);
+    const token = await createSession(u!.id, b.storeId, await authStartedAt());
+    jar.set(SESSION_COOKIE, token);
+    const hashOf = async () => (await t.ownerDb.select({ h: users.passwordHash }).from(users).where(eq(users.id, u!.id)))[0]!.h;
+    const before = await hashOf();
+    const form = (tab: string | null) => {
+      const f = new FormData();
+      f.set("currentPassword", OLD);
+      f.set("newPassword", "senha-nova-456789");
+      f.set("confirmPassword", "senha-nova-456789");
+      if (tab !== null) f.set(TAB_STORE_FIELD, tab);
+      return f;
+    };
+    // Tela renderizada em A (a outra aba trocou para B) e formulário sem o campo: recusa, senha e sessão intactas.
+    for (const tab of [a.storeId, null, ""]) {
+      expect(await redirectOf(() => changePasswordFormAction(form(tab)))).toBe("/admin/senha?erro=outra-aba");
+    }
+    expect(await hashOf()).toBe(before);
+    expect(await lookupSession(token)).toMatchObject({ storeId: b.storeId });
+    // Tela da loja da sessão: troca.
+    expect(await redirectOf(() => changePasswordFormAction(form(b.storeId)))).toBe("/admin/senha?ok=1");
+    expect(await hashOf()).not.toBe(before);
+  });
+
+  test("troca obrigatória da senha temporária numa aba válida: troca e desliga a obrigação", async () => {
+    const { changePasswordFormAction } = await import("@/app/admin/(panel)/actions");
+    const { storeId } = await seedStore();
+    const TEMP = "temporaria-123456";
+    const [u] = await t.ownerDb
+      .insert(users)
+      .values({ email: newEmail(), name: "Nova", passwordHash: await hashPassword(TEMP), mustChangePassword: true })
+      .returning({ id: users.id });
+    await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role: "owner" });
+    jar.set(SESSION_COOKIE, await createSession(u!.id, storeId, await authStartedAt()));
+    const f = new FormData();
+    f.set("currentPassword", TEMP);
+    f.set("newPassword", "senha-definitiva-123");
+    f.set("confirmPassword", "senha-definitiva-123");
+    f.set(TAB_STORE_FIELD, storeId);
+    expect(await redirectOf(() => changePasswordFormAction(f))).toBe("/admin/senha?ok=1");
+    const [row] = await t.ownerDb.select({ must: users.mustChangePassword }).from(users).where(eq(users.id, u!.id));
+    expect(row!.must).toBe(false);
+    expect(await lookupSession(jar.get(SESSION_COOKIE)!)).toMatchObject({ storeId, mustChangePassword: false });
+  });
+
+  test("Sair: apaga a sessão e expira o cookie com os mesmos atributos da emissão (Secure, HttpOnly, Path=/, sem Domain)", async () => {
+    const { logoutAction } = await import("@/app/admin/(panel)/actions");
+    const { storeId } = await seedStore();
+    const me = await member(storeId, "support");
+    expect(await redirectOf(() => logoutAction())).toBe("/admin/login");
+    expect(jar.has(SESSION_COOKIE)).toBe(false);
+    expect(await lookupSession(me.token)).toBeNull();
+    const opts = cookieOpts.get(SESSION_COOKIE)!;
+    expect(opts).toMatchObject({ httpOnly: true, secure: true, sameSite: "lax", path: "/", maxAge: 0 });
+    expect("domain" in opts).toBe(false);
+  });
+
+  test("switchStoreAction: no MODE=single (o dos testes) a troca é recusada; cookie e sessão continuam os mesmos", async () => {
+    const { switchStoreAction } = await import("@/app/admin/(panel)/actions");
+    const a = await seedStore();
+    const b = await seedStore();
+    const me = await member(a.storeId, "owner");
+    await t.ownerDb.insert(membership).values({ userId: me.userId, storeId: b.storeId, role: "owner" });
+    let r: unknown;
+    expect(await redirectOf(async () => (r = await switchStoreAction(b.storeId)))).toBeNull();
+    expect(r).toEqual({ ok: false, error: "Não foi possível abrir esta loja. Atualize a página e tente de novo.", code: "forbidden" });
+    expect(jar.get(SESSION_COOKIE)).toBe(me.token);
+    expect(await lookupSession(me.token)).toMatchObject({ storeId: a.storeId });
+  });
+
+  test("acceptInviteAction: o campo loja não escolhe outra loja fora do host do painel (MODE=single: vale a loja do host)", async () => {
+    const { acceptInviteAction } = await import("@/app/admin/actions");
+    const found = await resolveStore("localhost:3000");
+    const storeId = found ? found.id : (await seedStore()).storeId;
+    const other = await seedStore("Outra");
+    // Convite pendente da OUTRA loja: com o host da loja da instalação, `loja=<outra>` não o encontra.
+    const email = newEmail();
+    const token = "inv" + "_" + randomBytes(32).toString("base64url");
+    await t.ownerDb.insert(teamInvite).values({ storeId: other.storeId, email, emailHash: sha256(email), role: "support", tokenHash: inviteTokenHash(token), expiresAt: new Date(Date.now() + 86_400_000) });
+    const form = new FormData();
+    form.set("token", token);
+    form.set("loja", other.storeId);
+    form.set("mode", "new");
+    form.set("name", "Pessoa");
+    form.set("password", "senha-do-convidado-123");
+    form.set("confirmPassword", "senha-do-convidado-123");
+    expect(await acceptInviteAction(null, form)).toMatchObject({ gone: true });
+    expect(storeId).not.toBe(other.storeId);
+    expect(jar.has(SESSION_COOKIE)).toBe(false);
+  });
+
   test("acceptInviteAction: convite inválido e senhas diferentes voltam como estado da página, sem cookie", async () => {
     const { acceptInviteAction } = await import("@/app/admin/actions");
     const form = new FormData();
@@ -973,7 +1132,7 @@ async function ownerLoggedIn() {
   const { storeId } = await seedStore("Loja do app");
   const [u] = await t.ownerDb.insert(users).values({ email: `dono-${randomBytes(4).toString("hex")}@example.com`, name: "Dona", passwordHash: "x" }).returning({ id: users.id });
   await t.ownerDb.insert(membership).values({ userId: u!.id, storeId, role: "owner" });
-  jar.set(SESSION_COOKIE, await createSession(u!.id, storeId));
+  jar.set(SESSION_COOKIE, await createSession(u!.id, storeId, await authStartedAt()));
   return { storeId, userId: u!.id };
 }
 
@@ -1000,7 +1159,7 @@ describe("server actions das chaves de integração (cartão do app em Conexões
   test("createIntegrationKeyAction cria token com papel integration (a chave volta só no data); revokeIntegrationKeyAction só revoga chave integration", async () => {
     const { createIntegrationKeyAction, createMcpTokenAction, revokeIntegrationKeyAction } = await import("@/app/admin/(panel)/actions");
     const { storeId } = await ownerLoggedIn();
-    const created = await createIntegrationKeyAction("PeticionaAqui");
+    const created = await createIntegrationKeyAction("AppExemplo");
     expect(created).toMatchObject({ ok: true, message: "Chave criada." });
     if (!created.ok) return;
     expect(created.data.role).toBe("integration");

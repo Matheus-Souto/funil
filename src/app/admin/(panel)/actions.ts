@@ -2,6 +2,8 @@
 
 // Server actions do painel. TODAS começam por requirePanelActor() (o layout não protege ações: elas são endpoints POST)
 // e só chamam runAction com o ator da sessão. Nenhuma regra de negócio aqui.
+import { headers } from "next/headers";
+import { TAB_STORE_FIELD } from "@/lib/auth/tab-store";
 import { redirect } from "next/navigation";
 import { ActionError, runAction, type Action } from "@/lib/actions/core";
 import { ackAlert } from "@/lib/alerts";
@@ -9,7 +11,7 @@ import { rotateAppWebhookSecret, saveAppWebhook, testAppWebhook } from "@/lib/ap
 import { resendAppNotice } from "@/lib/apps/webhook";
 import { changePassword, revokeMemberSessions } from "@/lib/auth/account";
 import { PASSWORD_REFUSALS } from "@/lib/auth/confirm";
-import { destroySession, renewSessionCookie, requirePanelActor, type PanelActor } from "@/lib/auth/session";
+import { assertTabStore, authStartedAt, currentSessionToken, destroySession, renewSessionCookie, requirePanelActor, type PanelActor } from "@/lib/auth/session";
 import { archiveCoupon, createCoupon, updateCoupon } from "@/lib/coupons/actions";
 import { createOffer, setOfferPixel, setOfferProducts, setOfferSlug, updateOffer, updateOfferPrice } from "@/lib/catalog/offers";
 import { saveSmtp, testSmtp } from "@/lib/delivery/mailer";
@@ -24,7 +26,7 @@ import { releaseOrder, savePixManual } from "@/lib/payments/manual";
 import { refundOrder } from "@/lib/payments/refund";
 import { updateStoreSettings } from "@/lib/store-settings";
 import { inviteMember, inviteStatus, resendInvite, revokeInvite } from "@/lib/team/invites";
-import { changeRole, leaveStore, removeMember } from "@/lib/team/members";
+import { changeRole, leaveStore, removeMember, switchStore } from "@/lib/team/members";
 import { saveMeta, testMeta } from "@/lib/tracking/meta";
 import type { ActionResult } from "../result";
 
@@ -49,8 +51,14 @@ function describe(e: ActionError): string {
   return e.message;
 }
 
+/**
+ * Ponto único das mutações do painel: toda server action que muda dados passa por aqui. Antes da ação, confere que a
+ * tela foi renderizada na loja da sessão (`assertTabStore`): depois de trocar de loja em outra aba, um formulário antigo
+ * não grava na loja nova.
+ */
 async function call<I, O>(panel: PanelActor, action: Action<I, O>, input: unknown, message?: (o: O) => string): Promise<ActionResult<O>> {
   try {
+    await assertTabStore(panel);
     const data = await runAction(action, { storeId: panel.storeId, actor: panel.actor, origin: "panel" }, input);
     return { ok: true, data, ...(message ? { message: message(data) } : {}) };
   } catch (e) {
@@ -77,12 +85,22 @@ const formField = (f: FormData, k: string) => (typeof f.get(k) === "string" ? (f
 /** Tela /admin/senha: troca a senha, encerra todas as sessões do usuário e abre uma sessão nova neste navegador. */
 export async function changePasswordFormAction(form: FormData): Promise<void> {
   const panel = await requirePanelActor({ allowPasswordChange: true });
+  // Formulário nativo (fora do layout do painel, sem o `fetch` da aba): a loja da tela vem no campo oculto. Faltando ou
+  // de outra loja (a sessão trocou de loja em outra aba), recusa antes de mexer na senha.
+  try {
+    await assertTabStore(panel, formField(form, TAB_STORE_FIELD) || null);
+  } catch (e) {
+    if (!(e instanceof ActionError)) throw e;
+    redirect("/admin/senha?erro=outra-aba");
+  }
   const next = formField(form, "newPassword");
   if (next !== formField(form, "confirmPassword")) redirect("/admin/senha?erro=confirmacao");
   let target = "/admin/senha?ok=1";
   try {
+    // Antes de conferir a senha atual: o instante da autenticação da sessão nova.
+    const start = await authStartedAt();
     await runAction(changePassword, { storeId: panel.storeId, actor: panel.actor, origin: "panel" }, { currentPassword: formField(form, "currentPassword"), newPassword: next });
-    await renewSessionCookie(panel);
+    await renewSessionCookie(panel, start);
   } catch (e) {
     if (!(e instanceof ActionError)) throw e;
     target = `/admin/senha?erro=${e.code === "forbidden" ? "atual" : e.code === "rate_limited" ? "limite" : "nova"}`;
@@ -159,6 +177,29 @@ export async function leaveStoreAction() {
   if (!r.ok) return r;
   await destroySession();
   redirect("/admin/login");
+}
+
+/**
+ * "Suas lojas" (MODE=multi): troca a loja da sessão sem novo login. A ação confere o vínculo e muda a loja da sessão
+ * deste navegador (o mesmo cookie); aqui só a ida para o início do painel da outra loja. Recusa (loja sem vínculo ou
+ * que não existe) volta como resultado, com a mesma mensagem nos dois casos.
+ */
+export async function switchStoreAction(storeId: string) {
+  const panel = await requirePanelActor();
+  try {
+    await assertTabStore(panel);
+    const host = (await headers()).get("host") ?? "";
+    await runAction(
+      switchStore,
+      { storeId: panel.storeId, actor: panel.actor, origin: "panel", server: { sessionToken: await currentSessionToken(), host } },
+      { storeId },
+    );
+  } catch (e) {
+    if (!(e instanceof ActionError)) throw e;
+    const error = (e.details as { staleTab?: boolean } | undefined)?.staleTab ? e.message : "Não foi possível abrir esta loja. Atualize a página e tente de novo.";
+    return { ok: false as const, error, code: e.code };
+  }
+  redirect("/admin");
 }
 
 export async function logoutAction(): Promise<void> {

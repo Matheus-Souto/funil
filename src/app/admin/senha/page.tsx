@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { getPanelIdentity, requirePanelActor } from "@/lib/auth/session";
+import { STALE_TAB_MESSAGE, TAB_STORE_FIELD } from "@/lib/auth/tab-store";
 import { changePasswordFormAction, logoutAction } from "../(panel)/actions";
 import { PIcon } from "../icons";
 import { Art } from "../blocks";
@@ -14,6 +15,7 @@ const ERRORS: Record<string, string> = {
   confirmacao: "A senha nova e a repetição não são iguais.",
   nova: "A senha nova precisa ter no mínimo 10 caracteres e ser diferente da atual.",
   limite: "Muitas tentativas. Espere 15 minutos e tente de novo.",
+  "outra-aba": STALE_TAB_MESSAGE,
 };
 
 // Trocar senha. Fora do grupo do painel: com senha temporária (store:create), toda outra tela redireciona para cá.
@@ -59,6 +61,8 @@ export default async function ChangePasswordPage({ searchParams }: { searchParam
             </div>
           ) : (
             <form action={changePasswordFormAction}>
+              {/* A loja em que esta tela foi renderizada: a troca é recusada se a sessão mudou de loja em outra aba. */}
+              <input type="hidden" name={TAB_STORE_FIELD} value={panel.storeId} />
               {forced ? (
                 <div className={s.banner} role="note">
                   <PIcon name="lock" />

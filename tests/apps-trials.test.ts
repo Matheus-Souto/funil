@@ -35,7 +35,7 @@ const owner: Actor = { kind: "user", userId: randomUUID(), role: "owner" };
 const api = (storeId: string) => ({ storeId, actor: { kind: "token", tokenId: randomUUID(), role: "integration" } as Actor, origin: "api" as const });
 
 /** Loja com o Meta conectado (o `StartTrial` só vai para a fila com a conexão). */
-async function metaStore(name = "PeticionaAqui") {
+async function metaStore(name = "AppExemplo") {
   const { storeId } = await seedStore(name);
   await runAction(saveMeta, { storeId, actor: owner, origin: "panel" }, { pixelId: "1234567890123", accessToken: meta.token });
   return storeId;

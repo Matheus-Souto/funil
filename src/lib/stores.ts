@@ -7,6 +7,9 @@ import { db, ownerDb } from "@/lib/db/client";
 import { auditLog, membership, store, users } from "@/lib/db/schema";
 import { env, isLoopbackUrl } from "@/lib/env";
 import { log } from "@/lib/log";
+import { isPanelHost, normalizeHost } from "@/lib/hosts";
+
+export { isPanelHost, normalizeHost };
 
 export interface ResolvedStore {
   id: string;
@@ -18,10 +21,6 @@ export interface ResolveOptions {
   platformDomain?: string;
 }
 
-/** Minúsculas, sem porta e sem ponto final. */
-export function normalizeHost(host: string): string {
-  return host.trim().toLowerCase().replace(/:\d+$/, "").replace(/\.$/, "");
-}
 
 const cols = { id: store.id, slug: store.slug, name: store.name };
 
@@ -46,20 +45,31 @@ export async function resolveStore(
   return bySlug ?? null;
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Onde a página do convite atende: a loja do convite e se a página deve ir para o host do painel. */
+export type InviteHost = { store: ResolvedStore; moveToPanel: boolean } | null;
+
 /**
- * Host do painel da plataforma: no MODE=multi, o host do BASE_URL (ex.: `app.plataforma.com.br`). Lá o login não tem
- * loja pelo host (ver `loginOnPanelHost`). Quem chama confere antes o `resolveStore`: se o host também é de uma loja
- * (instalação que passou de `single` mantendo o domínio do checkout), vale a loja.
+ * Loja do convite da equipe (`/admin/convite/<token>`) pela requisição. No MODE=multi o painel fica no host do painel
+ * (BASE_URL): lá a loja vem do `?loja=<id>` do link (o host do painel não é loja); sem ele, vale a loja do host (instalação
+ * que passou de `single` mantendo o domínio do checkout como BASE_URL). Num host de loja (links antigos, mandados antes
+ * do painel único), a página vai para o host do painel com `?loja=` (`moveToPanel`). O `loja` vem da URL, mas não dá
+ * acesso a nada: o convite só vale se o hash do token é de um convite pendente DESSA loja, e loja inexistente dá a
+ * mesma resposta de convite inválido. MODE=single: a única loja, como antes.
  */
-export function isPanelHost(host: string, opts: { mode: "single" | "multi"; baseUrl: string } = { mode: env.MODE, baseUrl: env.BASE_URL }): boolean {
-  if (opts.mode !== "multi") return false;
-  const h = normalizeHost(host);
-  if (!h) return false;
-  try {
-    return h === normalizeHost(new URL(opts.baseUrl).hostname);
-  } catch {
-    return false;
+export async function inviteStoreFor(
+  host: string,
+  loja: string | undefined,
+  opts: ResolveOptions & { baseUrl: string } = { mode: env.MODE, platformDomain: env.PLATFORM_DOMAIN, baseUrl: env.BASE_URL },
+): Promise<InviteHost> {
+  const panel = isPanelHost(host, opts);
+  if (panel && loja !== undefined && UUID.test(loja)) {
+    const [row] = await db.select(cols).from(store).where(eq(store.id, loja)).limit(1);
+    return row ? { store: row, moveToPanel: false } : null;
   }
+  const found = await resolveStore(host, opts);
+  return found ? { store: found, moveToPanel: opts.mode === "multi" && !panel } : null;
 }
 
 const SETUP_LOCK = 7_303_005;

@@ -7,7 +7,7 @@ import { useState } from "react";
 import { Bot, ClipboardCheck, DoorOpen, KeyRound, LayoutDashboard, LogOut, Mail, Menu, Package, Plug, ReceiptText, Settings, Store, Tag, Users, type LucideIcon } from "lucide-react";
 import s from "../panel.module.css";
 import { Dialog, Live, useActionRunner } from "../ui";
-import { leaveStoreAction } from "./actions";
+import { leaveStoreAction, switchStoreAction } from "./actions";
 
 const ICONS = {
   "layout-dashboard": LayoutDashboard,
@@ -37,11 +37,21 @@ export interface NavEntry {
   section?: "loja";
 }
 
-/** Uma loja da conta no menu "Suas lojas" (MODE=multi): o link abre o painel dela. */
+/** Uma loja da conta no menu "Suas lojas" (MODE=multi): escolher troca a loja da sessão, sem novo login. */
 export interface StoreLink {
+  storeId: string;
   name: string;
-  url: string;
   current: boolean;
+}
+
+/**
+ * Troca de loja de "Suas lojas" (sidebar e "Mais"). No sucesso a server action redireciona para o início do painel da
+ * outra loja; a recusa volta em `msg` (mostrada com `<Live>` perto do menu).
+ */
+export function useStoreSwitch() {
+  const act = useActionRunner();
+  const open = (storeId: string) => act.run(() => switchStoreAction(storeId), { refresh: false });
+  return { open, pending: act.pending, msg: act.msg };
 }
 
 export const isActive = (path: string, href: string) => (href === "/admin" ? path === "/admin" : path === href || path.startsWith(`${href}/`));
@@ -96,6 +106,7 @@ export function TabBar({
   const path = usePathname();
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  const switcher = useStoreSwitch();
   const tabs = items.filter((i) => !i.section).slice(0, 3);
   const more = items.filter((i) => !tabs.includes(i));
   return (
@@ -126,15 +137,23 @@ export function TabBar({
               {i.label}
             </Link>
           ))}
-          {/* Suas lojas (MODE=multi): cada loja tem a própria sessão; o link abre o painel dela, que pede a senha. */}
+          {/* Suas lojas (MODE=multi): troca a loja da sessão aqui mesmo, sem novo login. */}
           {stores
             .filter((st) => !st.current)
             .map((st) => (
-              <a key={st.url} className={s.navItem} href={st.url}>
+              <button
+                key={st.storeId}
+                type="button"
+                className={s.navItem}
+                style={{ width: "100%", border: 0, background: "none", font: "inherit", cursor: "pointer" }}
+                disabled={switcher.pending}
+                onClick={() => switcher.open(st.storeId)}
+              >
                 <Store size={18} strokeWidth={1.75} aria-hidden="true" />
                 {st.name}
-              </a>
+              </button>
             ))}
+          {switcher.msg?.tone === "error" ? <Live msg={switcher.msg} /> : null}
           <Link className={s.navItem} href="/admin/senha" onClick={() => setOpen(false)}>
             <KeyRound size={18} strokeWidth={1.75} aria-hidden="true" />
             Trocar senha

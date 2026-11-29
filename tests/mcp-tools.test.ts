@@ -184,6 +184,7 @@ describe("classificação", () => {
       "team.inviteInfo",
       "team.acceptInvite",
       "account.stores",
+      "account.switchStore",
     ];
     for (const name of names) {
       expect([name, ["team.manage", "account.self", "public"].includes(registry.get(name)?.permission ?? "ausente")]).toEqual([name, true]);

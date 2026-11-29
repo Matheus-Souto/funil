@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { ActionError, type ActionErrorCode } from "@/lib/actions/core";
 import { verifyPassword } from "@/lib/auth/password";
 import { auditLog, membership, store, users } from "@/lib/db/schema";
-import { RESERVED_SLUGS, createStoreWithOwner, isPanelHost, resolveStore, setStoreDomain, setupFirstRun, storeCheckoutOrigins } from "@/lib/stores";
+import { RESERVED_SLUGS, createStoreWithOwner, inviteStoreFor, isPanelHost, resolveStore, setStoreDomain, setupFirstRun, storeCheckoutOrigins } from "@/lib/stores";
+import { inviteAcceptUrl } from "@/lib/team/invites";
 import { setDbForTests } from "@/lib/db/client";
 import { HEAVY_TEST_MS, createTestDb, type TestDb } from "./db";
 
@@ -135,6 +136,59 @@ describe("isPanelHost", () => {
     }
     expect(isPanelHost("app.plataforma.com", { mode: "single", baseUrl: "https://app.plataforma.com" })).toBe(false);
     expect(isPanelHost("app.plataforma.com", { mode: "multi", baseUrl: "não é url" })).toBe(false);
+  });
+});
+
+describe("convite da equipe no painel da plataforma (inviteStoreFor e inviteAcceptUrl)", () => {
+  const multi = { mode: "multi" as const, platformDomain: "plataforma.com", baseUrl: "https://app.plataforma.com" };
+  const mk = async (slug: string, domain: string | null = null) =>
+    (await t.ownerDb.insert(store).values({ name: slug, slug, domain }).returning({ id: store.id, slug: store.slug, name: store.name }))[0]!;
+
+  test("host do painel com ?loja=<id>: a loja do link; id inexistente ou mal formado: nada (o mesmo de convite inválido)", async () => {
+    const a = await mk("alfa");
+    expect(await inviteStoreFor("app.plataforma.com", a.id, multi)).toEqual({ store: { id: a.id, slug: "alfa", name: "alfa" }, moveToPanel: false });
+    expect(await inviteStoreFor("APP.plataforma.com:443", a.id, multi)).toMatchObject({ store: { id: a.id }, moveToPanel: false });
+    expect(await inviteStoreFor("app.plataforma.com", randomUUID(), multi)).toBeNull();
+    expect(await inviteStoreFor("app.plataforma.com", "alfa' or 1=1", multi)).toBeNull();
+    expect(await inviteStoreFor("app.plataforma.com", undefined, multi)).toBeNull();
+  });
+
+  test("link antigo no host da loja (MODE=multi): a loja do host, com a ida para o painel; o ?loja= de outra loja é ignorado", async () => {
+    const a = await mk("alfa");
+    const b = await mk("beta", "loja-beta.com.br");
+    expect(await inviteStoreFor("alfa.plataforma.com", undefined, multi)).toMatchObject({ store: { id: a.id }, moveToPanel: true });
+    expect(await inviteStoreFor("loja-beta.com.br", a.id, multi)).toMatchObject({ store: { id: b.id }, moveToPanel: true });
+    expect(await inviteStoreFor("gama.plataforma.com", undefined, multi)).toBeNull();
+  });
+
+  test("instalação que passou de single mantendo o domínio do checkout como BASE_URL: no host, vale a loja dele, sem ir a lugar nenhum", async () => {
+    const a = await mk("antiga", "checkout.minhaloja.com");
+    const b = await mk("nova");
+    const opts = { ...multi, baseUrl: "https://checkout.minhaloja.com" };
+    expect(await inviteStoreFor("checkout.minhaloja.com", undefined, opts)).toEqual({ store: { id: a.id, slug: "antiga", name: "antiga" }, moveToPanel: false });
+    // O link novo de outra loja da instalação traz ?loja=: vale a do link (o token só vale para ela).
+    expect(await inviteStoreFor("checkout.minhaloja.com", b.id, opts)).toMatchObject({ store: { id: b.id }, moveToPanel: false });
+  });
+
+  test("MODE=single: a única loja, como antes (o ?loja= não muda nada)", async () => {
+    const a = await mk("unica");
+    const other = randomUUID();
+    const single = { mode: "single" as const, baseUrl: "https://loja.com.br" };
+    expect(await inviteStoreFor("loja.com.br", other, single)).toEqual({ store: { id: a.id, slug: "unica", name: "unica" }, moveToPanel: false });
+  });
+
+  test("link do e-mail: MODE=multi no host do painel com ?loja=; MODE=single no endereço da loja, como antes", () => {
+    const s = { id: "0b6f3f1e-1d1e-4a57-9a3e-6a6a8e2f1c11", slug: "alfa", domain: "loja-alfa.com.br" };
+    const tok = "inv_AbC-123_xyz";
+    expect(inviteAcceptUrl(s, tok, { MODE: "multi", BASE_URL: "https://app.plataforma.com/", PLATFORM_DOMAIN: "plataforma.com" })).toBe(
+      `https://app.plataforma.com/admin/convite/${tok}?loja=${s.id}`,
+    );
+    expect(inviteAcceptUrl(s, tok, { MODE: "single", BASE_URL: "https://loja.com.br", PLATFORM_DOMAIN: undefined })).toBe(`https://loja-alfa.com.br/admin/convite/${tok}`);
+    expect(inviteAcceptUrl({ ...s, domain: null }, tok, { MODE: "single", BASE_URL: "https://loja.com.br/", PLATFORM_DOMAIN: undefined })).toBe(`https://loja.com.br/admin/convite/${tok}`);
+    // Token com caracteres fora do formato (página que repassa o caminho recebido) não quebra a URL.
+    expect(inviteAcceptUrl(s, "a/b?c", { MODE: "multi", BASE_URL: "https://app.plataforma.com", PLATFORM_DOMAIN: "plataforma.com" })).toBe(
+      `https://app.plataforma.com/admin/convite/a%2Fb%3Fc?loja=${s.id}`,
+    );
   });
 });
 

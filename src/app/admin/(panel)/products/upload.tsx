@@ -4,6 +4,8 @@
 // desenha a 1ª página e conta as páginas (pdf.js); o envio segue em streaming para a rota autenticada
 // /admin/api/products/upload, com barra de progresso, etapas e cancelar. A validação que vale é a do servidor
 // (PDF inválido, criptografado, > 50 MB...): a prévia só adianta o aviso.
+import { PANEL_STORE_HEADER } from "@/lib/auth/tab-store";
+import { currentTabStore } from "../tab-store";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Check, Loader2, Plus, X } from "lucide-react";
@@ -116,6 +118,9 @@ function NewProductDialog({ open, onClose, onCreated }: { open: boolean; onClose
     xhr.current = req;
     req.open("POST", `/admin/api/products/upload?${q}`);
     req.setRequestHeader("content-type", "application/pdf");
+    // XMLHttpRequest não passa pelo `fetch` da aba: a loja da tela vai à mão (o servidor recusa se a sessão trocou de loja).
+    const tab = currentTabStore();
+    if (tab) req.setRequestHeader(PANEL_STORE_HEADER, tab);
     req.upload.onprogress = (e) => e.lengthComputable && setProgress(Math.round((e.loaded * 100) / e.total));
     req.onload = () => {
       xhr.current = null;

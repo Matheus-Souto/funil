@@ -1,5 +1,6 @@
 // Aceite do convite da equipe (spec "Equipe e convites", seções 4.3, 4.4 e 6). Duas ações públicas, chamadas pela página
-// `/admin/convite/<token>` no host da loja que convidou: `team.inviteInfo` (GET, não consome o convite; conta no limite por IP) e
+// `/admin/convite/<token>` (MODE=multi: no host do painel, com a loja em `?loja=`; ver `inviteStoreFor`; MODE=single: no
+// host da loja): `team.inviteInfo` (GET, não consome o convite; conta no limite por IP) e
 // `team.acceptInvite` (POST, com conta nova ou com a conta que já existe). Token inválido de qualquer tipo (mal formado,
 // inventado, de outra loja, vencido, revogado ou já usado) dá a mesma resposta, para a página não dizer se um token
 // existe. Nunca token nem e-mail em log ou auditoria; a sessão é criada por quem chama, depois do commit.
@@ -15,6 +16,13 @@ import { membership, store, teamInvite, users } from "@/lib/db/schema";
 import { ROLE_LABEL } from "@/lib/orders/labels";
 import { checkRateLimit, ipRateKey } from "@/lib/payments/ratelimit";
 import { TEAM, inviteTokenHash, lockTeam } from "./rules";
+
+/**
+ * Loja de quem abre um convite sem loja conhecida (`?loja=` de uma loja que não existe, host sem loja): o convite passa
+ * pelo mesmo caminho (validação da entrada e limite por IP) e procura o par loja/token numa loja onde nenhum convite
+ * existe, com a mesma recusa de um token inválido. Assim a resposta não diz se um id de loja existe.
+ */
+export const NO_INVITE_STORE = "00000000-0000-0000-0000-000000000000";
 
 const GONE = "Este convite não vale mais";
 const gone = () => new ActionError("not_found", GONE);

@@ -62,12 +62,12 @@ const pub = (storeId: string, now?: Date) => ({ storeId, actor: { kind: "public"
 
 const CPF = "52998224725";
 const PRICES: Record<string, number> = { "start-anual": 49_700, "plus-anual": 99_700, guia: 990 };
-const DOMAIN = "checkout.peticionaaqui.com.br";
+const DOMAIN = "checkout.appexemplo.com.br";
 let ipSeq = 0;
 const nextIp = () => `198.51.${Math.floor(++ipSeq / 250)}.${ipSeq % 250}`;
 
 /** Loja do app com domínio próprio, Asaas (fake) e duas ofertas de app; uma oferta de download para comparar. */
-async function seedAppStore(name = "PeticionaAqui") {
+async function seedAppStore(name = "AppExemplo") {
   const fake = createFakeAsaas();
   const { storeId } = await seedStore(name);
   const domain = `${randomUUID().slice(0, 8)}.${DOMAIN}`;
@@ -182,18 +182,18 @@ describe("apps.createPayment", () => {
       );
     expect(await code(`https://${s.domain}/obrigado`)).toBe("ok");
     expect(await code(`https://${s.domain.toUpperCase()}/obrigado?x=1`)).toBe("ok");
-    expect(await code("https://app.peticionaaqui.com.br/pagamento/ok")).toBe("invalid_input");
+    expect(await code("https://app.appexemplo.com.br/pagamento/ok")).toBe("invalid_input");
     expect(await code(`http://${s.domain}/obrigado`)).toBe("invalid_input");
     expect(await code(`https://${s.domain}.evil.com/`)).toBe("invalid_input");
     expect(await code(`https://user:pw@${s.domain}/`)).toBe("invalid_input");
     expect(await code("javascript:alert(1)")).toBe("invalid_input");
     // Hosts do app configurados na integração (`app_webhook`, Task 10): passam a valer.
-    await t.ownerDb.insert(integration).values({ storeId: s.storeId, kind: "app_webhook", config: { url: "https://app.peticionaaqui.com.br/webhook", returnHosts: ["app.peticionaaqui.com.br"] } });
-    expect(await code("https://app.peticionaaqui.com.br/pagamento/ok")).toBe("ok");
-    expect(await code("https://outro.peticionaaqui.com.br/")).toBe("invalid_input");
+    await t.ownerDb.insert(integration).values({ storeId: s.storeId, kind: "app_webhook", config: { url: "https://app.appexemplo.com.br/webhook", returnHosts: ["app.appexemplo.com.br"] } });
+    expect(await code("https://app.appexemplo.com.br/pagamento/ok")).toBe("ok");
+    expect(await code("https://outro.appexemplo.com.br/")).toBe("invalid_input");
     const rows = await sessionsOf(s.storeId);
     expect(rows.map((r) => r.returnUrl).sort()).toEqual(
-      [`https://${s.domain}/obrigado`, `https://${s.domain}/obrigado?x=1`, "https://app.peticionaaqui.com.br/pagamento/ok"].sort(),
+      [`https://${s.domain}/obrigado`, `https://${s.domain}/obrigado?x=1`, "https://app.appexemplo.com.br/pagamento/ok"].sort(),
     );
   });
 
@@ -971,7 +971,7 @@ describe("a página Pix aberta percebe a sessão paga (polling)", () => {
     const pix = await startCheckout({ storeId: s.storeId }, sessionStart("start-anual", id));
     const poll = async () => {
       const res = await handleOrderStatus(new Request(`http://localhost:3000/api/orders/${pix.publicId}/status`), pix.publicId, {
-        resolveStore: async () => ({ id: s.storeId, slug: "x", name: "PeticionaAqui" }) as never,
+        resolveStore: async () => ({ id: s.storeId, slug: "x", name: "AppExemplo" }) as never,
       });
       return (await res.json()) as { status: string; sessionClosed?: string };
     };

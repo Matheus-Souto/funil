@@ -2,6 +2,7 @@ import Link from "next/link";
 import { runAction } from "@/lib/actions/core";
 import { hasPermission } from "@/lib/actions/permissions";
 import { requirePanelActor } from "@/lib/auth/session";
+import { TAB_STORE_FIELD } from "@/lib/auth/tab-store";
 import { listOffers } from "@/lib/catalog/offers";
 import { dateTimeShortSP } from "@/lib/format";
 import { METHOD_LABEL, ORDER_METHODS, STATUS_FILTER_LABEL, type OrderMethod, type OrderStatus } from "@/lib/orders/labels";
@@ -41,12 +42,14 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
 
   const failed = await runAction(listDeliveryFailures, call, {});
   /** Query string com os filtros atuais (status e método podem repetir) e a página pedida. */
-  const qs = (over: { pagina?: string } = {}) => {
+  const qs = (over: { pagina?: string; tela?: boolean } = {}) => {
     const p = new URLSearchParams();
     for (const v of statuses) p.append("status", v);
     for (const v of methods) p.append("method", v);
     if (q) p.set("q", q);
     if (over.pagina) p.set("pagina", over.pagina);
+    // O download não passa pelo `fetch` da aba: a loja da tela vai no link (a rota recusa se faltar ou divergir).
+    if (over.tela) p.set(TAB_STORE_FIELD, panel.storeId);
     const str = p.toString();
     return str ? `?${str}` : "";
   };
@@ -107,7 +110,7 @@ export default async function OrdersPage({ searchParams }: { searchParams: Promi
         title="Pedidos"
         actions={
           canExport ? (
-            <a className={s.btn} href={`/admin/orders.csv${qs({ pagina: undefined })}`} download>
+            <a className={s.btn} href={`/admin/orders.csv${qs({ pagina: undefined, tela: true })}`} download>
               <PIcon name="download" size={16} />
               Exportar CSV
             </a>

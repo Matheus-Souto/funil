@@ -399,6 +399,9 @@ describe("equipe fora do MCP", () => {
     expect(await t.ownerDb.select().from(teamInvite).where(eq(teamInvite.storeId, s.storeId))).toEqual([]);
   });
 
+  // HEAVY_TEST_MS: 72 chamadas ao endpoint em sequência (todas as ferramentas de leitura dos 5 papéis: 18+18+11+14+11),
+  // cada uma com autenticação do token, limite por token e transação. Medido (junit, 4 núcleos, load ~6): 4,2–5,3 s; no
+  // verify (load ~12) passou dos 5 s padrão.
   test("nenhuma resposta de ferramenta, em nenhum papel, contém o e-mail de um membro, do dono ou de um convite", async () => {
     const s = await seedPanelStore();
     const order = await seedOrder(s);
@@ -438,7 +441,7 @@ describe("equipe fora do MCP", () => {
       }
       expect([role, ok >= minOk[role]]).toEqual([role, true]);
     }
-  });
+  }, HEAVY_TEST_MS);
 });
 
 describe("limites", () => {

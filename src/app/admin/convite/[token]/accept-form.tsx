@@ -9,7 +9,7 @@ import { PIcon } from "../../icons";
 import s from "../../panel.module.css";
 import { GONE_TEXT } from "./texts";
 
-export function AcceptForm({ token, email, hasAccount }: { token: string; email: string; hasAccount: boolean }) {
+export function AcceptForm({ token, storeId, email, hasAccount }: { token: string; storeId: string; email: string; hasAccount: boolean }) {
   const [state, action, pending] = useActionState<AcceptState, FormData>(acceptInviteAction, null);
   // A conta pode ter nascido entre abrir a página e enviar: aí a página passa ao formulário de senha.
   const existing = hasAccount || state?.hasAccount === true;
@@ -36,6 +36,8 @@ export function AcceptForm({ token, email, hasAccount }: { token: string; email:
             </div>
           ) : null}
           <input type="hidden" name="token" value={token} />
+          {/* A loja do convite: no host do painel (MODE=multi) o host não diz a loja. O token só vale para ela. */}
+          <input type="hidden" name="loja" value={storeId} />
           <input type="hidden" name="mode" value={existing ? "existing" : "new"} />
           <label className={s.field}>
             <span className={s.label}>E-mail</span>

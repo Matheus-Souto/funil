@@ -1155,7 +1155,7 @@ describe("checkout.start: converte o contato guardado antes da compra", () => {
 describe("oferta de app no checkout (Task 5)", () => {
   async function seedApp() {
     const fake = createFakeAsaas();
-    const { storeId } = await seedStore("PeticionaAqui");
+    const { storeId } = await seedStore("AppExemplo");
     const call = { storeId, actor: owner, origin: "panel" as const };
     setAsaasFetchForTests(fake.fetch);
     await runAction(saveAsaas, call, { env: "sandbox", apiKey: fake.apiKey });

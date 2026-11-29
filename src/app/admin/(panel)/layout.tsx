@@ -1,16 +1,15 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ActionError, runAction } from "@/lib/actions/core";
 import { hasPermission } from "@/lib/actions/permissions";
 import { CHANGE_PASSWORD_PATH, getPanelActor, getPanelIdentity } from "@/lib/auth/session";
-import { env } from "@/lib/env";
 import { errorFields, log } from "@/lib/log";
 import { pendingApprovalsCount } from "@/lib/mcp/approvals";
 import { orderCounts } from "@/lib/orders/panel";
 import { ROLE_LABEL } from "@/lib/orders/labels";
-import { needsSetup } from "@/lib/stores";
+import { isPanelHost, needsSetup } from "@/lib/stores";
 import { accountStores } from "@/lib/team/members";
 import { PIcon } from "../icons";
 import s from "../panel.module.css";
@@ -18,6 +17,7 @@ import { logoutAction } from "./actions";
 import { TabBar, type NavEntry } from "./nav";
 import { BrandLogo } from "../brand";
 import { PanelShell } from "./sidebar";
+import { TabStore } from "./tab-store";
 
 export const dynamic = "force-dynamic";
 
@@ -67,7 +67,8 @@ export default async function PanelLayout({ children }: { children: ReactNode })
       : []),
   ];
 
-  // As lojas da conta: "Suas lojas" (só no MODE=multi e só com mais de uma loja) e se a pessoa pode "Sair da loja" (todo
+  // As lojas da conta: "Suas lojas" (só no MODE=multi e só com mais de uma loja; escolher uma troca a loja da sessão, sem
+  // novo login) e se a pessoa pode "Sair da loja" (todo
   // papel, menos a única dona). Se a consulta falhar, o menu aparece sem a lista e sem "Sair da loja": recusa da ação
   // (ActionError) é esperada; qualquer outro erro vai para o log, só com ids e códigos (sem dado pessoal).
   const mine = await runAction(accountStores, { ...panel, origin: "panel" }, {}).then(
@@ -77,11 +78,18 @@ export default async function PanelLayout({ children }: { children: ReactNode })
       return [];
     },
   );
-  const stores = env.MODE === "multi" && mine.length > 1 ? mine.map((x) => ({ name: x.name, url: x.panelUrl, current: x.current })) : [];
+  // A troca só vale no host do painel (`account.switchStore` recusa nos outros): fora dele, "Suas lojas" não aparece.
+  const onPanelHost = isPanelHost((await headers()).get("host") ?? "");
+  const stores = onPanelHost && mine.length > 1 ? mine.map((x) => ({ storeId: x.storeId, name: x.name, current: x.current })) : [];
   const canLeave = mine.find((x) => x.current)?.canLeave ?? false;
 
   return (
     <div className={s.root}>
+      {/* Primeira carga: no parse do HTML (antes da hidratação) o `fetch` da aba passa a mandar a loja da tela. Síncrono
+          de propósito: um `fetch` logo depois do carregamento já sai com a loja (arquivo pequeno, de mesma origem). */}
+      {/* eslint-disable-next-line @next/next/no-sync-scripts */}
+      <script src="/admin/aba.js" data-loja={panel.storeId} />
+      <TabStore storeId={panel.storeId} />
       <a href="#conteudo" className={s.srOnly}>
         Pular para o conteúdo
       </a>

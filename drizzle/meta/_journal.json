@@ -288,6 +288,20 @@
       "when": 1795772769931,
       "tag": "0040_app_session_release",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1795907344388,
+      "tag": "0041_user_last_store",
+      "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1795973036264,
+      "tag": "0042_panel_host_sessions",
+      "breakpoints": true
     }
   ]
 }
