@@ -103,20 +103,21 @@ test.describe("várias lojas (MODE=multi)", () => {
     await intruder.close();
 
     // Credenciais VÁLIDAS da alfa no login do host da beta, num navegador limpo. Vale nos dois estados da rota, escolhido
-    // pela URL final do goto: enquanto a beta serve o formulário, recusa genérica e nenhum cookie de sessão emitido;
-    // quando /admin do host da loja redirecionar ao painel central, o login abre a alfa (nunca a beta).
+    // pela URL final COMPLETA do goto (só duas são aceitas; qualquer outra, como um login do painel com query, falha
+    // antes de preencher): no login da beta, recusa genérica e nenhum cookie de sessão emitido; no login do painel
+    // central (quando /admin do host da loja redirecionar para lá), o login abre a alfa (nunca a beta).
     const crossStore = await browser.newPage({ viewport: DESKTOP });
     const betaLogin = `${multi.storeOrigin("beta")}/admin/login`;
+    const panelLogin = `${multi.panelOrigin}/admin/login`;
     await crossStore.goto(betaLogin);
-    const landed = new URL(crossStore.url()).origin;
-    expect([multi.storeOrigin("beta"), multi.panelOrigin], `login da beta abriu em ${crossStore.url()}`).toContain(landed);
+    const landed = crossStore.url();
+    expect([betaLogin, panelLogin], `login da beta abriu em ${landed}`).toContain(landed);
     await crossStore.getByLabel("E-mail").fill(STORES.alfa.email);
     await crossStore.getByLabel("Senha").fill(STORES.alfa.password);
     await submitPasswordForm(crossStore, "Entrar", "/admin/login");
-    if (landed === multi.storeOrigin("beta")) {
+    if (landed === betaLogin) {
       await expect(crossStore.getByText("E-mail ou senha inválidos.")).toBeVisible();
-      expect(new URL(crossStore.url()).origin).toBe(multi.storeOrigin("beta"));
-      expect(new URL(crossStore.url()).pathname).toBe("/admin/login");
+      expect(crossStore.url()).toBe(`${betaLogin}?erro=credenciais`);
       expect((await crossStore.context().cookies()).filter((c) => c.name === SESSION_COOKIE)).toEqual([]);
     } else {
       await expect(crossStore).toHaveURL(`${multi.panelOrigin}/admin`);
