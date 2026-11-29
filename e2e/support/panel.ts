@@ -20,8 +20,9 @@ export async function submitPasswordForm(page: Page, button: string, path: strin
 }
 
 /**
- * Primeiro acesso de um dono criado pelo `store:create`: entra com a senha temporária no host da loja, o painel exige a
- * troca e a nova senha leva ao painel da loja certa.
+ * Primeiro acesso de um dono criado pelo `store:create`: entra com a senha temporária no host do painel da plataforma
+ * (`origin` = `MultiApp.panelOrigin`), o painel exige a troca e a nova senha leva ao painel da loja certa (nos E2E cada
+ * dono tem uma loja só: o login no host do painel abre a primeira loja da pessoa por nome).
  */
 export async function firstLogin(page: Page, origin: string, o: { email: string; temporaryPassword: string; password: string; storeName: string }) {
   await page.goto(`${origin}/admin/login`);

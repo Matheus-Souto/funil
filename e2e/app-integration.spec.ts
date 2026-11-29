@@ -2,6 +2,7 @@
 // (e2e/support/fake-app.ts) e o Asaas falso: painel (Conexões → App (integração)), POST /testes, POST /pagamentos,
 // checkout com `?s=` e Pix do Asaas, aviso assinado com `sequencia`, reenvio idempotente, reembolso e uma liberação por
 // sessão. A instância multi é própria deste arquivo (e2e/support/multi-app.ts), com APP_WEBHOOK_ALLOW_LOOPBACK=1.
+// O dono usa o painel no host do painel da plataforma (BASE_URL); o comprador e a API ficam no host da loja.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -121,7 +122,7 @@ test.describe("app integrado (docs/integracao-apps.md)", () => {
     const created = await multi.createStore({ name: STORE.name, slug: STORE.slug, ownerEmail: STORE.email });
     owner = await browser.newPage({ viewport: DESKTOP, reducedMotion: "reduce" });
     await blockMeta(owner.context());
-    await firstLogin(owner, multi.storeOrigin(STORE.slug), { email: STORE.email, temporaryPassword: created.temporaryPassword, password: STORE.password, storeName: STORE.name });
+    await firstLogin(owner, multi.panelOrigin, { email: STORE.email, temporaryPassword: created.temporaryPassword, password: STORE.password, storeName: STORE.name });
     // Asaas (Pix da oferta de app) e Meta (StartTrial e Purchase) apontando para os falsos desta instância.
     const { apiKey: asaasKey } = (await (await fetch(`${multi.asaasBase}/__control/key`)).json()) as { apiKey: string };
     const asaas = await seedAction<{ webhookUrl: string; webhookToken: string }>(owner, "connections.saveAsaas", { env: "sandbox", apiKey: asaasKey });
@@ -167,7 +168,7 @@ test.describe("app integrado (docs/integracao-apps.md)", () => {
   });
 
   test("Conexões → App (integração): webhook do app, segredo e chave aparecem uma vez; Enviar teste chega assinado", async () => {
-    await owner.goto(`${multi.storeOrigin(STORE.slug)}/admin/connections`);
+    await owner.goto(`${multi.panelOrigin}/admin/connections`);
     await owner.getByRole("button", { name: "Conectar App (integração)" }).click();
     const card = owner.locator("#app");
     await card.getByLabel("URL do webhook").fill(app.url);
@@ -236,7 +237,7 @@ test.describe("app integrado (docs/integracao-apps.md)", () => {
     expect(JSON.stringify(trial)).not.toContain(conta("a"));
 
     // Painel: o teste aparece nos indicadores da loja (loja com oferta de app).
-    await owner.goto(`${multi.storeOrigin(STORE.slug)}/admin`);
+    await owner.goto(`${multi.panelOrigin}/admin`);
     const trials = owner.getByRole("region", { name: "Testes do app no período" });
     await expect(trials.getByText("Testes iniciados")).toBeVisible();
     await expect(trials.getByText("lancamento")).toBeVisible();
@@ -328,8 +329,7 @@ test.describe("app integrado (docs/integracao-apps.md)", () => {
   });
 
   test("Reenviar aviso ao app: mesmo id, o app não libera de novo; reembolso pelo painel chega com sequencia 2 e retira", async () => {
-    const origin = multi.storeOrigin(STORE.slug);
-    await owner.goto(`${origin}/admin/orders`);
+    await owner.goto(`${multi.panelOrigin}/admin/orders`);
     await owner.getByRole("link", { name: `#${codeOf(paidPublicId)}` }).click();
     await expect(owner.getByRole("heading", { name: `Pedido #${codeOf(paidPublicId)}` })).toBeVisible();
     const before = app.deliveries.filter((x) => x.notice?.dados.pedido === paidPublicId).length;
@@ -485,7 +485,7 @@ test.describe("app integrado (docs/integracao-apps.md)", () => {
     expect(app.noticesOf(b)).toHaveLength(0);
     expect(app.orders.get(a)).toMatchObject({ estado: "liberado", liberacoes: 1, conta: conta("b") });
 
-    await owner.goto(`${multi.storeOrigin(STORE.slug)}/admin`);
+    await owner.goto(`${multi.panelOrigin}/admin`);
     await expect(owner.getByText(`Pagamento em dobro no mesmo link do app`, { exact: false }).first()).toBeVisible();
     await tabA.close();
     await tabB.close();

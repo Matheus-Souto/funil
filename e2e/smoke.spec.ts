@@ -940,6 +940,12 @@ test.describe("painel e compra pelo checkout (Tasks 11–14)", () => {
   });
 
   test("painel: CSV sem CPF; membro support não vê Reembolsar, Liberar, conexões nem exportação", async ({ browser }) => {
+    // Três logins e duas trocas de senha (cada POST confere o hash da senha), mais seis navegações do painel. Medido no
+    // trace de uma rodada do verify com a máquina carregada: os POSTs de senha somaram ~11 s (login 4,0 s; troca com senha
+    // errada 1,7 s; troca 3,6 s; último login ainda a meio quando o tempo acabou), as navegações ~6,5 s e o resto ~12 s
+    // de preenchimentos e conferências, sem nenhuma etapa parada; os 30 s padrão acabaram no último login. Em outras
+    // rodadas o mesmo teste levou de 6 s a 26 s. É soma de etapas: slow (90 s).
+    test.slow();
     const res = await owner.evaluate(async () => {
       const r = await fetch("/admin/orders.csv");
       return { type: r.headers.get("content-type"), disposition: r.headers.get("content-disposition"), csv: await r.text() };
