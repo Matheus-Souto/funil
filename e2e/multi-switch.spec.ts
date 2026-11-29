@@ -200,6 +200,9 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
       { slug: "gama", notify_email: null },
     ]);
 
+    // A recusa deixa a alteração no formulário; descartá-la antes de navegar (senão o aviso de saída intercepta o clique).
+    await tab1.getByRole("button", { name: "Descartar" }).click();
+    await expect(tab1.getByRole("region", { name: "Alterações não salvas" })).toHaveCount(0);
     // Navegar na aba antiga (clique num item do menu): a aba recarrega inteira na loja da sessão (a beta).
     await navLink(tab1, "Pedidos").click();
     await expect(tab1).toHaveURL(`${multi.panelOrigin}/admin`);
