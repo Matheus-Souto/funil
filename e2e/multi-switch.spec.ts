@@ -281,7 +281,7 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
     // No navegador do dono: o pedido ao host da loja sai sem cookie e termina no painel, na loja da sessão.
     await tab1.goto(`${multi.storeOrigin("beta")}/admin/orders`);
     await expect(tab1).toHaveURL(`${multi.panelOrigin}/admin/orders`);
-    await expect(tab1.getByRole("heading", { name: "Pedidos" })).toBeVisible();
+    await expect(tab1.getByRole("heading", { name: "Pedidos", exact: true })).toBeVisible();
     expect(await sessionStoreOf(ctxD)).toBe(id.alfa);
 
     // Convite legado: o token é de um convite pendente da alfa (semeado com o hash conhecido; o token real só vai no e-mail).
