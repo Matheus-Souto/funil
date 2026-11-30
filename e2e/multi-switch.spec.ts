@@ -235,9 +235,10 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
   });
 
   test("upload de PDF e download do CSV pela aba antiga são recusados (409), e a aba atual continua podendo", async () => {
+    // Sem pedidos nestas lojas a lista não mostra o link "Exportar CSV"; o endereço é o mesmo que o link montaria
+    // (`loja_da_tela` = loja em que a tela foi renderizada, src/app/admin/(panel)/orders/page.tsx).
     await tab1.goto(`${multi.panelOrigin}/admin/orders`);
-    const csvHref = await tab1.getByRole("link", { name: "Exportar CSV" }).getAttribute("href");
-    expect(csvHref).toContain("loja_da_tela=");
+    const csvOf = (storeId: string) => `/admin/orders.csv?tela=true&loja_da_tela=${storeId}`;
     const tab2 = await ctxD.newPage();
     await tab2.goto(`${multi.panelOrigin}/admin`);
     await switchTo(tab2, "beta");
@@ -250,7 +251,7 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
     const upload = await panelFetch(tab1, "/admin/api/products/upload?name=Apostila%20Antiga&fileName=produto.pdf", { pdf });
     expect(upload.status).toBe(409);
     expect(JSON.stringify(upload.body)).toContain(STALE);
-    const csv = await panelFetch(tab1, csvHref!);
+    const csv = await panelFetch(tab1, csvOf(id.alfa));
     expect(csv.status).toBe(409);
     expect(await snapshot()).toEqual(before);
 
@@ -258,8 +259,7 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
     await tab2.goto(`${multi.panelOrigin}/admin/orders`);
     const ok = await panelFetch(tab2, "/admin/api/products/upload?name=Apostila%20Nova&fileName=produto.pdf", { pdf });
     expect(ok.status, JSON.stringify(ok.body)).toBe(200);
-    const csvNow = await tab2.getByRole("link", { name: "Exportar CSV" }).getAttribute("href");
-    expect((await panelFetch(tab2, csvNow!)).status).toBe(200);
+    expect((await panelFetch(tab2, csvOf(id.beta))).status).toBe(200);
     // O produto novo ficou na beta (a loja da aba atual), e só nela.
     expect(await db((sql) => sql`select store_id, name from product order by name`)).toEqual([{ store_id: id.beta, name: "Apostila Nova" }]);
 
