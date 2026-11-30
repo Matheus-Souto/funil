@@ -4,7 +4,7 @@
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { randomToken, sha256 } from "@/lib/crypto";
 import type { Tx } from "@/lib/db/client";
-import { downloadLink, downloadToken, orderItem, product } from "@/lib/db/schema";
+import { downloadLink, downloadToken, orderItem, product, store } from "@/lib/db/schema";
 import { env } from "@/lib/env";
 import { itemOrder } from "@/lib/orders/items";
 
@@ -13,12 +13,29 @@ export const MAX_DOWNLOADS = 5;
 /** `randomToken()` = 32 bytes em base64url = 43 caracteres. */
 export const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
 
+/** O que `storeBaseUrl` precisa saber da loja: slug, domínio próprio e o estado da prova de posse dele. */
+export interface StoreAddr {
+  domain: string | null;
+  slug: string;
+  domainProofFailedAt: Date | null;
+  domainSuspendedAt: Date | null;
+}
+/** Colunas de `store` para montar um `StoreAddr` (`select({ ...storeAddrCols, ... })`). */
+export const storeAddrCols = {
+  domain: store.domain,
+  slug: store.slug,
+  domainProofFailedAt: store.domainProofFailedAt,
+  domainSuspendedAt: store.domainSuspendedAt,
+};
+
 /**
  * Origem pública da loja (onde `/d/<token>` resolve para ela): domínio próprio, `<slug>.PLATFORM_DOMAIN` no modo
  * multi, ou BASE_URL no modo single.
  */
-export function storeBaseUrl(s: { domain: string | null; slug: string }, e: Pick<typeof env, "MODE" | "BASE_URL" | "PLATFORM_DOMAIN"> = env): string {
-  if (s.domain) return `https://${s.domain}`;
+export function storeBaseUrl(s: StoreAddr, e: Pick<typeof env, "MODE" | "BASE_URL" | "PLATFORM_DOMAIN"> = env): string {
+  // Domínio próprio com a prova de posse falhando (ainda na tolerância) ou suspenso: link novo NUNCA sai por ele. O token de
+  // /d/<token> é bearer: se outra pessoa passou a controlar o domínio, um link novo entregaria o token ao servidor dela.
+  if (s.domain && !s.domainProofFailedAt && !s.domainSuspendedAt) return `https://${s.domain}`;
   if (e.MODE === "multi" && e.PLATFORM_DOMAIN) return `https://${s.slug}.${e.PLATFORM_DOMAIN}`;
   return e.BASE_URL.replace(/\/+$/, "");
 }

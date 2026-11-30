@@ -20,7 +20,7 @@ import { loadOfferProducts } from "@/lib/catalog/offer-products";
 import { sha256 } from "@/lib/crypto";
 import { withStore, type Tx } from "@/lib/db/client";
 import { cardAttempt, checkoutLead, customer, offer, orderItem, orders, product, recoveryEmail, store } from "@/lib/db/schema";
-import { storeBaseUrl } from "@/lib/delivery/links";
+import { storeAddrCols, storeBaseUrl } from "@/lib/delivery/links";
 import { logEmail, sendMail, type EmailProvider } from "@/lib/delivery/mailer";
 import { recoveryEmail as recoveryTemplate, type RecoveryEmailData } from "@/lib/delivery/templates";
 import type { JobHandler } from "@/lib/jobs";
@@ -142,8 +142,7 @@ async function prepare(tx: Tx, storeId: string, jobId: string, recoveryId: strin
     .select({
       name: store.name,
       brandColor: store.brandColor,
-      domain: store.domain,
-      slug: store.slug,
+      ...storeAddrCols,
       on: store.recoveryOn,
       lead: store.recoveryLead,
       pix: store.recoveryPix,
@@ -174,7 +173,7 @@ async function prepare(tx: Tx, storeId: string, jobId: string, recoveryId: strin
   if (await alreadyBought(tx, r.offerId, c.to, t)) return { skip: "ja_comprou" };
   if (c.order && (await hasNewerOrder(tx, { ...c.order, offerId: r.offerId }))) return { skip: "pedido_mais_novo" };
 
-  const base = storeBaseUrl({ domain: s.domain, slug: s.slug });
+  const base = storeBaseUrl(s);
   // D10: nunca e-mail nem nome na URL.
   const actionUrl =
     kind === "pix"

@@ -534,7 +534,12 @@ elas, o domínio fica **suspenso**: o host deixa de rotear (volta a 404), o `ask
 loja mostra "Prova perdida", com o registro a recriar e o botão **Verificar agora**. Nada é apagado: se a prova volta, o
 domínio reativa sozinho (a próxima reconferência ou o botão). Tudo vai para a auditoria (`store.domainSuspended`,
 `store.domainReactivated`). Domínio definido pela CLI `store-domain` não tem prova e não é reconferido. Falha do resolvedor
-de DNS (tempo-limite) não conta como prova perdida. Um domínio raiz com ALIAS/ANAME/flattening, ou com registro A, confirma
+de DNS (tempo-limite) não conta como prova perdida e PAUSA a contagem das 72 h (uma queda longa do resolvedor não suspende
+ninguém quando ele volta). **Ao perder a prova, o desafio é invalidado:** o código do TXT muda na 1ª falha e só o código
+novo (que o card mostra) reativa; o TXT antigo, que é público, nunca reativa, nem na suspensão. A partir da 1ª falha (não
+só na suspensão), os links novos (download, descadastro, convite do cliente, `url` de `/pagamentos`) saem pelo endereço da
+plataforma (`<slug>.PLATFORM_DOMAIN`), nunca pelo domínio, para o token do link não ir a quem passou a controlar o domínio.
+A CLI `store-domain` zera código, prova, suspensão e pedido pendente ao trocar ou remover o domínio. Um domínio raiz com ALIAS/ANAME/flattening, ou com registro A, confirma
 quando o A dele é o `DOMAIN_SERVER_IP` ou um dos A de `cname.PLATFORM_DOMAIN` (resolvidos na hora da conferência); por isso
 `DOMAIN_SERVER_IP` é opcional, desde que `cname.PLATFORM_DOMAIN` tenha registro A. O painel só orienta o registro A com o
 `DOMAIN_SERVER_IP` configurado; sem ele, recomenda um subdomínio.

@@ -150,6 +150,10 @@ async function suite() {
     const t = text(html({ active: activeOf({ proofFailing: true }) }));
     expect(t).toContain("Ativo");
     expect(t).toContain("mais de 3 dias");
+    // O desafio foi invalidado: o card mostra o TXT NOVO e avisa que o antigo não vale mais.
+    expect(t).toContain("_pingapay.checkout.loja.example.com");
+    expect(t).toContain("token-ativo-456");
+    expect(t).toContain("o antigo não vale mais");
     expect(t).not.toContain("Domínio suspenso");
   });
 

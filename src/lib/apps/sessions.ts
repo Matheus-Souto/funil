@@ -19,7 +19,7 @@ import { ActionError, defineAction, type Ctx } from "@/lib/actions/core";
 import { sha256 } from "@/lib/crypto";
 import { appCheckoutSession, appTrial, offer, orders, store } from "@/lib/db/schema";
 import { offerSlugSchema } from "@/lib/catalog/offers";
-import { storeBaseUrl } from "@/lib/delivery/links";
+import { storeAddrCols, storeBaseUrl } from "@/lib/delivery/links";
 import { recoveryEmailHash } from "@/lib/recovery/rules";
 import { fbcFromFbclid, type Touch, type TouchRecord } from "@/lib/tracking/touch";
 import { normalizeBrMobile, validEmail } from "@/lib/validation/br";
@@ -223,8 +223,8 @@ export const createPayment = defineAction({
       .where(and(eq(offer.slug, input.oferta), eq(offer.active, true), eq(offer.delivery, "app")));
     if (!o) throw new ActionError("not_found", APP_OFFER_NOT_FOUND_MESSAGE);
     // A tabela `store` não tem RLS: filtra pela loja do ator.
-    const [st] = await ctx.tx.select({ slug: store.slug, domain: store.domain }).from(store).where(eq(store.id, ctx.storeId));
-    const base = storeBaseUrl({ slug: st!.slug, domain: st!.domain });
+    const [st] = await ctx.tx.select(storeAddrCols).from(store).where(eq(store.id, ctx.storeId));
+    const base = storeBaseUrl(st!);
     if (input.retorno !== undefined) {
       const hosts = await allowedReturnHosts(ctx, new URL(base).host);
       if (!hosts.has(new URL(input.retorno).host.toLowerCase())) {

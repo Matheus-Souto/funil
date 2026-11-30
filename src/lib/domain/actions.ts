@@ -78,11 +78,12 @@ export const verifyStoreDomain = defineAction({
   name: "store.verifyDomain",
   description:
     "Confere agora o DNS do domínio pendente (TXT de posse e CNAME/A): se tudo confere, vira o ativo. Sem pedido pendente, reconfere a prova do domínio ativo (reativa um domínio suspenso por prova perdida).",
-  input: z.object({}),
+  /** `pending` (pedido em andamento) ou `active` (prova do domínio ativo). Omitido: o pendente, se houver, senão o ativo. */
+  input: z.object({ target: z.enum(["pending", "active"]).optional() }),
   permission: "domain.manage",
   // Ativação, suspensão e reativação têm a trilha própria (`store.domain*`); a conferência em si é rotina.
   audit: false,
-  async prepare(call): Promise<Prepared> {
+  async prepare(call, input): Promise<Prepared> {
     const cfg = requireConfig();
     await limit(`domain:verify:${call.storeId}`, VERIFIES_PER_HOUR, "verificações");
     const [row] = await db
@@ -92,10 +93,10 @@ export const verifyStoreDomain = defineAction({
       .limit(1);
     let kind: Prepared["kind"];
     let checked: Prepared["checked"];
-    if (row?.pending && row.pendingToken) {
+    if (input.target !== "active" && row?.pending && row.pendingToken) {
       kind = "pending";
       checked = { domain: row.pending, token: row.pendingToken };
-    } else if (row?.domain && row.token) {
+    } else if (input.target !== "pending" && row?.domain && row.token) {
       kind = "active";
       checked = { domain: row.domain, token: row.token };
     } else throw new ActionError("not_found", "Nenhum domínio para verificar");

@@ -8,7 +8,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { runAction } from "@/lib/actions/core";
 import { withStore } from "@/lib/db/client";
 import { auditLog, cardAttempt, checkoutLead, emailLog, emailOptout, job, offer, orders, recoveryEmail, store } from "@/lib/db/schema";
-import { storeBaseUrl } from "@/lib/delivery/links";
+import { storeAddrCols, storeBaseUrl } from "@/lib/delivery/links";
 import { saveSmtp, setMailTransportForTests, type SentMail } from "@/lib/delivery/mailer";
 import { saveResend, setEmailProvider, setResendFetchForTests } from "@/lib/delivery/resend";
 import { dateTimeSP } from "@/lib/format";
@@ -827,7 +827,7 @@ describe("recovery_send", () => {
   const rowOf = async (id: string) => (await t.ownerDb.select().from(recoveryEmail).where(eq(recoveryEmail.id, id)))[0]!;
   const logsOf = (storeId: string) => t.ownerDb.select().from(emailLog).where(eq(emailLog.storeId, storeId));
   const baseOf = async (storeId: string) => {
-    const [s] = await t.ownerDb.select({ domain: store.domain, slug: store.slug }).from(store).where(eq(store.id, storeId));
+    const [s] = await t.ownerDb.select(storeAddrCols).from(store).where(eq(store.id, storeId));
     return storeBaseUrl(s!);
   };
   const slugOf = async (offerId: string) => {
@@ -864,6 +864,23 @@ describe("recovery_send", () => {
     expect(logs.map((x) => [x.kind, x.status, x.toHash, x.orderId, x.jobId, x.provider])).toEqual([
       ["recovery", "sent", emailHash(l.email), null, j.id, "smtp"],
     ]);
+  });
+
+  test("domínio próprio com a prova falhando ou suspenso: link e descadastro saem pelo endereço da plataforma, nunca pelo domínio", async () => {
+    for (const set of [{ domainProofFailedAt: new Date() }, { domainProofFailedAt: new Date(), domainSuspendedAt: new Date() }]) {
+      outbox.length = 0;
+      const s = await mailShop();
+      await t.ownerDb.update(store).set({ domain: `rec-${s.storeId.slice(0, 8)}.loja.example.com`, ...set }).where(eq(store.id, s.storeId));
+      await lead(s, ago(61 * MIN));
+      const { job: j } = await queued(s.storeId);
+      await send(j);
+      expect(outbox).toHaveLength(1);
+      const m = outbox[0]!;
+      expect(m.text).toContain("http://localhost:3000/c/");
+      expect(m.text).toContain("http://localhost:3000/sair/");
+      expect(m.text).not.toContain("loja.example.com");
+      expect(m.html).not.toContain("loja.example.com");
+    }
   });
 
   test("pix → link /o/<publicId>", async () => {

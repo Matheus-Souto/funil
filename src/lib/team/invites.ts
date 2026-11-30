@@ -9,7 +9,7 @@ import { confirmOwnPassword, MAX_PASSWORD, PASSWORD_FOR_ADMIN_INVITE } from "@/l
 import { randomToken, sha256 } from "@/lib/crypto";
 import { withStore, type Tx } from "@/lib/db/client";
 import { membership, store, teamInvite, users } from "@/lib/db/schema";
-import { storeBaseUrl } from "@/lib/delivery/links";
+import { storeAddrCols, storeBaseUrl } from "@/lib/delivery/links";
 import { logEmail, sendMail, type EmailProvider } from "@/lib/delivery/mailer";
 import { EMAIL } from "@/lib/delivery/resend";
 import { teamInviteEmail } from "@/lib/delivery/templates";
@@ -118,13 +118,14 @@ type Prepared = { token: string; senderId: string | null };
  * `?loja=<id>` (o host do painel não diz a loja; ver `inviteStoreFor`). MODE=single: no endereço da loja, como antes.
  */
 export function inviteAcceptUrl(
-  s: { id: string; domain: string | null; slug: string },
+  s: { id: string; domain: string | null; slug: string; domainProofFailedAt?: Date | null; domainSuspendedAt?: Date | null },
   token: string,
   e: Pick<typeof env, "MODE" | "BASE_URL" | "PLATFORM_DOMAIN"> = env,
 ): string {
   const path = `/admin/convite/${encodeURIComponent(token)}`;
   if (e.MODE === "multi") return `${e.BASE_URL.replace(/\/+$/, "")}${path}?loja=${encodeURIComponent(s.id)}`;
-  return `${storeBaseUrl(s, e)}${path}`;
+  // Só o MODE=single chega aqui (sem domínio próprio): o estado da prova do domínio, quando faltar, vale como ausente.
+  return `${storeBaseUrl({ domainProofFailedAt: null, domainSuspendedAt: null, ...s }, e)}${path}`;
 }
 
 /**
@@ -140,7 +141,7 @@ async function deliver(storeId: string, inviteId: string, p: Prepared): Promise<
       .from(teamInvite)
       .where(and(eq(teamInvite.id, inviteId), eq(teamInvite.storeId, storeId)));
     if (!inv || inv.status !== "pending" || inv.email === null || inv.tokenHash !== tokenHash) return null;
-    const [s] = await tx.select({ name: store.name, brandColor: store.brandColor, domain: store.domain, slug: store.slug }).from(store).where(eq(store.id, storeId));
+    const [s] = await tx.select({ name: store.name, brandColor: store.brandColor, ...storeAddrCols }).from(store).where(eq(store.id, storeId));
     const [u] = p.senderId ? await tx.select({ name: users.name }).from(users).where(eq(users.id, p.senderId)) : [];
     return s ? { to: inv.email, role: inv.role, expiresAt: inv.expiresAt, store: s, inviterName: u?.name?.trim() || s.name } : null;
   });

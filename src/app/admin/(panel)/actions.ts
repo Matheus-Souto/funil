@@ -395,9 +395,9 @@ export async function requestDomainAction(input: unknown) {
   return call(panel, requestStoreDomain, input, () => "Domínio pedido. Crie os registros de DNS abaixo e clique em Verificar agora.");
 }
 
-export async function verifyDomainAction() {
+export async function verifyDomainAction(target: "pending" | "active") {
   const panel = await requirePanelActor();
-  return call(panel, verifyStoreDomain, {}, ({ outcome, proof }) =>
+  return call(panel, verifyStoreDomain, { target }, ({ outcome, proof }) =>
     proof
       ? proof.state === "reactivated"
         ? "Prova conferida: o domínio foi reativado."

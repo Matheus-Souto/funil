@@ -243,6 +243,22 @@ describe("apps.createPayment", () => {
   });
 });
 
+describe("POST /api/integracao/v1/pagamentos: domínio próprio sem prova de posse", () => {
+  test("com a prova falhando ou suspenso, a url nova sai pelo endereço da plataforma, nunca pelo domínio", async () => {
+    const s = await seedAppStore();
+    const { token, hash, last4 } = mintMcpToken(s.storeId);
+    await t.ownerDb.insert(mcpToken).values({ storeId: s.storeId, name: "App", role: "integration", tokenHash: hash, last4 });
+    const call = (body: unknown) =>
+      POST(new Request("http://localhost:3000/api/integracao/v1/pagamentos", { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) }));
+    const url = async (conta: string) => ((await (await call(payment({ conta }))).json()) as { url: string }).url;
+    expect(await url("conta-ok")).toStartWith(`https://${s.domain}/c/start-anual?s=`);
+    await t.ownerDb.update(store).set({ domainProofFailedAt: new Date() }).where(eq(store.id, s.storeId));
+    expect(await url("conta-falhando")).toStartWith("http://localhost:3000/c/start-anual?s=");
+    await t.ownerDb.update(store).set({ domainSuspendedAt: new Date() }).where(eq(store.id, s.storeId));
+    expect(await url("conta-suspensa")).toStartWith("http://localhost:3000/c/start-anual?s=");
+  });
+});
+
 describe("POST /api/integracao/v1/pagamentos", () => {
   test("201 { url, expira_em } na sessão nova, 200 na repetida; 404 oferta; 422 com o campo", async () => {
     const s = await seedAppStore();

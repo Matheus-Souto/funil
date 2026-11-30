@@ -17,7 +17,7 @@ import { desc, eq, sql } from "drizzle-orm";
 import { alertSeller } from "@/lib/alerts";
 import { db, withStore } from "@/lib/db/client";
 import { offer, orders, pageCheck, store } from "@/lib/db/schema";
-import { storeBaseUrl } from "@/lib/delivery/links";
+import { storeAddrCols, storeBaseUrl } from "@/lib/delivery/links";
 import { cardServiceConfigured, env } from "@/lib/env";
 import type { JobHandler } from "@/lib/jobs";
 import { log } from "@/lib/log";
@@ -223,7 +223,7 @@ export function createPciPageMonitorHandler(
     const turnstile = Boolean(env.TURNSTILE_SITE_KEY);
     const card = deps.card !== undefined ? deps.card : cardServiceConfigured(env) ? { origin: env.CARD_ORIGIN } : null;
     const expectedFormJsSha256 = card ? await (deps.expectedFormJsSha256 ?? builtFormJsSha256)() : null;
-    const stores = await db.select({ id: store.id, slug: store.slug, domain: store.domain }).from(store);
+    const stores = await db.select({ id: store.id, ...storeAddrCols }).from(store);
     let failed = 0;
     for (const s of stores) {
       if (deps.storeIds && !deps.storeIds.includes(s.id)) continue;

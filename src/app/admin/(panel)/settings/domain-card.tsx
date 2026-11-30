@@ -95,15 +95,15 @@ export function DomainCard({ view, checkoutHost, slug }: { view: View; checkoutH
             {active.txt ? <DnsRecord type="TXT" name={active.txt.name} value={active.txt.value} /> : null}
             <DnsRecord type={active.ip ? "A ou CNAME" : "CNAME"} name={active.domain} value={active.ip ? `${active.ip} ou ${active.cname}` : active.cname} />
             <div className={s.domActions}>
-              <button type="button" className={`${s.btn} ${s.btnPrimary}`} disabled={run.pending} onClick={() => void run.run(() => verifyDomainAction())}>
+              <button type="button" className={`${s.btn} ${s.btnPrimary}`} disabled={run.pending} onClick={() => void run.run(() => verifyDomainAction("active"))}>
                 {run.pending ? "Conferindo…" : "Verificar agora"}
               </button>
             </div>
           </div>
         ) : active?.proofFailing ? (
           <Notice tone="warning">
-            Não encontramos a prova do domínio (o registro TXT <code className={s.mono}>{active.txt?.name}</code>) na última conferência. Se ela continuar faltando por mais de 3 dias, o
-            domínio é suspenso.
+            Não encontramos a prova do domínio na última conferência. Por segurança, o código mudou: crie o registro TXT <code className={s.mono}>{active.txt?.name}</code> com o valor{" "}
+            <code className={s.mono}>{active.txt?.value}</code> (o antigo não vale mais) e clique em Verificar agora. Se continuar faltando por mais de 3 dias, o domínio é suspenso.
           </Notice>
         ) : null}
         {active?.issuing ? (
@@ -185,7 +185,7 @@ export function DomainCard({ view, checkoutHost, slug }: { view: View; checkoutH
             )}
             <div className={s.domActions}>
               {pending.status !== "taken" ? (
-                <button type="button" className={`${s.btn} ${s.btnPrimary}`} disabled={run.pending} onClick={() => void run.run(() => verifyDomainAction())}>
+                <button type="button" className={`${s.btn} ${s.btnPrimary}`} disabled={run.pending} onClick={() => void run.run(() => verifyDomainAction("pending"))}>
                   {run.pending ? "Conferindo…" : "Verificar agora"}
                 </button>
               ) : null}

@@ -213,6 +213,29 @@ const increasing = (xs: number[]) => xs.every((x, i) => x >= 0 && (i === 0 || x 
 
 // ---------------------------------------------------------------------------------------------------------------
 
+describe("deliver_order: domínio próprio sem prova de posse", () => {
+  const own = (shop: Shop) => `entrega-${shop.storeId.slice(0, 8)}.loja.example.com`;
+  test("domínio com a prova OK: o link novo sai pelo domínio (controle)", async () => {
+    const shop = await seedShop();
+    await t.ownerDb.update(store).set({ domain: own(shop) }).where(eq(store.id, shop.storeId));
+    const { mail } = await deliveredOrder(shop);
+    expect(mail.html).toContain(`https://${own(shop)}/d/`);
+  });
+  for (const [label, set] of [
+    ["prova falhando (dentro da tolerância)", { domainProofFailedAt: new Date() }],
+    ["domínio suspenso", { domainProofFailedAt: new Date(), domainSuspendedAt: new Date() }],
+  ] as const) {
+    test(`${label}: o link de download NOVO sai pelo endereço da plataforma, nunca pelo domínio`, async () => {
+      const shop = await seedShop();
+      await t.ownerDb.update(store).set({ domain: own(shop), ...set }).where(eq(store.id, shop.storeId));
+      const { mail } = await deliveredOrder(shop);
+      expect(mail.html).toContain("http://localhost:3000/d/");
+      expect(mail.html).not.toContain(own(shop));
+      expect(mail.text).not.toContain(own(shop));
+    });
+  }
+});
+
 describe("deliver_order", () => {
   test("pedido pago com bump: um e-mail com 2 links (HTML e texto), registro 'sent' e só o hash do token no banco", async () => {
     const shop = await seedShop();

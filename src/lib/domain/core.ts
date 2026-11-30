@@ -382,15 +382,30 @@ export async function applyProofCheck(
     return { state: "ok", ...base };
   }
   if (result.problems.includes("dns_unavailable")) {
-    await tx.update(store).set({ domainProofCheckedAt: now }).where(eq(store.id, storeId));
+    // Resolvedor fora do ar não é prova perdida: PAUSA o relógio da tolerância (a falha já em curso não envelhece enquanto
+    // não dá para consultar), senão uma queda longa do DNS suspenderia na hora a primeira consulta que voltasse sem o TXT.
+    const paused =
+      row.domainProofFailedAt && row.domainProofCheckedAt
+        ? { domainProofFailedAt: new Date(Math.min(now.getTime(), row.domainProofFailedAt.getTime() + Math.max(0, now.getTime() - row.domainProofCheckedAt.getTime()))) }
+        : {};
+    await tx.update(store).set({ domainProofCheckedAt: now, ...paused }).where(eq(store.id, storeId));
     return { state: "unavailable", ...base };
   }
+  const firstFailure = row.domainProofFailedAt === null;
   const failedAt = row.domainProofFailedAt ?? now;
   const suspend = row.domainSuspendedAt === null && now.getTime() - failedAt.getTime() >= PROOF_TOLERANCE_MS;
   await tx
     .update(store)
-    .set({ domainProofCheckedAt: now, domainProofFailedAt: failedAt, ...(suspend ? { domainSuspendedAt: now } : {}) })
+    .set({
+      domainProofCheckedAt: now,
+      domainProofFailedAt: failedAt,
+      // O TXT é público: quem passar a controlar o domínio o copia. Ao perder a prova o desafio é INVALIDADO: um token novo
+      // é exigido para reativar e o antigo nunca mais vale (o card mostra o novo TXT).
+      ...(firstFailure ? { domainToken: randomToken(24) } : {}),
+      ...(suspend ? { domainSuspendedAt: now } : {}),
+    })
     .where(eq(store.id, storeId));
+  if (firstFailure) await audit(tx, storeId, who.actor, who.origin, "store.domainProofLost", { ...base, problems: result.problems });
   if (suspend) {
     await audit(tx, storeId, who.actor, who.origin, "store.domainSuspended", { ...base, problems: result.problems });
     log.warn("operador: domínio próprio suspenso (prova de posse perdida)", { storeId, domain: checked.domain });

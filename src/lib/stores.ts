@@ -259,7 +259,24 @@ export async function setStoreDomain(
         .for("update")
         .limit(1);
       if (!row) throw new ActionError("not_found", "Loja não encontrada");
-      await tx.update(store).set({ domain }).where(eq(store.id, row.id));
+      // A CLI troca ou remove o domínio sem prova de posse: zera tudo o que era do domínio anterior (token, prova, suspensão) e
+      // o pedido pendente, para nada do painel valer para o domínio novo.
+      await tx
+        .update(store)
+        .set({
+          domain,
+          domainToken: null,
+          domainActivatedAt: null,
+          domainProofCheckedAt: null,
+          domainProofFailedAt: null,
+          domainSuspendedAt: null,
+          pendingDomain: null,
+          pendingDomainToken: null,
+          pendingDomainAt: null,
+          domainCheckedAt: null,
+          domainCheckError: null,
+        })
+        .where(eq(store.id, row.id));
       await tx.insert(auditLog).values({
         storeId: row.id,
         actor: { kind: "system" },
