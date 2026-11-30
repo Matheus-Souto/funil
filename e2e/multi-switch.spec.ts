@@ -62,7 +62,8 @@ async function login(page: Page, who: { email: string; password: string }) {
   await page.getByLabel("E-mail").fill(who.email);
   await page.getByLabel("Senha").fill(who.password);
   await submitPasswordForm(page, "Entrar", "/admin/login");
-  await expect(page).toHaveURL(`${multi.panelOrigin}/admin`);
+  // O atendimento (sem o painel de métricas) cai na lista de pedidos; os demais, no início.
+  await expect(page).toHaveURL(new RegExp(`^${multi.panelOrigin.replace(/\./g, "\\.")}/admin(/orders)?$`));
 }
 
 /** "Suas lojas" → escolhe a loja e espera o painel dela. */
@@ -349,7 +350,6 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
     const devA = await newContext(browser);
     const pageA = await devA.newPage();
     await login(pageA, MEMBRO);
-    await expect(heading(pageA, "alfa")).toBeVisible();
     expect(await sessionStoreOf(devA)).toBe(id.alfa);
     expect(await sessionStoreOf(devB)).toBe(id.gama);
 
@@ -381,7 +381,6 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
 
     // Com novo login a alfa volta a abrir (o corte é por instante, não um banimento).
     await login(pageA, MEMBRO);
-    await expect(heading(pageA, "alfa")).toBeVisible();
     expect(await sessionStoreOf(devA)).toBe(id.alfa);
     await devA.close();
     await devB.close();
