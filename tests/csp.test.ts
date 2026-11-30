@@ -48,10 +48,10 @@ test("proxy: CSP com nonce novo a cada requisição, na resposta e na requisiç�
   expect(a.headers.get("x-middleware-request-content-security-policy")).toBe(cspA);
 });
 
-test("matcher: /c, /o e o painel (só para o redirecionamento do MODE=multi); API, download e t.js ficam de fora", () => {
+test("matcher: /c, /o e o painel (só para o redirecionamento do MODE=multi); API, download, t.js e o upload do PDF (corpo grande, sem buffer do proxy) ficam de fora", () => {
   const m = (url: string) => unstable_doesMiddlewareMatch({ config, url });
-  for (const url of ["/c/oferta", "/o/abc123", "/admin", "/admin/login", "/admin/orders/x"]) expect(m(url), url).toBe(true);
-  for (const url of ["/api/health", "/d/token", "/t.js", "/", "/cx", "/order", "/administrar"]) expect(m(url), url).toBe(false);
+  for (const url of ["/c/oferta", "/o/abc123", "/admin", "/admin/login", "/admin/orders/x", "/admin/settings/x", "/admin/api/products/x/file", "/admin/api/products/upload/x"]) expect(m(url), url).toBe(true);
+  for (const url of ["/api/health", "/d/token", "/t.js", "/", "/cx", "/order", "/administrar", "/admin/api/products/upload"]) expect(m(url), url).toBe(false);
 });
 
 test("proxy no painel: nunca redireciona (o Next relativizaria o Location); só repassa o caminho pedido ao layout, sobrescrevendo o de fora", () => {
