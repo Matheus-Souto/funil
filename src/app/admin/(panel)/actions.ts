@@ -15,6 +15,7 @@ import { assertTabStore, authStartedAt, currentSessionToken, destroySession, ren
 import { archiveCoupon, createCoupon, updateCoupon } from "@/lib/coupons/actions";
 import { createOffer, setOfferPixel, setOfferProducts, setOfferSlug, updateOffer, updateOfferPrice } from "@/lib/catalog/offers";
 import { saveSmtp, testSmtp } from "@/lib/delivery/mailer";
+import { removeStoreDomain, requestStoreDomain, verifyStoreDomain } from "@/lib/domain/actions";
 import { deleteLead, forgetLeadEmail, markLeadContacted } from "@/lib/leads/panel";
 import { approveRequest, rejectRequest } from "@/lib/mcp/approvals";
 import { createMcpToken, revokeMcpToken } from "@/lib/mcp/tokens";
@@ -385,6 +386,31 @@ export async function revokeIntegrationKeyAction(id: string) {
 export async function updateSettingsAction(input: unknown) {
   const panel = await requirePanelActor();
   return call(panel, updateStoreSettings, input, () => "Configurações salvas.");
+}
+
+// ---- domínio próprio do checkout (MODE=multi, só o dono) ---------------------------------------------------------
+
+export async function requestDomainAction(input: unknown) {
+  const panel = await requirePanelActor();
+  return call(panel, requestStoreDomain, input, () => "Domínio pedido. Crie os registros de DNS abaixo e clique em Verificar agora.");
+}
+
+export async function verifyDomainAction() {
+  const panel = await requirePanelActor();
+  return call(panel, verifyStoreDomain, {}, ({ outcome }) =>
+    outcome.state === "active"
+      ? "Domínio verificado e ativado."
+      : outcome.state === "taken"
+        ? "Este domínio já foi ativado por outra loja."
+        : outcome.state === "expired"
+          ? "O prazo do pedido acabou. Faça um novo pedido para tentar de novo."
+          : "O DNS ainda não está pronto. Veja o que falta abaixo; a conferência continua sozinha.",
+  );
+}
+
+export async function removeDomainAction(which: "pending" | "active") {
+  const panel = await requirePanelActor();
+  return call(panel, removeStoreDomain, { which }, () => (which === "active" ? "Domínio removido." : "Pedido de domínio cancelado."));
 }
 
 // ---- agentes de IA (tokens MCP) --------------------------------------------------------------------------------
