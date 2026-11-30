@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { type AnyPgColumn, boolean, check, index, jsonb, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
+import { type AnyPgColumn, boolean, check, index, jsonb, pgTable, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 
 // Tabelas globais (sem RLS): lojas, usuários, vínculos e sessões.
 export const store = pgTable(
@@ -8,7 +8,22 @@ export const store = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     slug: text("slug").notNull().unique(),
     name: text("name").notNull(),
+    /** Domínio ATIVO do checkout (o único que roteia). Minúsculas, ASCII (punycode). Um domínio pendente nunca roteia. */
     domain: text("domain").unique(),
+    /**
+     * Domínio que a loja pediu pelo painel e ainda não provou (TXT) nem apontou (CNAME/A). Não roteia, não recebe
+     * certificado, não entra no frame-ancestors. Vários lojas podem pedir o mesmo domínio: só quem prova a posse
+     * (TXT com o token DA LOJA) ativa; os demais recebem conflito na ativação.
+     */
+    pendingDomain: text("pending_domain"),
+    /** Prova de posse que a loja publica em `_pingapay.<domínio>` (TXT). Não é segredo de acesso, mas nunca vai a log nem a auditoria. */
+    pendingDomainToken: text("pending_domain_token"),
+    pendingDomainAt: timestamp("pending_domain_at", { withTimezone: true }),
+    /** Última conferência de DNS do pendente (manual ou em segundo plano) e o motivo curto da última falha. */
+    domainCheckedAt: timestamp("domain_checked_at", { withTimezone: true }),
+    domainCheckError: text("domain_check_error"),
+    /** Quando o domínio ativo foi ativado pelo painel (o certificado sai no primeiro acesso). Nulo: definido pela CLI. */
+    domainActivatedAt: timestamp("domain_activated_at", { withTimezone: true }),
     notifyEmail: text("notify_email"),
     /** Cor da marca no checkout (#RRGGBB). Nula = cor padrão da plataforma. O contraste é garantido em src/lib/brand.ts. */
     brandColor: text("brand_color"),
@@ -29,6 +44,10 @@ export const store = pgTable(
   (t) => [
     check("store_email_provider_check", sql`${t.emailProvider} in ('smtp','resend')`),
     check("store_lead_capture_check", sql`not ${t.leadCapture} or ${t.privacyEmail} is not null`),
+    // Pendente e token andam juntos: sem os dois, nenhum dos dois.
+    check("store_pending_domain_check", sql`(${t.pendingDomain} is null) = (${t.pendingDomainToken} is null)`),
+    uniqueIndex("store_domain_lower_key").on(sql`lower(${t.domain})`),
+    index("store_pending_domain_idx").on(t.pendingDomainAt).where(sql`${t.pendingDomain} is not null`),
   ],
 );
 

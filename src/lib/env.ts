@@ -23,6 +23,11 @@ function isCardOrigin(value: string): boolean {
 /** Hostname puro em minúsculas (um ou mais rótulos): vira parte das origens do checkout. */
 const PLATFORM_HOSTNAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
+// IPv4 ou IPv6 literal (sem `node:net`: este módulo também entra no bundle do proxy do Next).
+const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
+const IPV6 = /^[0-9a-f:]{2,39}$/i;
+const isIp = (v: string): boolean => IPV4.test(v) || (v.includes(":") && IPV6.test(v));
+
 const schema = z.object({
   // `app` = o app Next; `card` = o serviço isolado do cartão (nunca recebe o SECRET; ver parseEnv).
   SERVICE: z.enum(["app", "card"]).default("app"),
@@ -42,6 +47,16 @@ const schema = z.object({
   BASE_URL: z.string().min(1).refine(isHttpBaseUrl, "deve ser uma URL http(s) válida, sem barra final (ex.: https://loja.example.com)"),
   // Validada como hostname só com MODE=multi (ver parseEnv); no single é ignorada.
   PLATFORM_DOMAIN: z.string().min(1).optional(),
+  // Domínio próprio da loja pelo painel (MODE=multi; src/lib/domain). Alvo do CNAME que a loja cria (padrão:
+  // `cname.<PLATFORM_DOMAIN>`), IP do servidor para o domínio raiz (que não aceita CNAME; registro A) e resolvedores
+  // públicos usados na conferência de DNS (lista separada por vírgula; padrão 1.1.1.1,8.8.8.8).
+  DOMAIN_CNAME_TARGET: z.string().min(1).regex(PLATFORM_HOSTNAME, "deve ser só o hostname (ex.: cname.plataforma.com.br)").optional(),
+  DOMAIN_SERVER_IP: z.string().min(1).refine((v) => IPV4.test(v), "deve ser um IPv4 (ex.: 203.0.113.10)").optional(),
+  DOMAIN_RESOLVERS: z
+    .string()
+    .min(1)
+    .refine((v) => v.split(",").every((r) => isIp(r.trim())), "deve ser uma lista de IPs separada por vírgula (ex.: 1.1.1.1,8.8.8.8)")
+    .optional(),
   DATABASE_URL: z.string().min(1),
   // Papel dono: só migrações, CLI store-create e testes (ver requireOwnerUrl em db/client.ts). Em produção o
   // entrypoint da imagem a remove do ambiente do servidor.

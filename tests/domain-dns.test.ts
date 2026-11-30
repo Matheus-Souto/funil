@@ -1,0 +1,108 @@
+import { describe, expect, test } from "bun:test";
+import { checkDomainDns, resolversFrom, type DnsLookup } from "@/lib/domain/dns";
+
+const TOKEN = "tok-abc_123";
+const TARGET = { cname: "cname.plataforma.example.com", ip: "203.0.113.10" };
+
+type Zone = { txt?: Record<string, string[][]>; cname?: Record<string, string>; a?: Record<string, string[]>; fail?: "timeout" };
+function fakeDns(z: Zone): DnsLookup & { calls: string[] } {
+  const calls: string[] = [];
+  const err = (code: string) => Object.assign(new Error(code), { code });
+  return {
+    calls,
+    async resolveTxt(name) {
+      calls.push(`TXT ${name}`);
+      if (z.fail) throw err("ETIMEOUT");
+      const v = z.txt?.[name];
+      if (!v) throw err("ENODATA");
+      return v;
+    },
+    async resolveCname(name) {
+      calls.push(`CNAME ${name}`);
+      if (z.fail) throw err("ETIMEOUT");
+      const v = z.cname?.[name];
+      if (!v) throw err("ENODATA");
+      return [v];
+    },
+    async resolve4(name) {
+      calls.push(`A ${name}`);
+      if (z.fail) throw err("ETIMEOUT");
+      const v = z.a?.[name];
+      if (!v) throw err("ENOTFOUND");
+      return v;
+    },
+  };
+}
+const D = "checkout.loja.example.com";
+const TXT = `_pingapay.${D}`;
+
+describe("checkDomainDns", () => {
+  test("TXT certo + CNAME direto para o alvo: ok", async () => {
+    const r = await checkDomainDns(D, TOKEN, TARGET, fakeDns({ txt: { [TXT]: [[TOKEN]] }, cname: { [D]: "cname.plataforma.example.com." } }));
+    expect(r).toEqual({ ok: true, txt: true, route: true, problems: [] });
+  });
+
+  test("CNAME em cadeia (segue os saltos) até o alvo, e TXT quebrado em pedaços", async () => {
+    const dns = fakeDns({
+      txt: { [TXT]: [["outro"], [TOKEN.slice(0, 4), TOKEN.slice(4)]] },
+      cname: { [D]: "meio.cdn.example.net", "meio.cdn.example.net": "CNAME.Plataforma.Example.com" },
+    });
+    expect((await checkDomainDns(D, TOKEN, TARGET, dns)).ok).toBe(true);
+  });
+
+  test("domínio raiz com A igual ao IP do servidor: ok", async () => {
+    const apex = "loja.example.com";
+    const r = await checkDomainDns(apex, TOKEN, TARGET, fakeDns({ txt: { [`_pingapay.${apex}`]: [[TOKEN]] }, a: { [apex]: ["198.51.100.1", "203.0.113.10"] } }));
+    expect(r.ok).toBe(true);
+  });
+
+  test("CNAME que termina num nome cujo A é o IP do servidor: ok", async () => {
+    const r = await checkDomainDns(D, TOKEN, TARGET, fakeDns({ txt: { [TXT]: [[TOKEN]] }, cname: { [D]: "lb.example.net" }, a: { "lb.example.net": ["203.0.113.10"] } }));
+    expect(r.ok).toBe(true);
+  });
+
+  test("A com outro IP (ex.: proxy da Cloudflare ligado): rota ausente", async () => {
+    const r = await checkDomainDns(D, TOKEN, TARGET, fakeDns({ txt: { [TXT]: [[TOKEN]] }, a: { [D]: ["104.16.0.1"] } }));
+    expect(r).toEqual({ ok: false, txt: true, route: false, problems: ["route_missing"] });
+  });
+
+  test("sem IP configurado, só o CNAME vale (A é ignorado)", async () => {
+    const r = await checkDomainDns(D, TOKEN, { cname: TARGET.cname, ip: null }, fakeDns({ txt: { [TXT]: [[TOKEN]] }, a: { [D]: ["203.0.113.10"] } }));
+    expect(r.route).toBe(false);
+  });
+
+  test("TXT ausente: txt_missing; TXT com outro valor: txt_wrong (token de outra loja não vale)", async () => {
+    const route = { cname: { [D]: TARGET.cname } };
+    expect((await checkDomainDns(D, TOKEN, TARGET, fakeDns({ ...route }))).problems).toEqual(["txt_missing"]);
+    const wrong = await checkDomainDns(D, TOKEN, TARGET, fakeDns({ ...route, txt: { [TXT]: [["token-de-outra-loja"]] } }));
+    expect(wrong).toEqual({ ok: false, txt: false, route: true, problems: ["txt_wrong"] });
+  });
+
+  test("nada configurado: faltam as duas coisas", async () => {
+    expect((await checkDomainDns(D, TOKEN, TARGET, fakeDns({}))).problems).toEqual(["txt_missing", "route_missing"]);
+  });
+
+  test("laço de CNAME termina (sem rota) em vez de travar", async () => {
+    const r = await checkDomainDns(D, TOKEN, TARGET, fakeDns({ txt: { [TXT]: [[TOKEN]] }, cname: { [D]: "a.example.net", "a.example.net": D } }));
+    expect(r.route).toBe(false);
+  });
+
+  test("DNS indisponível (tempo-limite) não vira 'ausente': dns_unavailable", async () => {
+    const r = await checkDomainDns(D, TOKEN, TARGET, fakeDns({ fail: "timeout" }));
+    expect(r.ok).toBe(false);
+    expect(r.problems).toContain("dns_unavailable");
+    expect(r.problems).not.toContain("txt_missing");
+  });
+
+  test("só consulta DNS (TXT, CNAME, A): nenhuma outra chamada", async () => {
+    const dns = fakeDns({ txt: { [TXT]: [[TOKEN]] }, cname: { [D]: TARGET.cname } });
+    await checkDomainDns(D, TOKEN, TARGET, dns);
+    expect(dns.calls.every((c) => /^(TXT|CNAME|A) /.test(c))).toBe(true);
+  });
+});
+
+test("resolversFrom: lista separada por vírgula ou o padrão público", () => {
+  expect(resolversFrom("9.9.9.9, 1.0.0.1")).toEqual(["9.9.9.9", "1.0.0.1"]);
+  expect(resolversFrom(undefined)).toEqual(["1.1.1.1", "8.8.8.8"]);
+  expect(resolversFrom("")).toEqual(["1.1.1.1", "8.8.8.8"]);
+});

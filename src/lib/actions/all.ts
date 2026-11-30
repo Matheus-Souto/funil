@@ -11,6 +11,7 @@ import "@/lib/catalog/products";
 import "@/lib/checkout";
 import "@/lib/coupons/actions";
 import "@/lib/connections";
+import "@/lib/domain/actions";
 import "@/lib/delivery/download";
 import "@/lib/delivery/jobs";
 import "@/lib/delivery/mailer";

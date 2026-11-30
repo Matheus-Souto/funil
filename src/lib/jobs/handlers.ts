@@ -16,6 +16,7 @@ import { recoverySendJob } from "@/lib/recovery/send";
 import { metaEventJob } from "@/lib/tracking/meta";
 import { backfillPageCountJob } from "@/lib/catalog/page-count";
 import { sweepAppTrialsJob } from "@/lib/apps/trials";
+import { domainRecheckJob } from "@/lib/domain/job";
 import type { JobHandler, JobHandlers, JobType } from "@/lib/jobs";
 
 /**
@@ -79,6 +80,7 @@ const registry: JobHandlers = {
   backfill_page_count: backfillPageCountJob,
   sweep_app_trials: sweepAppTrialsJob,
   notify_app: notifyAppJob,
+  domain_recheck: domainRecheckJob,
 };
 
 export function registerHandler(type: JobType, handler: JobHandler): void {
