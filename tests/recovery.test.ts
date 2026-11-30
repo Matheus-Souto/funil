@@ -866,20 +866,44 @@ describe("recovery_send", () => {
     ]);
   });
 
-  test("domínio próprio com a prova falhando ou suspenso: link e descadastro saem pelo endereço da plataforma, nunca pelo domínio", async () => {
-    for (const set of [{ domainProofFailedAt: new Date() }, { domainProofFailedAt: new Date(), domainSuspendedAt: new Date() }]) {
+  describe("domínio próprio: o que sai por cada host", () => {
+    const panelOk = { domainByPanel: true, domainToken: "t".repeat(32), domainActivatedAt: new Date() };
+    async function sentWith(set: Record<string, unknown>) {
       outbox.length = 0;
       const s = await mailShop();
-      await t.ownerDb.update(store).set({ domain: `rec-${s.storeId.slice(0, 8)}.loja.example.com`, ...set }).where(eq(store.id, s.storeId));
+      const domain = `rec-${s.storeId.slice(0, 8)}.loja.example.com`;
+      await t.ownerDb.update(store).set({ domain, ...set }).where(eq(store.id, s.storeId));
       await lead(s, ago(61 * MIN));
       const { job: j } = await queued(s.storeId);
       await send(j);
       expect(outbox).toHaveLength(1);
-      const m = outbox[0]!;
-      expect(m.text).toContain("http://localhost:3000/c/");
+      return { m: outbox[0]!, domain };
+    }
+    test("domínio do painel com a prova OK: o link público (/c) usa o domínio; o descadastro (/sair/<token>) usa o host da plataforma", async () => {
+      const { m, domain } = await sentWith({ ...panelOk, domainProofOkAt: new Date() });
+      expect(m.text).toContain(`https://${domain}/c/`);
       expect(m.text).toContain("http://localhost:3000/sair/");
-      expect(m.text).not.toContain("loja.example.com");
-      expect(m.html).not.toContain("loja.example.com");
+      expect(m.text).not.toContain(`https://${domain}/sair/`);
+      expect(m.html).not.toContain(`${domain}/sair/`);
+    });
+    test("domínio da CLI (sem prova): inalterado, tudo pelo próprio domínio", async () => {
+      const { m, domain } = await sentWith({});
+      expect(m.text).toContain(`https://${domain}/c/`);
+      expect(m.text).toContain(`https://${domain}/sair/`);
+    });
+    for (const [label, set] of [
+      ["prova falhando", { domainProofOkAt: new Date(), domainProofFailedAt: new Date() }],
+      ["domínio suspenso", { domainProofOkAt: new Date(), domainProofFailedAt: new Date(), domainSuspendedAt: new Date() }],
+      ["prova velha (mais de 18 h)", { domainProofOkAt: new Date(Date.now() - 19 * 3600_000) }],
+      ["sem prova confirmada", { domainProofOkAt: null }],
+    ] as const) {
+      test(`${label}: link e descadastro saem pelo host da plataforma, nunca pelo domínio`, async () => {
+        const { m, domain } = await sentWith({ ...panelOk, ...set });
+        expect(m.text).toContain("http://localhost:3000/c/");
+        expect(m.text).toContain("http://localhost:3000/sair/");
+        expect(m.text).not.toContain(domain);
+        expect(m.html).not.toContain(domain);
+      });
     }
   });
 

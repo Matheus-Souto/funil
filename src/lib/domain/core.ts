@@ -9,6 +9,7 @@ import type { Tx } from "@/lib/db/client";
 import { auditLog, store } from "@/lib/db/schema";
 import { env } from "@/lib/env";
 import { normalizeHost } from "@/lib/hosts";
+import { ownDomainInUse } from "@/lib/delivery/links";
 import { log } from "@/lib/log";
 import { checkDomainDns, resolversFrom, type DnsFailure, type DnsLookup, type DnsResult, type DnsTarget } from "./dns";
 import { DOMAIN_PROBLEM_TEXT, TXT_LABEL, displayDomain, isApexDomain, validateDomain, type DomainContext } from "./rules";
@@ -20,6 +21,8 @@ export const ISSUING_WINDOW_MS = 15 * 60 * 1000;
 /** A prova do domínio ATIVO é reconferida a cada 6 h; perdida por mais que 72 h seguidas, o domínio é suspenso (nunca apagado). */
 export const PROOF_RECHECK_MS = 6 * 60 * 60 * 1000;
 export const PROOF_TOLERANCE_MS = 72 * 60 * 60 * 1000;
+/** Teto de indisponibilidade VERIFICADA do DNS que pausa a contagem das 72 h (acumulada); passado isso, conta normalmente. */
+export const PROOF_PAUSE_CAP_S = 7 * 24 * 60 * 60;
 
 export interface DomainConfig extends DomainContext {
   serverIp: string | null;
@@ -82,6 +85,9 @@ interface Row {
   domainCheckError: string | null;
   domainActivatedAt: Date | null;
   domainToken: string | null;
+  domainByPanel: boolean;
+  domainProofOkAt: Date | null;
+  domainProofPausedS: number;
   domainProofCheckedAt: Date | null;
   domainProofFailedAt: Date | null;
   domainSuspendedAt: Date | null;
@@ -98,6 +104,9 @@ const cols = {
   domainCheckError: store.domainCheckError,
   domainActivatedAt: store.domainActivatedAt,
   domainToken: store.domainToken,
+  domainByPanel: store.domainByPanel,
+  domainProofOkAt: store.domainProofOkAt,
+  domainProofPausedS: store.domainProofPausedS,
   domainProofCheckedAt: store.domainProofCheckedAt,
   domainProofFailedAt: store.domainProofFailedAt,
   domainSuspendedAt: store.domainSuspendedAt,
@@ -145,6 +154,8 @@ export interface ActiveView {
   issuing: boolean;
   /** Prova perdida por mais que a tolerância: o domínio não roteia nem recebe certificado até a prova voltar. */
   suspended: boolean;
+  /** O domínio está em uso agora (roteia, entra nas URLs públicas e na origem do cartão): prova confirmada há até 18 h. */
+  inUse: boolean;
   /** A última reconferência da prova falhou (ainda dentro da tolerância, ou já suspenso). */
   proofFailing: boolean;
   /** TXT que precisa existir (só em domínio ativado pelo painel; o definido pela CLI não tem prova). */
@@ -173,6 +184,7 @@ export function viewOf(row: Row, cfg: DomainConfig, now: Date = new Date()): Dom
         display: displayDomain(row.domain),
         activatedAt: row.domainActivatedAt,
         issuing: row.domainActivatedAt !== null && now.getTime() - row.domainActivatedAt.getTime() < ISSUING_WINDOW_MS,
+        inUse: ownDomainInUse(row, now),
         suspended: row.domainSuspendedAt !== null,
         proofFailing: row.domainProofFailedAt !== null,
         txt: row.domainToken ? { name: `${TXT_LABEL}.${row.domain}`, value: row.domainToken } : null,
@@ -276,6 +288,9 @@ export async function applyDnsCheck(
             domain: row.pendingDomain,
             domainActivatedAt: now,
             domainToken: row.pendingDomainToken,
+            domainByPanel: true,
+            domainProofOkAt: now,
+            domainProofPausedS: 0,
             domainProofCheckedAt: now,
             domainProofFailedAt: null,
             domainSuspendedAt: null,
@@ -325,7 +340,7 @@ export async function removeDomain(tx: Tx, storeId: string, which: "pending" | "
   if (!row.domain) return { removed: null };
   await tx
     .update(store)
-    .set({ domain: null, domainActivatedAt: null, domainToken: null, domainProofCheckedAt: null, domainProofFailedAt: null, domainSuspendedAt: null })
+    .set({ domain: null, domainActivatedAt: null, domainToken: null, domainByPanel: false, domainProofOkAt: null, domainProofPausedS: 0, domainProofCheckedAt: null, domainProofFailedAt: null, domainSuspendedAt: null })
     .where(eq(store.id, storeId));
   await audit(tx, storeId, who.actor, who.origin, "store.domainRemoved", { domain: row.domain, kind: "active" });
   return { removed: row.domain };
@@ -373,7 +388,7 @@ export async function applyProofCheck(
     const wasSuspended = row.domainSuspendedAt !== null;
     await tx
       .update(store)
-      .set({ domainProofCheckedAt: now, domainProofFailedAt: null, domainSuspendedAt: null })
+      .set({ domainProofCheckedAt: now, domainProofOkAt: now, domainProofFailedAt: null, domainProofPausedS: 0, domainSuspendedAt: null })
       .where(eq(store.id, storeId));
     if (wasSuspended) {
       await audit(tx, storeId, who.actor, who.origin, "store.domainReactivated", base);
@@ -384,10 +399,16 @@ export async function applyProofCheck(
   if (result.problems.includes("dns_unavailable")) {
     // Resolvedor fora do ar não é prova perdida: PAUSA o relógio da tolerância (a falha já em curso não envelhece enquanto
     // não dá para consultar), senão uma queda longa do DNS suspenderia na hora a primeira consulta que voltasse sem o TXT.
-    const paused =
-      row.domainProofFailedAt && row.domainProofCheckedAt
-        ? { domainProofFailedAt: new Date(Math.min(now.getTime(), row.domainProofFailedAt.getTime() + Math.max(0, now.getTime() - row.domainProofCheckedAt.getTime()))) }
-        : {};
+    // A pausa é limitada a 7 dias acumulados de indisponibilidade verificada; depois, a contagem segue normalmente.
+    let paused: { domainProofFailedAt?: Date; domainProofPausedS?: number } = {};
+    if (row.domainProofFailedAt && row.domainProofCheckedAt) {
+      const elapsedS = Math.max(0, Math.floor((now.getTime() - row.domainProofCheckedAt.getTime()) / 1000));
+      const addS = Math.min(elapsedS, Math.max(0, PROOF_PAUSE_CAP_S - row.domainProofPausedS));
+      paused = {
+        domainProofFailedAt: new Date(Math.min(now.getTime(), row.domainProofFailedAt.getTime() + addS * 1000)),
+        domainProofPausedS: row.domainProofPausedS + addS,
+      };
+    }
     await tx.update(store).set({ domainProofCheckedAt: now, ...paused }).where(eq(store.id, storeId));
     return { state: "unavailable", ...base };
   }
@@ -399,6 +420,7 @@ export async function applyProofCheck(
     .set({
       domainProofCheckedAt: now,
       domainProofFailedAt: failedAt,
+      ...(firstFailure ? { domainProofPausedS: 0 } : {}),
       // O TXT é público: quem passar a controlar o domínio o copia. Ao perder a prova o desafio é INVALIDADO: um token novo
       // é exigido para reativar e o antigo nunca mais vale (o card mostra o novo TXT).
       ...(firstFailure ? { domainToken: randomToken(24) } : {}),

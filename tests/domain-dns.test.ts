@@ -4,7 +4,7 @@ import { checkDomainDns, resolversFrom, type DnsLookup } from "@/lib/domain/dns"
 const TOKEN = "tok-abc_123";
 const TARGET = { cname: "cname.plataforma.example.com", ip: "203.0.113.10" };
 
-type Zone = { txt?: Record<string, string[][]>; cname?: Record<string, string>; a?: Record<string, string[]>; fail?: "timeout" };
+type Zone = { servfail?: Set<string>; txt?: Record<string, string[][]>; cname?: Record<string, string>; a?: Record<string, string[]>; fail?: "timeout" };
 function fakeDns(z: Zone): DnsLookup & { calls: string[] } {
   const calls: string[] = [];
   const err = (code: string) => Object.assign(new Error(code), { code });
@@ -13,6 +13,7 @@ function fakeDns(z: Zone): DnsLookup & { calls: string[] } {
     async resolveTxt(name) {
       calls.push(`TXT ${name}`);
       if (z.fail) throw err("ETIMEOUT");
+      if (z.servfail?.has(name)) throw err("ESERVFAIL");
       const v = z.txt?.[name];
       if (!v) throw err("ENODATA");
       return v;
@@ -27,6 +28,7 @@ function fakeDns(z: Zone): DnsLookup & { calls: string[] } {
     async resolve4(name) {
       calls.push(`A ${name}`);
       if (z.fail) throw err("ETIMEOUT");
+      if (z.servfail?.has(name)) throw err("ESERVFAIL");
       const v = z.a?.[name];
       if (!v) throw err("ENOTFOUND");
       return v;
@@ -91,6 +93,28 @@ describe("checkDomainDns", () => {
   test("laço de CNAME termina (sem rota) em vez de travar", async () => {
     const r = await checkDomainDns(D, TOKEN, TARGET, fakeDns({ txt: { [TXT]: [[TOKEN]] }, cname: { [D]: "a.example.net", "a.example.net": D } }));
     expect(r.route).toBe(false);
+  });
+
+  test("resolvedor funcional que dá SERVFAIL só para o domínio (controle responde): prova NÃO confirmada, não 'indisponível'", async () => {
+    const dns = fakeDns({ servfail: new Set([TXT]), cname: { [D]: TARGET.cname }, a: { [TARGET.cname]: [TARGET.ip!] } });
+    const r = await checkDomainDns(D, TOKEN, TARGET, dns);
+    expect(r.ok).toBe(false);
+    expect(r.problems).toEqual(["txt_missing"]);
+    expect(r.problems).not.toContain("dns_unavailable");
+  });
+
+  test("tudo fora do ar, controle incluído (todos os resolvedores falham): dns_unavailable", async () => {
+    const r = await checkDomainDns(D, TOKEN, TARGET, fakeDns({ fail: "timeout" }));
+    expect(r.problems).toContain("dns_unavailable");
+  });
+
+  test("a consulta de controle é um nome da plataforma (o alvo do CNAME) e só roda quando alguma consulta do domínio errou", async () => {
+    const okDns = fakeDns({ txt: { [TXT]: [[TOKEN]] }, cname: { [D]: TARGET.cname } });
+    await checkDomainDns(D, TOKEN, TARGET, okDns);
+    expect(okDns.calls).not.toContain(`A ${TARGET.cname}`);
+    const bad = fakeDns({ servfail: new Set([TXT]) });
+    await checkDomainDns(D, TOKEN, TARGET, bad);
+    expect(bad.calls).toContain(`A ${TARGET.cname}`);
   });
 
   test("DNS indisponível (tempo-limite) não vira 'ausente': dns_unavailable", async () => {

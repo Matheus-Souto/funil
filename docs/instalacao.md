@@ -528,18 +528,41 @@ por e-mail também). Pedir, ativar e remover ficam no histórico de auditoria (`
    dá para deixar a lista de hostnames do widget sem restrição (aceita qualquer hostname) sem perder essa checagem.
    Decida entre manter a lista (mais restrito, um passo manual por domínio) e abrir a lista (nenhum passo manual).
 
+**Quem recebe o quê (domínio ativado pelo painel).** Tudo o que carrega segredo ou código executável sai SEMPRE pelo host da
+plataforma (`<slug>.PLATFORM_DOMAIN`), nunca pelo domínio da loja: link de download `/d/<token>`, descadastro `/sair/<token>`,
+convites e o `t.js` do snippet da página de vendas (o `data-checkout` do snippet segue o endereço público). Só as páginas
+públicas (checkout `/c/...`, página do pedido `/o/<publicId>` e a `url` de `/pagamentos`) usam o domínio, e só enquanto a
+prova estiver CONFIRMADA. Assim, um domínio que expire ou mude de dono nunca recebe um token nem serve script à página de
+vendas. Domínio definido pela CLI (`store-domain`, sem prova; é o caso do `checkout.moradah.com.br`) **não muda**: continua
+em tudo como sempre. Nenhuma loja tem domínio ativado pelo painel em produção ainda, então não há link antigo nem snippet
+colado a migrar. Por isso **cada `<slug>.PLATFORM_DOMAIN` precisa estar atendido pelo Caddy** (o curinga do
+`Caddyfile.multi` já atende; na lista fixa do `Caddyfile.local`, cada slug de loja com domínio do painel precisa estar na
+lista) e o app já serve `/d`, `/sair`, `/o` e o `t.js` nesse host (a loja vem do Host, por `resolveStore`).
+
 **A prova de posse continua valendo depois da ativação.** O app guarda o código do TXT do domínio ativo e o reconfere a
-cada 6 h (mesmo job, só DNS). Se o TXT sumir (domínio expirado ou vendido, DNS trocado), há 72 h de tolerância; passadas
-elas, o domínio fica **suspenso**: o host deixa de rotear (volta a 404), o `ask` do Caddy nega certificado novo e o card da
-loja mostra "Prova perdida", com o registro a recriar e o botão **Verificar agora**. Nada é apagado: se a prova volta, o
-domínio reativa sozinho (a próxima reconferência ou o botão). Tudo vai para a auditoria (`store.domainSuspended`,
-`store.domainReactivated`). Domínio definido pela CLI `store-domain` não tem prova e não é reconferido. Falha do resolvedor
-de DNS (tempo-limite) não conta como prova perdida e PAUSA a contagem das 72 h (uma queda longa do resolvedor não suspende
-ninguém quando ele volta). **Ao perder a prova, o desafio é invalidado:** o código do TXT muda na 1ª falha e só o código
-novo (que o card mostra) reativa; o TXT antigo, que é público, nunca reativa, nem na suspensão. A partir da 1ª falha (não
-só na suspensão), os links novos (download, descadastro, convite do cliente, `url` de `/pagamentos`) saem pelo endereço da
-plataforma (`<slug>.PLATFORM_DOMAIN`), nunca pelo domínio, para o token do link não ir a quem passou a controlar o domínio.
-A CLI `store-domain` zera código, prova, suspensão e pedido pendente ao trocar ou remover o domínio. Um domínio raiz com ALIAS/ANAME/flattening, ou com registro A, confirma
+cada 6 h (mesmo job, só DNS). Cada conferência bem-sucedida (TXT **e** rota) grava `domain_proof_ok_at`; o domínio só é
+usado (host que roteia, URLs públicas, origem do cartão no `frame-ancestors`) se isso for de **até 18 h atrás** (3× o
+intervalo), sem falha em curso e sem suspensão. Passou disso, ou na primeira falha confirmada, as URLs públicas e o cartão
+voltam ao host da plataforma e o host próprio deixa de rotear (404; o `ask` do Caddy nega certificado novo). O serviço de
+cartão guarda as origens por 60 s: a mudança de estado pode levar até isso para refletir lá. Se o TXT sumir (domínio
+expirado ou vendido, DNS trocado), há 72 h de tolerância; passadas elas, o domínio fica **suspenso**: o card da loja mostra
+"Prova perdida", com o registro a recriar e o botão **Verificar agora**. Nada é apagado: se a prova volta, o domínio
+reativa sozinho (a próxima reconferência ou o botão). Tudo vai para a auditoria (`store.domainProofLost`,
+`store.domainSuspended`, `store.domainReactivated`). **Ao perder a prova, o desafio é invalidado:** o código do TXT muda na
+1ª falha e só o código novo (que o card mostra) reativa; o TXT antigo, que é público, nunca reativa, nem na suspensão. A CLI
+`store-domain` zera código, prova, suspensão e pedido pendente ao trocar ou remover o domínio.
+
+**Resolvedor fora do ar não é prova perdida, mas só quando é de verdade.** Quando uma consulta do domínio dá erro (tempo-limite,
+SERVFAIL, recusa), o app faz uma consulta de **controle** a um nome da própria plataforma (o alvo `cname.PLATFORM_DOMAIN`).
+Se o controle responde, os resolvedores estão bons e o erro vale como **prova não confirmada** (conta como falha, troca o
+código, não renova a confirmação). Só se o controle também falhar é "DNS indisponível": aí a contagem das 72 h **pausa**, até
+no máximo **7 dias acumulados**; passado isso, conta normalmente. Domínio da CLI não tem prova e não é reconferido.
+
+**Migração 0045.** Domínios que o painel já tinha ativado antes dela (nenhum em produção; só bancos de desenvolvimento):
+`domain_activated_at` preenchido identifica o domínio do painel (a CLI o zera); eles ganham código novo e ficam sem prova
+confirmada (não roteiam) até a primeira reconferência passar, que o job faz primeiro.
+
+Um domínio raiz com ALIAS/ANAME/flattening, ou com registro A, confirma
 quando o A dele é o `DOMAIN_SERVER_IP` ou um dos A de `cname.PLATFORM_DOMAIN` (resolvidos na hora da conferência); por isso
 `DOMAIN_SERVER_IP` é opcional, desde que `cname.PLATFORM_DOMAIN` tenha registro A. O painel só orienta o registro A com o
 `DOMAIN_SERVER_IP` configurado; sem ele, recomenda um subdomínio.

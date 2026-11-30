@@ -328,6 +328,8 @@ export async function getPanelIdentity(panel: PanelActor): Promise<{
     store: {
       slug: s?.slug ?? "",
       domain: s?.domain ?? null,
+      domainByPanel: s?.domainByPanel ?? false,
+      domainProofOkAt: s?.domainProofOkAt ?? null,
       domainProofFailedAt: s?.domainProofFailedAt ?? null,
       domainSuspendedAt: s?.domainSuspendedAt ?? null,
       brandColor: s?.brandColor ?? null,

@@ -48,17 +48,25 @@ export interface DnsResult {
 }
 
 const lower = (s: string) => s.trim().toLowerCase().replace(/\.$/, "");
-/** Erros que só dizem "não existe" (nome ou tipo ausente): viram lista vazia. Os demais (tempo-limite, recusa) são indisponibilidade. */
+/** Erros que só dizem "não existe" (nome ou tipo ausente): viram lista vazia. Os demais (tempo-limite, SERVFAIL, recusa) são erro de consulta. */
 const EMPTY = new Set(["ENODATA", "ENOTFOUND", "NXDOMAIN", "ENOENT"]);
 
-async function orEmpty<T>(p: Promise<T[]>): Promise<{ values: T[]; unavailable: boolean }> {
+async function orEmpty<T>(p: Promise<T[]>): Promise<{ values: T[]; errored: boolean }> {
   try {
-    return { values: await p, unavailable: false };
+    return { values: await p, errored: false };
   } catch (e) {
     const code = (e as { code?: string }).code ?? "";
-    if (EMPTY.has(code)) return { values: [], unavailable: false };
-    return { values: [], unavailable: true };
+    if (EMPTY.has(code)) return { values: [], errored: false };
+    return { values: [], errored: true };
   }
+}
+
+/**
+ * Consulta de CONTROLE: um nome da própria plataforma (o alvo do CNAME). Os resolvedores estão funcionando se ela é
+ * respondida (com dado ou com "não existe"); só tempo-limite, SERVFAIL ou recusa contam como resolvedor fora do ar.
+ */
+async function resolversWork(dns: DnsLookup, controlName: string): Promise<boolean> {
+  return !(await orEmpty(dns.resolve4(controlName))).errored;
 }
 
 /**
@@ -67,9 +75,11 @@ async function orEmpty<T>(p: Promise<T[]>): Promise<{ values: T[]; unavailable: 
  * ligado (nuvem laranja) o A volta com IPs da Cloudflare: não confere e o motivo é `route_missing`.
  */
 export async function checkDomainDns(domain: string, token: string, target: DnsTarget, dns: DnsLookup): Promise<DnsResult> {
+  // `unavailable` aqui = alguma consulta do domínio errou (não é o mesmo que "não existe"); só vira DNS indisponível se a
+  // consulta de controle também falhar. Resolvedor funcional que erra só para o domínio (SERVFAIL...) = prova NÃO confirmada.
   let unavailable = false;
   const txtRes = await orEmpty(dns.resolveTxt(`${TXT_LABEL}.${domain}`));
-  unavailable ||= txtRes.unavailable;
+  unavailable ||= txtRes.errored;
   const records = txtRes.values.map((chunks) => chunks.join("").trim());
   const txt = records.some((r) => r === token);
 
@@ -81,18 +91,18 @@ export async function checkDomainDns(domain: string, token: string, target: DnsT
     if (seen.has(name)) break;
     seen.add(name);
     const c = await orEmpty(dns.resolveCname(name));
-    unavailable ||= c.unavailable;
+    unavailable ||= c.errored;
     const next = c.values.map(lower)[0];
     if (next === undefined) {
       // Fim da cadeia: o nome final (domínio raiz com A, ou ALIAS/ANAME/flattening, que o resolvedor devolve como A) tem
       // algum A igual ao IP do servidor configurado ou aos A do alvo `cname.<PLATFORM_DOMAIN>` (resolvidos agora)?
       const a = await orEmpty(dns.resolve4(name));
-      unavailable ||= a.unavailable;
+      unavailable ||= a.errored;
       const mine = a.values.map((ip) => ip.trim());
       if (mine.length > 0) {
         const want = new Set<string>(target.ip ? [target.ip] : []);
         const t = await orEmpty(dns.resolve4(wantCname));
-        unavailable ||= t.unavailable;
+        unavailable ||= t.errored;
         for (const ip of t.values) want.add(ip.trim());
         route = mine.some((ip) => want.has(ip));
       }
@@ -103,6 +113,7 @@ export async function checkDomainDns(domain: string, token: string, target: DnsT
   }
 
   const ok = txt && route;
+  if (!ok && unavailable && (await resolversWork(dns, wantCname))) unavailable = false;
   const problems: DnsFailure[] = [];
   if (!txt) problems.push(records.length > 0 ? "txt_wrong" : unavailable ? "dns_unavailable" : "txt_missing");
   if (!route) problems.push("route_missing");

@@ -243,16 +243,23 @@ describe("apps.createPayment", () => {
   });
 });
 
-describe("POST /api/integracao/v1/pagamentos: domínio próprio sem prova de posse", () => {
-  test("com a prova falhando ou suspenso, a url nova sai pelo endereço da plataforma, nunca pelo domínio", async () => {
+describe("POST /api/integracao/v1/pagamentos: domínio ativado pelo painel", () => {
+  test("a url (página pública) usa o domínio só com a prova confirmada há até 18 h; senão, o host da plataforma; domínio da CLI inalterado", async () => {
     const s = await seedAppStore();
     const { token, hash, last4 } = mintMcpToken(s.storeId);
     await t.ownerDb.insert(mcpToken).values({ storeId: s.storeId, name: "App", role: "integration", tokenHash: hash, last4 });
     const call = (body: unknown) =>
       POST(new Request("http://localhost:3000/api/integracao/v1/pagamentos", { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) }));
     const url = async (conta: string) => ((await (await call(payment({ conta }))).json()) as { url: string }).url;
+    // Domínio da CLI (sem prova): como sempre.
+    expect(await url("conta-cli")).toStartWith(`https://${s.domain}/c/start-anual?s=`);
+    // Ativado pelo painel, prova OK: usa o domínio.
+    await t.ownerDb.update(store).set({ domainByPanel: true, domainProofOkAt: new Date() }).where(eq(store.id, s.storeId));
     expect(await url("conta-ok")).toStartWith(`https://${s.domain}/c/start-anual?s=`);
-    await t.ownerDb.update(store).set({ domainProofFailedAt: new Date() }).where(eq(store.id, s.storeId));
+    // Prova velha, falhando ou suspenso: host da plataforma.
+    await t.ownerDb.update(store).set({ domainProofOkAt: new Date(Date.now() - 19 * 3600_000) }).where(eq(store.id, s.storeId));
+    expect(await url("conta-velha")).toStartWith("http://localhost:3000/c/start-anual?s=");
+    await t.ownerDb.update(store).set({ domainProofOkAt: new Date(), domainProofFailedAt: new Date() }).where(eq(store.id, s.storeId));
     expect(await url("conta-falhando")).toStartWith("http://localhost:3000/c/start-anual?s=");
     await t.ownerDb.update(store).set({ domainSuspendedAt: new Date() }).where(eq(store.id, s.storeId));
     expect(await url("conta-suspensa")).toStartWith("http://localhost:3000/c/start-anual?s=");

@@ -105,6 +105,11 @@ export function DomainCard({ view, checkoutHost, slug }: { view: View; checkoutH
             Não encontramos a prova do domínio na última conferência. Por segurança, o código mudou: crie o registro TXT <code className={s.mono}>{active.txt?.name}</code> com o valor{" "}
             <code className={s.mono}>{active.txt?.value}</code> (o antigo não vale mais) e clique em Verificar agora. Se continuar faltando por mais de 3 dias, o domínio é suspenso.
           </Notice>
+        ) : active && !active.inUse ? (
+          <Notice tone="warning">
+            A prova de que {active.display} é seu não foi confirmada nas últimas 18 horas. Enquanto isso, o checkout e os e-mails usam {platformAddress}; conferimos de novo
+            sozinhos a cada poucas horas. Se não voltar, confira os registros de DNS e clique em Verificar agora.
+          </Notice>
         ) : null}
         {active?.issuing ? (
           <Notice tone="info">

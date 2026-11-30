@@ -214,7 +214,10 @@ Com o serviço de cartão configurado (`CARD_ORIGIN`), confere também a página
 - o cabeçalho `Content-Security-Policy` é exatamente o de `cardFormCsp` (`src/card-service/page.ts`), com o
   `frame-ancestors` das origens do checkout da loja (cache de 60 s por loja no serviço de cartão: ao ativar, trocar,
   remover ou suspender o domínio próprio de uma loja, o serviço de cartão pode levar até 60 s para refletir; é um
-  processo separado, sem como invalidar o cache a partir do app. Domínio suspenso sai das origens na próxima leitura);
+  processo separado, sem como invalidar o cache a partir do app). O domínio próprio ativado pelo painel só está nas origens
+  com a prova de posse confirmada há até 18 h, sem falha em curso e sem suspensão (`ownDomainInUse`); fora disso a origem
+  do cartão é só o host da plataforma. Domínio da CLI (sem prova) segue sempre nas origens. Para o papel `card`, o `store`
+  expõe só `id`, `slug`, `domain` e o estado da prova (nunca o código do TXT);
 - o inventário de scripts: só `/form.js` do domínio do cartão, nenhum de terceiro (o Turnstile, quando configurado,
   roda no checkout, não no iframe) e nenhum script inline executável (a configuração vai num
   `<script type="application/json">`, que não executa);
@@ -303,3 +306,15 @@ Conversões, acima), com hash e sem nada do cartão. Passo a passo em `docs/inst
 A CSP foi testada com um Pixel falso (o smoke E2E não chama o Meta): depois de publicar, abra o checkout no navegador
 com o Pixel real e confira que o console não mostra violações de CSP.
 
+
+## Domínio próprio da loja: o que sai por cada host
+
+Loja com domínio ativado pelo painel (`domain_by_panel`), em `MODE=multi`:
+
+| O que | Host | Por quê |
+| --- | --- | --- |
+| `/d/<token>` (download), `/sair/<token>` (descadastro), convite, `t.js` do snippet | **sempre** `<slug>.PLATFORM_DOMAIN` | carrega segredo bearer ou código executável: um domínio que expirou ou mudou de dono nunca pode recebê-los |
+| `/c/...` (checkout), `/o/<publicId>` (pedido), `url` de `/pagamentos`, origem do cartão (`frame-ancestors`) | o domínio, só com a prova confirmada há até 18 h (sem falha nem suspensão); senão `<slug>.PLATFORM_DOMAIN` | páginas públicas, sem segredo; precisam da prova para o domínio ser confiável |
+| roteamento do host próprio e certificado (`ask` do Caddy) | só com a mesma prova; suspenso = 404 | |
+
+Domínio definido pela CLI (`store-domain`, sem prova): tudo pelo próprio domínio, como sempre.

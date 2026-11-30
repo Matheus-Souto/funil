@@ -1,10 +1,11 @@
-import { and, count, eq, isNull, sql } from "drizzle-orm";
+import { and, count, eq, gt, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { ActionError } from "@/lib/actions/core";
 import { hashPassword } from "@/lib/auth/password";
 import { randomToken, timingSafeEqualStr } from "@/lib/crypto";
 import { db, ownerDb } from "@/lib/db/client";
 import { auditLog, membership, store, users } from "@/lib/db/schema";
+import { PROOF_VALID_MS, ownDomainInUse } from "@/lib/delivery/links";
 import { env, isLoopbackUrl } from "@/lib/env";
 import { log } from "@/lib/log";
 import { isPanelHost, normalizeHost } from "@/lib/hosts";
@@ -35,8 +36,18 @@ export async function resolveStore(
   }
   const h = normalizeHost(host);
   if (!h) return null;
-  // Domínio suspenso (prova de posse perdida) não roteia: o host volta a 404 até a prova voltar.
-  const [byDomain] = await db.select(cols).from(store).where(and(eq(store.domain, h), isNull(store.domainSuspendedAt))).limit(1);
+  // Domínio do painel só roteia com a prova CONFIRMADA há até 18 h, sem falha em curso e sem suspensão; fora disso o host volta
+  // a 404 até a prova voltar. Domínio da CLI (sem prova) roteia sempre.
+  const proofOk = and(
+    isNull(store.domainSuspendedAt),
+    isNull(store.domainProofFailedAt),
+    gt(store.domainProofOkAt, new Date(Date.now() - PROOF_VALID_MS)),
+  );
+  const [byDomain] = await db
+    .select(cols)
+    .from(store)
+    .where(and(eq(store.domain, h), or(eq(store.domainByPanel, false), proofOk)))
+    .limit(1);
   if (byDomain) return byDomain;
   const base = opts.platformDomain ? normalizeHost(opts.platformDomain) : "";
   if (!base || !h.endsWith(`.${base}`)) return null;
@@ -266,6 +277,9 @@ export async function setStoreDomain(
         .set({
           domain,
           domainToken: null,
+          domainByPanel: false,
+          domainProofOkAt: null,
+          domainProofPausedS: 0,
           domainActivatedAt: null,
           domainProofCheckedAt: null,
           domainProofFailedAt: null,
@@ -319,7 +333,15 @@ export async function storeCheckoutOrigins(
   opts: OriginsOptions = { mode: env.MODE, platformDomain: env.PLATFORM_DOMAIN, baseUrl: env.BASE_URL },
 ): Promise<string[]> {
   const [row] = await db
-    .select({ id: store.id, slug: store.slug, domain: store.domain, suspendedAt: store.domainSuspendedAt })
+    .select({
+      id: store.id,
+      slug: store.slug,
+      domain: store.domain,
+      domainByPanel: store.domainByPanel,
+      domainProofOkAt: store.domainProofOkAt,
+      domainProofFailedAt: store.domainProofFailedAt,
+      domainSuspendedAt: store.domainSuspendedAt,
+    })
     .from(store)
     .where(eq(store.id, storeId))
     .limit(1);
@@ -332,7 +354,8 @@ export async function storeCheckoutOrigins(
     if (o) origins.push(o);
     else log.warn("origens do checkout: host da loja descartado por formato inválido", { storeId });
   };
-  if (row.domain && !row.suspendedAt) add("https", row.domain.toLowerCase());
+  // Domínio do painel sem prova confirmada (há mais de 18 h, falhando ou suspenso): sai da origem confiável do cartão.
+  if (row.domain && ownDomainInUse(row)) add("https", row.domain.toLowerCase());
   if (opts.platformDomain) {
     const dev = base.protocol === "http:" && isLoopbackUrl(base.origin);
     add(dev ? "http" : "https", `${row.slug}.${opts.platformDomain.toLowerCase()}`, dev ? base.port : "", row.slug);

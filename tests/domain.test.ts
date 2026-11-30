@@ -1,7 +1,7 @@
 // Domínio próprio do checkout (src/lib/domain): pedido, verificação por DNS (resolvedor falso), ativação atômica, troca,
 // remoção, conflito entre lojas, limites, o job de reconferência e o `ask` do Caddy. Banco de verdade, DNS falso.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { ActionError, runAction, type Actor } from "@/lib/actions/core";
 import { TOKEN_DENIED } from "@/lib/actions/core";
 import { listActions } from "@/lib/actions/registry";
@@ -11,10 +11,12 @@ import { auditLog, rateLimit, store } from "@/lib/db/schema";
 import { storeBaseUrl } from "@/lib/delivery/links";
 import { getDomain, removeStoreDomain, requestStoreDomain, setDnsForTests, verifyStoreDomain } from "@/lib/domain/actions";
 import { isServedHost } from "@/lib/domain/ask";
-import { PENDING_TTL_MS, PROOF_RECHECK_MS, applyDnsCheck, applyProofCheck, setDomainConfigForTests, warnActivationsBurst, type DomainConfig } from "@/lib/domain/core";
+import { PENDING_TTL_MS, PROOF_PAUSE_CAP_S, PROOF_RECHECK_MS, applyDnsCheck, applyProofCheck, setDomainConfigForTests, warnActivationsBurst, type DomainConfig } from "@/lib/domain/core";
 import type { DnsLookup } from "@/lib/domain/dns";
 import { RECHECK_BATCH, recheckDomains } from "@/lib/domain/job";
 import { log } from "@/lib/log";
+import { getStoreSettings } from "@/lib/store-settings";
+import { readFileSync } from "node:fs";
 import { withStore } from "@/lib/db/client";
 import { resolveStore, setStoreDomain, storeCheckoutOrigins } from "@/lib/stores";
 import { createTestDb, seedStore, type TestDb } from "./db";
@@ -459,6 +461,25 @@ async function activate(storeId: string, domain: string): Promise<string> {
 }
 const HOUR = 3600_000;
 
+/** Ativa, apaga o TXT do DNS e deixa a 1ª falha acontecer: devolve o relógio da falha e o token antigo e o novo. */
+async function loseProof(storeId: string, domain: string) {
+  const oldToken = await activate(storeId, domain);
+  zone.txt.clear();
+  const at = new Date(Date.now() + PROOF_RECHECK_MS + 1000);
+  expect((await recheckDomains(dns, at)).suspended).toBe(0);
+  const s = await row(storeId);
+  return { at, oldToken, newToken: s.domainToken! };
+}
+/** Passa a tolerância sem o TXT e devolve o instante da suspensão. */
+async function suspend(storeId: string, at: Date) {
+  const later = new Date(at.getTime() + 7 * HOUR);
+  let now = later;
+  for (let i = 0; i < 11 && !(await row(storeId)).domainSuspendedAt; i++, now = new Date(now.getTime() + 7 * HOUR)) await recheckDomains(dns, now);
+  expect((await row(storeId)).domainSuspendedAt).toBeInstanceOf(Date);
+  return now;
+}
+
+
 describe("prova de posse do domínio ativo (reverificação, suspensão e reativação)", () => {
   test("a ativação guarda o token da prova no domínio ativo (e a view mostra o TXT)", async () => {
     const { storeId } = await seedStore();
@@ -480,24 +501,6 @@ describe("prova de posse do domínio ativo (reverificação, suspensão e reativ
     expect(s.domainSuspendedAt).toBeNull();
   });
 
-  /** Ativa, apaga o TXT do DNS e deixa a 1ª falha acontecer: devolve o relógio da falha e o token antigo e o novo. */
-  async function loseProof(storeId: string, domain: string) {
-    const oldToken = await activate(storeId, domain);
-    zone.txt.clear();
-    const at = new Date(Date.now() + PROOF_RECHECK_MS + 1000);
-    expect((await recheckDomains(dns, at)).suspended).toBe(0);
-    const s = await row(storeId);
-    return { at, oldToken, newToken: s.domainToken! };
-  }
-  /** Passa a tolerância sem o TXT e devolve o instante da suspensão. */
-  async function suspend(storeId: string, at: Date) {
-    const later = new Date(at.getTime() + 7 * HOUR);
-    let now = later;
-    for (let i = 0; i < 11 && !(await row(storeId)).domainSuspendedAt; i++, now = new Date(now.getTime() + 7 * HOUR)) await recheckDomains(dns, now);
-    expect((await row(storeId)).domainSuspendedAt).toBeInstanceOf(Date);
-    return now;
-  }
-
   test("TXT some: marca a falha, tolera até 72 h (continua roteando) e depois SUSPENDE (não roteia, ask nega, auditado, domínio mantido)", async () => {
     const { storeId } = await seedStore();
     const t0 = Date.now();
@@ -505,10 +508,11 @@ describe("prova de posse do domínio ativo (reverificação, suspensão e reativ
     let s = await row(storeId);
     expect(s.domainProofFailedAt).toBeInstanceOf(Date);
     expect(s.domainSuspendedAt).toBeNull();
-    expect((await resolveStore("prova.loja.example.com", OPTS))?.id).toBe(storeId);
-    // Dentro da tolerância (71 h depois da 1ª falha): segue ativo.
+    // Falha em curso (mesmo dentro da tolerância): o domínio já sai de uso (host, URLs públicas, origem do cartão).
+    expect(await resolveStore("prova.loja.example.com", OPTS)).toBeNull();
+    // Dentro da tolerância (71 h depois da 1ª falha): ainda não suspenso.
     expect((await recheckDomains(dns, new Date(t0 + PROOF_RECHECK_MS + 71 * HOUR))).suspended).toBe(0);
-    expect((await resolveStore("prova.loja.example.com", OPTS))?.id).toBe(storeId);
+    expect((await row(storeId)).domainSuspendedAt).toBeNull();
     // Passada a tolerância: suspende.
     expect((await recheckDomains(dns, new Date(t0 + PROOF_RECHECK_MS + 78 * HOUR))).suspended).toBe(1);
     s = await row(storeId);
@@ -736,5 +740,136 @@ describe("alerta de ativações em rajada", () => {
     } finally {
       log.warn = orig;
     }
+  });
+});
+
+describe("domínio do painel só em uso com a prova confirmada há até 18 h", () => {
+  const ORIGINS = { mode: "multi" as const, platformDomain: CFG.platformDomain, baseUrl: "https://app.plataforma.example.com" };
+  test("prova velha (>18 h): host não roteia, ask nega, origem do cartão sai; prova nova: tudo volta", async () => {
+    const { storeId } = await seedStore();
+    await activate(storeId, "uso.loja.example.com");
+    const e = { MODE: "multi" as const, PLATFORM_DOMAIN: CFG.platformDomain, BASE_URL: "https://app.plataforma.example.com" };
+    expect((await resolveStore("uso.loja.example.com", OPTS))?.id).toBe(storeId);
+    expect(await storeCheckoutOrigins(storeId, ORIGINS)).toContain("https://uso.loja.example.com");
+    // 17 h depois da última confirmação: ainda vale.
+    await t.ownerDb.update(store).set({ domainProofOkAt: new Date(Date.now() - 17 * HOUR) }).where(eq(store.id, storeId));
+    expect((await resolveStore("uso.loja.example.com", OPTS))?.id).toBe(storeId);
+    // 19 h: sai de uso em tudo (o host próprio deixa de ser a origem confiável do cartão).
+    await t.ownerDb.update(store).set({ domainProofOkAt: new Date(Date.now() - 19 * HOUR) }).where(eq(store.id, storeId));
+    expect(await resolveStore("uso.loja.example.com", OPTS)).toBeNull();
+    expect(await isServedHost("uso.loja.example.com", e)).toBe(false);
+    expect(await storeCheckoutOrigins(storeId, ORIGINS)).not.toContain("https://uso.loja.example.com");
+    expect(await storeCheckoutOrigins(storeId, ORIGINS)).toContain(`https://${(await row(storeId)).slug}.${CFG.platformDomain}`);
+    // Nunca confirmada (ex.: ativada antes da migração): também fora.
+    await t.ownerDb.update(store).set({ domainProofOkAt: null }).where(eq(store.id, storeId));
+    expect(await resolveStore("uso.loja.example.com", OPTS)).toBeNull();
+    // O job confirma de novo e o domínio volta (a conferência acontece a cada 6 h, dentro da janela).
+    await t.ownerDb.update(store).set({ domainProofCheckedAt: new Date(Date.now() - 7 * HOUR) }).where(eq(store.id, storeId));
+    expect((await recheckDomains(dns)).checked).toBe(1);
+    expect((await resolveStore("uso.loja.example.com", OPTS))?.id).toBe(storeId);
+    expect(await storeCheckoutOrigins(storeId, ORIGINS)).toContain("https://uso.loja.example.com");
+  });
+
+  test("domínio da CLI (sem prova): roteia e fica na origem do cartão, como sempre, sem nenhuma confirmação", async () => {
+    const { storeId } = await seedStore();
+    await t.ownerDb.update(store).set({ domain: "cli-uso.loja.example.com" }).where(eq(store.id, storeId));
+    expect((await resolveStore("cli-uso.loja.example.com", OPTS))?.id).toBe(storeId);
+    expect(await storeCheckoutOrigins(storeId, ORIGINS)).toContain("https://cli-uso.loja.example.com");
+  });
+
+  test("painel: a ativação marca domain_by_panel e domain_proof_ok_at; reconferência OK renova; remover limpa", async () => {
+    const { storeId } = await seedStore();
+    await activate(storeId, "marca.loja.example.com");
+    const s = await row(storeId);
+    expect(s.domainByPanel).toBe(true);
+    expect(s.domainProofOkAt).toBeInstanceOf(Date);
+    await t.ownerDb.update(store).set({ domainProofOkAt: new Date(Date.now() - 10 * HOUR), domainProofCheckedAt: new Date(Date.now() - 7 * HOUR) }).where(eq(store.id, storeId));
+    await recheckDomains(dns);
+    expect(Date.now() - (await row(storeId)).domainProofOkAt!.getTime()).toBeLessThan(60_000);
+    await runAction(removeStoreDomain, owner(storeId), { which: "active" });
+    expect(await row(storeId)).toMatchObject({ domainByPanel: false, domainProofOkAt: null, domainProofPausedS: 0 });
+  });
+
+  test("TXT sumido NÃO atualiza domain_proof_ok_at (a confirmação envelhece)", async () => {
+    const { storeId } = await seedStore();
+    await activate(storeId, "envelhece.loja.example.com");
+    const before = (await row(storeId)).domainProofOkAt!;
+    zone.txt.clear();
+    await recheckDomains(dns, new Date(Date.now() + PROOF_RECHECK_MS + 1000));
+    expect((await row(storeId)).domainProofOkAt!.getTime()).toBe(before.getTime());
+  });
+
+  test("snippet do t.js (store.getSettings): domínio do painel → src na plataforma; da CLI → como antes", async () => {
+    const a = await seedStore();
+    await t.ownerDb.update(store).set({ domain: "snip-a.loja.example.com", domainByPanel: true, domainProofOkAt: new Date() }).where(eq(store.id, a.storeId));
+    const sa = await runAction(getStoreSettings, { storeId: a.storeId, actor: { kind: "user", userId: crypto.randomUUID(), role: "owner" }, origin: "panel" }, {});
+    // MODE=single nos testes: o endereço da plataforma é o BASE_URL; o domínio do painel nunca serve o script.
+    expect(sa.trackingSnippet).toContain('src="http://localhost:3000/t.js"');
+    expect(sa.trackingSnippet).not.toContain("snip-a.loja.example.com/t.js");
+    expect(sa.trackingSnippet).toContain('data-checkout="snip-a.loja.example.com"');
+    const b = await seedStore();
+    await t.ownerDb.update(store).set({ domain: "snip-b.loja.example.com" }).where(eq(store.id, b.storeId));
+    const sb = await runAction(getStoreSettings, { storeId: b.storeId, actor: { kind: "user", userId: crypto.randomUUID(), role: "owner" }, origin: "panel" }, {});
+    expect(sb.trackingSnippet).toBe('<script src="https://snip-b.loja.example.com/t.js" data-checkout="snip-b.loja.example.com" defer></script>');
+  });
+});
+
+describe("pausa limitada a 7 dias de indisponibilidade verificada", () => {
+  test("queda total além de 7 dias: a pausa para no teto e a contagem das 72 h volta a andar", async () => {
+    const { storeId } = await seedStore();
+    const { at } = await loseProof(storeId, "teto.loja.example.com");
+    zone.down = true;
+    let now = at;
+    for (let i = 0; i < 30; i++) {
+      now = new Date(now.getTime() + 7 * HOUR); // 210 h de queda
+      await recheckDomains(dns, now);
+    }
+    const s = await row(storeId);
+    expect(s.domainProofPausedS).toBe(PROOF_PAUSE_CAP_S);
+    expect(s.domainSuspendedAt).toBeNull();
+    // Resolvedor volta, TXT ainda ausente: com a pausa limitada, a suspensão chega em ≤ 3 dias (sem teto, a falha teria sido
+    // "empurrada" até agora e levaria 72 h inteiras).
+    zone.down = false;
+    let suspendedAfterH = 0;
+    for (let i = 1; i <= 12 && !(await row(storeId)).domainSuspendedAt; i++) {
+      now = new Date(now.getTime() + 7 * HOUR);
+      suspendedAfterH = i * 7;
+      await recheckDomains(dns, now);
+    }
+    expect((await row(storeId)).domainSuspendedAt).toBeInstanceOf(Date);
+    expect(suspendedAfterH).toBeLessThanOrEqual(35);
+  });
+});
+
+describe("migração 0045: domínios ativados pelo painel antes dela", () => {
+  const stmts = readFileSync(new URL("../drizzle/0045_domain_proof_ok.sql", import.meta.url), "utf8")
+    .split("--> statement-breakpoint")
+    .map((x) => x.trim())
+    .filter((x) => /^UPDATE/m.test(x.replace(/^--.*$/gm, "").trim()))
+    .map((x) => x.replace(/^--.*$/gm, "").trim());
+
+  test("loja ativada pelo painel (sem token) vira do painel, com token novo e sem prova confirmada; a da CLI fica isenta", async () => {
+    const a = await seedStore();
+    const b = await seedStore();
+    const c = await seedStore();
+    await t.ownerDb
+      .update(store)
+      .set({ domain: "painel-antigo.loja.example.com", domainActivatedAt: new Date(), domainProofOkAt: new Date(), domainProofCheckedAt: new Date() })
+      .where(eq(store.id, a.storeId));
+    await t.ownerDb.update(store).set({ domain: "cli-antigo.loja.example.com" }).where(eq(store.id, b.storeId));
+    expect(stmts.length).toBe(2);
+    for (const q of stmts) await t.ownerDb.execute(sql.raw(q));
+    const ra = await row(a.storeId);
+    expect(ra).toMatchObject({ domainByPanel: true, domainProofOkAt: null, domainProofCheckedAt: null });
+    expect(ra.domainToken).toMatch(/^[0-9a-f]{64}$/);
+    expect(await resolveStore("painel-antigo.loja.example.com", OPTS)).toBeNull();
+    expect(await row(b.storeId)).toMatchObject({ domainByPanel: false, domainToken: null });
+    expect((await resolveStore("cli-antigo.loja.example.com", OPTS))?.id).toBe(b.storeId);
+    expect(await row(c.storeId)).toMatchObject({ domain: null, domainByPanel: false, domainToken: null });
+    // O job pega primeiro quem nunca foi conferido e, com o TXT certo no DNS, confirma.
+    zone.txt.set("_pingapay.painel-antigo.loja.example.com", [ra.domainToken!]);
+    zone.cname.set("painel-antigo.loja.example.com", CFG.cnameTarget);
+    expect((await recheckDomains(dns)).checked).toBe(1);
+    expect((await resolveStore("painel-antigo.loja.example.com", OPTS))?.id).toBe(a.storeId);
   });
 });

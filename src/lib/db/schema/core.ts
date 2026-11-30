@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { type AnyPgColumn, boolean, check, index, jsonb, pgTable, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { type AnyPgColumn, boolean, check, index, integer, jsonb, pgTable, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 
 // Tabelas globais (sem RLS): lojas, usuários, vínculos e sessões.
 export const store = pgTable(
@@ -32,6 +32,15 @@ export const store = pgTable(
     /** Última reverificação da prova do domínio ativo e desde quando ela falha seguido (nulo = a última conferência passou). */
     domainProofCheckedAt: timestamp("domain_proof_checked_at", { withTimezone: true }),
     domainProofFailedAt: timestamp("domain_proof_failed_at", { withTimezone: true }),
+    /** O domínio ativo foi ativado pelo painel (tem prova de posse). Falso/ausente: definido pela CLI, sem prova, isento das regras de prova. */
+    domainByPanel: boolean("domain_by_panel").notNull().default(false),
+    /**
+     * Última vez em que TXT E rota do domínio ativo conferiram. O domínio próprio só é usado (host que roteia, URLs públicas,
+     * origem do cartão) se isto for de até 18 h atrás (3× o intervalo de 6 h da reconferência); nulo = sem prova confirmada.
+     */
+    domainProofOkAt: timestamp("domain_proof_ok_at", { withTimezone: true }),
+    /** Segundos de indisponibilidade VERIFICADA do DNS já descontados da contagem das 72 h (teto de 7 dias). */
+    domainProofPausedS: integer("domain_proof_paused_s").notNull().default(0),
     /** Domínio ativo SUSPENSO (prova perdida por mais que a tolerância): não roteia, não recebe certificado. Nunca é apagado sozinho. */
     domainSuspendedAt: timestamp("domain_suspended_at", { withTimezone: true }),
     notifyEmail: text("notify_email"),

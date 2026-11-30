@@ -20,7 +20,7 @@ import { loadOfferProducts } from "@/lib/catalog/offer-products";
 import { sha256 } from "@/lib/crypto";
 import { withStore, type Tx } from "@/lib/db/client";
 import { cardAttempt, checkoutLead, customer, offer, orderItem, orders, product, recoveryEmail, store } from "@/lib/db/schema";
-import { storeAddrCols, storeBaseUrl } from "@/lib/delivery/links";
+import { storeAddrCols, storeBaseUrl, storeSecretBaseUrl } from "@/lib/delivery/links";
 import { logEmail, sendMail, type EmailProvider } from "@/lib/delivery/mailer";
 import { recoveryEmail as recoveryTemplate, type RecoveryEmailData } from "@/lib/delivery/templates";
 import type { JobHandler } from "@/lib/jobs";
@@ -189,7 +189,7 @@ async function prepare(tx: Tx, storeId: string, jobId: string, recoveryId: strin
       productName: c.productName,
       totalCents: c.totalCents,
       actionUrl,
-      unsubscribeUrl: `${base}/sair/${token}`,
+      unsubscribeUrl: `${storeSecretBaseUrl(s)}/sair/${token}`,
       ...(kind === "pix" && c.order?.expiresAt ? { pixExpiresAt: c.order.expiresAt } : {}),
     },
   };

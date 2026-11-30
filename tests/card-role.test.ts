@@ -387,7 +387,7 @@ describe("papel card: atributos e o que fica de fora", () => {
 
   test("loja: lê id, slug, domain e domain_suspended_at (origens do iframe); o e-mail do vendedor e a prova do domínio não", async () => {
     const { storeId } = await seedStore("Origens");
-    const [row] = await card`select id, slug, domain, domain_suspended_at from store where id = ${storeId}`;
+    const [row] = await card`select id, slug, domain, domain_by_panel, domain_proof_ok_at, domain_proof_failed_at, domain_suspended_at from store where id = ${storeId}`;
     expect(row!.id).toBe(storeId);
     await expect(card`select domain_token from store where id = ${storeId}`).rejects.toThrow(PERMISSION_DENIED);
     await expect(card`select notify_email from store where id = ${storeId}`).rejects.toThrow(PERMISSION_DENIED);
@@ -544,6 +544,9 @@ const EXPECTED_GRANTS = [
   "rate_limit: UPDATE",
   "schema public: USAGE",
   "store.domain: SELECT",
+  "store.domain_by_panel: SELECT",
+  "store.domain_proof_failed_at: SELECT",
+  "store.domain_proof_ok_at: SELECT",
   "store.domain_suspended_at: SELECT",
   "store.id: SELECT",
   "store.slug: SELECT",

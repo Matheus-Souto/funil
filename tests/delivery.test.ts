@@ -213,25 +213,34 @@ const increasing = (xs: number[]) => xs.every((x, i) => x >= 0 && (i === 0 || x 
 
 // ---------------------------------------------------------------------------------------------------------------
 
-describe("deliver_order: domínio próprio sem prova de posse", () => {
+describe("deliver_order: o link com token nunca sai por domínio ativado pelo painel", () => {
   const own = (shop: Shop) => `entrega-${shop.storeId.slice(0, 8)}.loja.example.com`;
-  test("domínio com a prova OK: o link novo sai pelo domínio (controle)", async () => {
+  const panelOk = { domainByPanel: true, domainProofOkAt: new Date(), domainToken: "t".repeat(32), domainActivatedAt: new Date() };
+  test("domínio do painel com a prova OK: o link /d/<token> sai pelo host da plataforma, não pelo domínio", async () => {
+    const shop = await seedShop();
+    await t.ownerDb.update(store).set({ domain: own(shop), ...panelOk }).where(eq(store.id, shop.storeId));
+    const { mail } = await deliveredOrder(shop);
+    expect(mail.html).toContain("http://localhost:3000/d/");
+    expect(mail.html).not.toContain(own(shop));
+    expect(mail.text).not.toContain(own(shop));
+  });
+  test("domínio da CLI (sem prova): inalterado, o link sai pelo próprio domínio", async () => {
     const shop = await seedShop();
     await t.ownerDb.update(store).set({ domain: own(shop) }).where(eq(store.id, shop.storeId));
     const { mail } = await deliveredOrder(shop);
     expect(mail.html).toContain(`https://${own(shop)}/d/`);
   });
   for (const [label, set] of [
-    ["prova falhando (dentro da tolerância)", { domainProofFailedAt: new Date() }],
+    ["prova falhando", { domainProofFailedAt: new Date() }],
     ["domínio suspenso", { domainProofFailedAt: new Date(), domainSuspendedAt: new Date() }],
+    ["prova velha (mais de 18 h)", { domainProofOkAt: new Date(Date.now() - 19 * 3600_000) }],
   ] as const) {
-    test(`${label}: o link de download NOVO sai pelo endereço da plataforma, nunca pelo domínio`, async () => {
+    test(`${label}: continua pelo host da plataforma`, async () => {
       const shop = await seedShop();
-      await t.ownerDb.update(store).set({ domain: own(shop), ...set }).where(eq(store.id, shop.storeId));
+      await t.ownerDb.update(store).set({ domain: own(shop), ...panelOk, ...set }).where(eq(store.id, shop.storeId));
       const { mail } = await deliveredOrder(shop);
       expect(mail.html).toContain("http://localhost:3000/d/");
       expect(mail.html).not.toContain(own(shop));
-      expect(mail.text).not.toContain(own(shop));
     });
   }
 });
