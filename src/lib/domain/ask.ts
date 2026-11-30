@@ -12,14 +12,15 @@ const HOST_OK = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
 const INTERNAL_HOSTS = new Set(["app", "localhost", "127.0.0.1", "[::1]", "::1"]);
 
 /**
- * A requisição veio direto do Caddy pela rede do compose? `Host` interno (nunca o de uma loja nem o do painel) e SEM
- * cabeçalhos de proxy: tráfego de fora passa pelo `reverse_proxy` do Caddy, que acrescenta `X-Forwarded-*`. O Caddy também
- * responde 404 para `/api/internal/*` em todos os sites; esta conferência é a segunda barreira, dentro do app.
+ * A requisição foi feita ao serviço `app` pela rede do compose (como o Caddy faz no `ask`)? `Host` interno (nunca o de uma
+ * loja nem o do painel): o `reverse_proxy` do Caddy mantém o Host do navegador, então tráfego de fora chega com o nome
+ * público. Não dá para exigir "sem X-Forwarded-*": o Next preenche esses cabeçalhos sozinho quando faltam (base-server.js).
+ * A barreira principal é o Caddy, que responde 404 para `/api/internal/*` em todos os sites; esta conferência é a segunda,
+ * dentro do app (e a resposta é só "sim/não" para um nome, nunca um dado de loja).
  */
 export function isInternalRequest(headers: Headers): boolean {
   const host = (headers.get("host") ?? "").trim().toLowerCase().replace(/:\d+$/, "");
-  if (!INTERNAL_HOSTS.has(host)) return false;
-  return !headers.has("x-forwarded-for") && !headers.has("x-forwarded-host") && !headers.has("forwarded");
+  return INTERNAL_HOSTS.has(host);
 }
 
 /** Este nome é servido por esta instalação? Consulta barata (um índice por rodada). */

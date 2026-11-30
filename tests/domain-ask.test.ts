@@ -1,4 +1,4 @@
-// Endpoint `GET /api/internal/domain-ask` (o `ask` do TLS sob demanda do Caddy): só pela rede interna, sem corpo, sem
+// Endpoint `GET /api/internal/domain-ask` (o `ask` do TLS sob demanda do Caddy): só com Host interno, sem corpo, sem
 // enumerar nada, com limite; e o caminho não é interceptado pelo proxy do Next nem pelo redirecionamento do painel.
 import { beforeEach, describe, expect, test } from "bun:test";
 import { GET } from "@/app/api/internal/domain-ask/route";
@@ -38,12 +38,13 @@ describe("domain-ask", () => {
     }
   });
 
-  test("requisição que passou por proxy (X-Forwarded-*, Forwarded) é recusada, mesmo com Host interno", async () => {
-    for (const h of [{ "x-forwarded-for": "203.0.113.9" }, { "x-forwarded-host": "app.plataforma.example.com" }, { forwarded: "for=203.0.113.9" }] as Record<string, string>[]) {
-      expect([JSON.stringify(h), (await ask("localhost:3000", "localhost", h)).status]).toEqual([JSON.stringify(h), 404]);
-    }
-    expect(isInternalRequest(new Headers({ host: "app:3000" }))).toBe(true);
-    expect(isInternalRequest(new Headers({ host: "app:3000", "x-forwarded-for": "1.2.3.4" }))).toBe(false);
+  test("o Next preenche X-Forwarded-* sozinho: o Host é o que decide (chamada interna com esses cabeçalhos segue valendo)", async () => {
+    // Em produção o Next acrescenta x-forwarded-for/host/proto quando faltam; exigir a ausência deles recusaria o próprio Caddy.
+    const headers = { "x-forwarded-for": "172.18.0.5", "x-forwarded-host": "app:3000", "x-forwarded-proto": "http" };
+    expect((await ask("app:3000", "localhost", headers)).status).toBe(200);
+    expect(isInternalRequest(new Headers({ host: "app:3000", ...headers }))).toBe(true);
+    // Tráfego de fora chega com o Host público (o Caddy o mantém): recusado, com ou sem os cabeçalhos.
+    expect((await ask("checkout.loja.example.com", "localhost", headers)).status).toBe(404);
     expect(isInternalRequest(new Headers())).toBe(false);
   });
 
