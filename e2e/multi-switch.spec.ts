@@ -159,7 +159,7 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
     expect(await db((sql) => sql`select last_store_id from users where email = ${DONO.email}`)).toEqual([{ last_store_id: id.beta }]);
     const log = await db((sql) => sql<{ store_id: string; ok: boolean; input: unknown }[]>`
       select store_id, ok, input from audit_log where action = 'account.switchStore' order by at desc limit 1`);
-    expect(log[0]).toMatchObject({ store_id: id.alfa, ok: true, input: { to: id.beta } });
+    expect(log[0]).toMatchObject({ store_id: id.alfa, ok: true, input: { toStoreId: id.beta } });
     expect((await db((sql) => sql`select count(*)::int as n from audit_log where action = 'account.switchStore'`))[0]!.n).toBe(audits + 1);
 
     // Outro navegador, login novo: abre a beta (a última usada), não a primeira por nome.
