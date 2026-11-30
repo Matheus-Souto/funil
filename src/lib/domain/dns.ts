@@ -1,0 +1,105 @@
+// Conferência de DNS do domínio próprio: SÓ consultas DNS (nunca HTTP/fetch para o domínio que a pessoa informou: seria
+// SSRF). O resolvedor é injetável (testes) e, em produção, um `Resolver` explícito com resolvedores públicos, para não
+// depender do DNS do servidor (que pode ter cache, split-horizon ou apontar para dentro da rede).
+import { Resolver } from "node:dns/promises";
+import { TXT_LABEL } from "./rules";
+
+export interface DnsLookup {
+  resolveTxt(name: string): Promise<string[][]>;
+  resolveCname(name: string): Promise<string[]>;
+  resolve4(name: string): Promise<string[]>;
+}
+
+export const DEFAULT_RESOLVERS = ["1.1.1.1", "8.8.8.8"] as const;
+const TIMEOUT_MS = 3000;
+const TRIES = 2;
+/** Quantos CNAMEs seguir antes de desistir (laço ou cadeia absurda). */
+const MAX_HOPS = 8;
+
+/** Resolvedor padrão: servidores públicos explícitos, tempo-limite curto. */
+export function createResolver(servers: readonly string[] = DEFAULT_RESOLVERS): DnsLookup {
+  const r = new Resolver({ timeout: TIMEOUT_MS, tries: TRIES });
+  r.setServers([...servers]);
+  return r;
+}
+
+export function resolversFrom(value: string | undefined): string[] {
+  const list = (value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  return list.length > 0 ? list : [...DEFAULT_RESOLVERS];
+}
+
+export interface DnsTarget {
+  /** Alvo do CNAME (ex.: cname.plataforma.com.br). */
+  cname: string;
+  /** IP do servidor (A), para domínio raiz ou como alternativa ao CNAME. Opcional. */
+  ip?: string | null;
+}
+
+export type DnsFailure = "txt_missing" | "txt_wrong" | "route_missing" | "dns_unavailable";
+
+export interface DnsResult {
+  ok: boolean;
+  /** TXT de posse confere. */
+  txt: boolean;
+  /** CNAME (direto ou em cadeia) para o alvo, ou A igual ao IP do servidor. */
+  route: boolean;
+  /** O que falta (vazio quando ok): TXT ausente/errado, rota (CNAME/A) ausente, DNS indisponível no momento. */
+  problems: DnsFailure[];
+}
+
+const lower = (s: string) => s.trim().toLowerCase().replace(/\.$/, "");
+/** Erros que só dizem "não existe" (nome ou tipo ausente): viram lista vazia. Os demais (tempo-limite, recusa) são indisponibilidade. */
+const EMPTY = new Set(["ENODATA", "ENOTFOUND", "NXDOMAIN", "ENOENT"]);
+
+async function orEmpty<T>(p: Promise<T[]>): Promise<{ values: T[]; unavailable: boolean }> {
+  try {
+    return { values: await p, unavailable: false };
+  } catch (e) {
+    const code = (e as { code?: string }).code ?? "";
+    if (EMPTY.has(code)) return { values: [], unavailable: false };
+    return { values: [], unavailable: true };
+  }
+}
+
+/**
+ * Prova de posse e roteamento: o TXT `_pingapay.<domínio>` precisa ter o token da loja E o domínio precisa apontar para
+ * a plataforma (CNAME, seguindo a cadeia, até o alvo; ou algum A igual ao IP do servidor). Com o proxy da Cloudflare
+ * ligado (nuvem laranja) o A volta com IPs da Cloudflare: não confere e o motivo é `route_missing`.
+ */
+export async function checkDomainDns(domain: string, token: string, target: DnsTarget, dns: DnsLookup): Promise<DnsResult> {
+  let unavailable = false;
+  const txtRes = await orEmpty(dns.resolveTxt(`${TXT_LABEL}.${domain}`));
+  unavailable ||= txtRes.unavailable;
+  const records = txtRes.values.map((chunks) => chunks.join("").trim());
+  const txt = records.some((r) => r === token);
+
+  const wantCname = lower(target.cname);
+  let route = false;
+  let name = lower(domain);
+  const seen = new Set<string>();
+  for (let hop = 0; hop < MAX_HOPS && !route; hop++) {
+    if (seen.has(name)) break;
+    seen.add(name);
+    const c = await orEmpty(dns.resolveCname(name));
+    unavailable ||= c.unavailable;
+    const next = c.values.map(lower)[0];
+    if (next === undefined) {
+      // Fim da cadeia: o nome final tem registro A igual ao IP do servidor?
+      if (target.ip) {
+        const a = await orEmpty(dns.resolve4(name));
+        unavailable ||= a.unavailable;
+        route = a.values.some((ip) => ip.trim() === target.ip);
+      }
+      break;
+    }
+    if (next === wantCname) route = true;
+    name = next;
+  }
+
+  const ok = txt && route;
+  const problems: DnsFailure[] = [];
+  if (!txt) problems.push(records.length > 0 ? "txt_wrong" : unavailable ? "dns_unavailable" : "txt_missing");
+  if (!route) problems.push("route_missing");
+  if (!ok && unavailable && !problems.includes("dns_unavailable")) problems.push("dns_unavailable");
+  return { ok, txt, route, problems };
+}

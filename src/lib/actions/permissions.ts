@@ -22,6 +22,8 @@ export type Permission =
   | "connections.write"
   | "tracking.write"
   | "team.manage"
+  /** Domínio próprio do checkout (pedir, verificar, trocar, remover): só o dono, só humano (nunca token MCP). */
+  | "domain.manage"
   /** A própria conta (trocar a senha): todos os papéis. */
   | "account.self"
   /** Fila de aprovação do MCP: criar um pedido e ler os próprios. Todos os papéis (o token pede com o papel dele). */
@@ -50,6 +52,7 @@ const ALL: Permission[] = [
   "connections.write",
   "tracking.write",
   "team.manage",
+  "domain.manage",
   "account.self",
   "approvals.request",
   "approvals.decide",
@@ -59,7 +62,7 @@ const ALL: Permission[] = [
 
 export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
   owner: ALL,
-  admin: ALL.filter((p) => p !== "team.manage" && p !== "connections.write"),
+  admin: ALL.filter((p) => p !== "team.manage" && p !== "connections.write" && p !== "domain.manage"),
   support: ["orders.read", "orders.report", "orders.resend", "products.read", "offers.read", "account.self", "approvals.request", "approvals.decide", "leads.read", "leads.write"],
   // tracking.write: pixel próprio das ofertas (validado contra o token salvo pelo dono) e teste da conexão Meta.
   // Token/Pixel da loja (connections.saveMeta) exige connections.write: só o dono.

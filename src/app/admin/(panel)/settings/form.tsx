@@ -84,15 +84,18 @@ export function SettingsPanel({
   initialTab,
   script,
   delivery,
+  domain,
 }: {
   initial: Initial;
   canWrite: boolean;
   initialTab: SettingsTab;
   script: ReactNode;
   delivery: ReactNode;
+  /** Cartão do domínio próprio (MODE=multi, só o dono); sem ele a aba "Domínio" não existe. */
+  domain: ReactNode | null;
 }) {
   const id = useId();
-  const tabs = SETTINGS_TABS;
+  const tabs = domain ? SETTINGS_TABS : SETTINGS_TABS.filter(([k]) => k !== "dominio");
   const [tab, setTab] = useState<SettingsTab>(tabs.some(([k]) => k === initialTab) ? initialTab : "loja");
   const [f, setF] = useState(() => formOf(initial));
   // Depois de salvar, a página volta do servidor com os valores novos: o formulário passa a compará-los com eles.
@@ -282,6 +285,7 @@ export function SettingsPanel({
           </fieldset>
         </TabsContent>
 
+        {domain ? <TabsContent value="dominio">{domain}</TabsContent> : null}
         <TabsContent value="pagina">{script}</TabsContent>
         <TabsContent value="entrega">{delivery}</TabsContent>
       </Tabs>

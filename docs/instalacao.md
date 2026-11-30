@@ -444,7 +444,92 @@ loja.com.br`): o app reconhece o domínio, mas o Caddy só atende os nomes lista
    minhaloja --domain loja.com.br` (`--clear` tira o domínio). Só funciona com `MODE=multi`. O domínio não pode
    terminar em `.PLATFORM_DOMAIN` (subdomínios da plataforma são os slugs) nem ser o `pagar.` dela; o próprio
    `PLATFORM_DOMAIN` é aceito. A mesma regra vale para `store-create --domain`. O comando mostra `Domínio da loja <slug>: <antes> -> <depois>` e grava a troca no
-   histórico de auditoria. O Caddy e o DNS seguem o item 3.
+   histórico de auditoria. O Caddy e o DNS seguem o item 3. **Esse comando ativa o domínio na hora, sem conferir o DNS**:
+   para a loja fazer sozinha, com prova de posse, use o painel (abaixo).
+
+### Domínio próprio pelo painel (TLS sob demanda)
+
+Com isto, cada loja liga o próprio domínio (ex.: `checkout.minhaloja.com.br`) em **Configurações → Domínio**, sem
+comando no servidor e sem você: o dono da loja digita o domínio, cria dois registros no DNS e a plataforma confere,
+ativa e o Caddy emite o certificado no primeiro acesso. Só o papel dono vê a aba, e só no `MODE=multi`.
+
+**Como funciona.** O domínio pedido fica *pendente* (não roteia, não recebe certificado). Quando o DNS confere, ele vira o
+domínio ativo (`store.domain`). A conferência usa só consultas DNS (1.1.1.1 e 8.8.8.8, trocáveis com `DOMAIN_RESOLVERS`):
+o app nunca abre uma conexão HTTP para o domínio que a pessoa informou. Ela roda ao clicar em **Verificar agora** (12 por
+hora por loja) e sozinha a cada poucos minutos por até 72 h (depois o pedido aparece como expirado). O que a loja cria:
+
+| Registro | Nome | Valor |
+| --- | --- | --- |
+| TXT (prova de que o domínio é dela) | `_pingapay.<domínio>` | o código que o painel mostra (um por pedido) |
+| CNAME | `<domínio>` | `cname.PLATFORM_DOMAIN` |
+| A (só para domínio raiz, que não aceita CNAME) | `<domínio>` | o IP do servidor (`DOMAIN_SERVER_IP`) |
+
+O proxy da Cloudflare precisa ficar **desligado** (nuvem cinza) nesses registros (seção 2): com a nuvem laranja a
+conferência vê IPs da Cloudflare e o Caddy não consegue emitir o certificado. Trocar de domínio não derruba a loja: o ativo
+continua valendo até o novo verificar. Remover o ativo faz o checkout deixar de abrir no endereço antigo (links já enviados
+por e-mail também). Pedir, ativar e remover ficam no histórico de auditoria (`store.requestDomain`, `store.domainActivated`,
+`store.domainRemoved`; o código do TXT nunca é gravado).
+
+**Ligar na sua instalação (uma vez):**
+
+1. **DNS da plataforma:** crie `cname.PLATFORM_DOMAIN` (ex.: `cname.pingapay.com.br`) como registro **A** para o IP do
+   servidor, com o proxy da Cloudflare desligado. (Outro nome? `DOMAIN_CNAME_TARGET=...` no `.env`.) Ponha o mesmo IP em
+   `DOMAIN_SERVER_IP` para as lojas com domínio raiz poderem usar o registro A. Reinicie o app (`docker compose up -d app`).
+2. **Caddy, sem derrubar as lojas.** O Caddy passa a perguntar ao app (`/api/internal/domain-ask`, só pela rede interna)
+   se pode emitir o certificado de um nome; o app responde sim só para o `DOMAIN`, o `PLATFORM_DOMAIN`, o `<slug>` de uma loja
+   que existe e o domínio ativo de uma loja. Os nomes que você já lista continuam com os certificados que têm: só se
+   acrescenta, nada se remove.
+   - **Com `deploy/Caddyfile.multi`** (curinga por desafio DNS): já vem pronto. Atualize o repositório e
+     `docker compose up -d --force-recreate caddy`.
+   - **Com um `deploy/Caddyfile.local`** (lista fixa, sem plugin; é o caso de quem copiou o `deploy/Caddyfile`): acrescente
+     **no começo** do arquivo o bloco global e, **no fim, antes de `import card/*.caddy`**, o site que pega os outros nomes:
+
+     ```
+     {
+     	on_demand_tls {
+     		ask http://app:3000/api/internal/domain-ask
+     	}
+     }
+     ```
+
+     ```
+     https:// {
+     	tls {
+     		on_demand
+     	}
+     	header Strict-Transport-Security "max-age=31536000"
+     	encode zstd gzip
+     	@internal path /api/internal/*
+     	respond @internal 404
+     	@legacyCard {
+     		path /api/checkout/card
+     	}
+     	respond @legacyCard 404
+     	reverse_proxy app:3000
+     }
+     ```
+
+     E, em **todos** os outros sites do arquivo, o corte das rotas internas (ao lado do `@legacyCard`):
+
+     ```
+     	@internal path /api/internal/*
+     	respond @internal 404
+     ```
+
+     Depois `docker compose up -d --force-recreate caddy` (o arquivo é montado: só recriando o container ele lê a versão
+     nova) e confira que as lojas de sempre seguem abrindo (`curl -s -o /dev/null -w '%{http_code}\n' https://<loja>/api/health`) e que
+     `https://<qualquer loja>/api/internal/domain-ask?domain=x` dá `404` de fora. Uma instalação sem o bloco novo continua
+     funcionando como antes; a aba Domínio só pede o domínio e o DNS: sem o Caddy novo, o certificado não sai.
+3. **Turnstile (antibot do checkout):** o widget da Cloudflare só roda nos hostnames da lista dele. Todo domínio ativado
+   por uma loja precisa entrar nessa lista (**Cloudflare → Turnstile → o widget → Hostnames**), senão o desafio falha no
+   checkout daquele domínio e a compra não passa. O app registra no log um aviso de operador a cada ativação
+   (`operador: domínio próprio ativado; adicione o hostname ao widget do Turnstile...`, com a loja e o domínio). O servidor
+   já confere, na resposta do Turnstile, que o desafio foi resolvido num hostname do checkout **da própria loja**: por isso
+   dá para deixar a lista de hostnames do widget sem restrição (aceita qualquer hostname) sem perder essa checagem.
+   Decida entre manter a lista (mais restrito, um passo manual por domínio) e abrir a lista (nenhum passo manual).
+
+Limites de emissão do Let's Encrypt (50 certificados por semana por domínio registrável, entre outros): o app só autoriza
+nomes já verificados, o que impede que alguém peça certificados de domínios que não são das lojas.
 
 ### Passar uma instalação `single` para `multi`
 

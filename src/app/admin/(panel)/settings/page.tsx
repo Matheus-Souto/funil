@@ -2,6 +2,7 @@ import { runAction } from "@/lib/actions/core";
 import { redirect } from "next/navigation";
 import { hasPermission } from "@/lib/actions/permissions";
 import { requirePanelActor } from "@/lib/auth/session";
+import { getDomain } from "@/lib/domain/actions";
 import { getStoreSettings } from "@/lib/store-settings";
 import { Accordion } from "@/components/arc/accordion/accordion";
 import { CopyButton } from "@/components/arc/copy-button/copy-button";
@@ -9,6 +10,7 @@ import { Art, PageHead } from "../../blocks";
 import { PIcon } from "../../icons";
 import { firstParam, type Param } from "@/lib/panel-params";
 import s from "../../panel.module.css";
+import { DomainCard } from "./domain-card";
 import { SettingsPanel } from "./form";
 import { SETTINGS_TABS, type SettingsTab } from "./tabs";
 
@@ -24,6 +26,8 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
   const st = await runAction(getStoreSettings, { ...panel, origin: "panel" }, {});
   const canWrite = hasPermission(panel.actor.role, "connections.write");
   const host = new URL(st.checkoutBaseUrl).host;
+  // Domínio próprio: só no MODE=multi e só para o dono (a permissão vem do papel; a ação confere de novo).
+  const domainView = hasPermission(panel.actor.role, "domain.manage") ? await runAction(getDomain, { ...panel, origin: "panel" }, {}) : null;
   return (
     <>
       <PageHead title="Configurações" />
@@ -31,6 +35,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
         initial={{ name: st.name, notifyEmail: st.notifyEmail ?? "", brandColor: st.brandColor, leadCapture: st.leadCapture, privacyEmail: st.privacyEmail ?? "", recovery: st.recovery, acceptCnpj: st.acceptCnpj }}
         canWrite={canWrite}
         initialTab={initialTab}
+        domain={domainView && domainView.enabled ? <DomainCard view={domainView} checkoutHost={host} slug={st.slug} /> : null}
         script={
           <section className={s.setCard} id="script" aria-label="Script da página de vendas">
             <div className={s.setBody}>

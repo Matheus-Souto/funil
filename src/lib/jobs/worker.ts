@@ -36,6 +36,8 @@ export function startWorker(): () => void {
   };
   const schedule = (startup = false) => {
     void scheduleOnce("expire_orders").catch((e: unknown) => log.error("falha ao agendar expire_orders", { error: e }));
+    // Domínio próprio pendente: reconfere o DNS (lojas sem pedido pendente não custam nada).
+    void scheduleOnce("domain_recheck").catch((e: unknown) => log.error("falha ao agendar domain_recheck", { error: e }));
     // Recuperação de vendas por e-mail: mesma cadência do expire_orders (lojas sem a recuperação ligada não custam nada).
     void scheduleOnce("recovery_scan").catch((e: unknown) => log.error("falha ao agendar recovery_scan", { error: e }));
     void scheduleOnce("sweep_watermarks", new Date(Date.now() + SWEEP_EVERY_MS)).catch((e: unknown) =>

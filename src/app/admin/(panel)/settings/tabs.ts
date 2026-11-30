@@ -3,6 +3,8 @@
 export const SETTINGS_TABS = [
   ["loja", "Loja"],
   ["checkout", "Checkout"],
+  // Só no MODE=multi e para o dono (a página passa `showDomain`).
+  ["dominio", "Domínio"],
   ["contatos", "Contatos e recuperação"],
   ["pagina", "Página de vendas"],
   ["entrega", "Entrega"],
