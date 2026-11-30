@@ -108,6 +108,13 @@ card='{"orderPublicId":"nao-existe","idempotencyKey":"6f1c1f5e-3c55-4a43-9a7b-0d
 body=$(curl -sk "${RESOLVE[@]}" -o - -w '\n%{http_code}' -X POST -H 'content-type: application/json' -H "origin: $BASE" --data "$card" "$BASE/api/checkout/card")
 [ "$(printf '%s' "$body" | tail -n1)" = "404" ] || fail "rota antiga do cartão deveria dar 404 no Caddy, veio $(printf '%s' "$body" | tail -n1)"
 [ -z "$(printf '%s' "$body" | sed '$d')" ] || fail "rota antiga do cartão chegou ao app (corpo: $(printf '%s' "$body" | sed '$d'))"
+# Rota interna do TLS sob demanda (`ask` do Caddy): de fora, 404 no Caddy em todo site; pela rede do compose (Host `app`),
+# 200 para o host servido e 404 para qualquer outro. Sem corpo nas duas respostas.
+code=$(curl -sk "${RESOLVE[@]}" -o /dev/null -w '%{http_code}' "$BASE/api/internal/domain-ask?domain=localhost")
+[ "$code" = "404" ] || fail "rota interna domain-ask deveria dar 404 de fora, veio $code"
+ask='fetch("http://app:3000/api/internal/domain-ask?domain="+process.argv[1]).then(async r=>{const t=await r.text();console.log(r.status+(t?" corpo":""))})'
+[ "$(dc exec -T app node -e "$ask" localhost)" = "200" ] || fail "domain-ask pela rede interna deveria dar 200 (sem corpo) para o host servido"
+[ "$(dc exec -T app node -e "$ask" outro.example.com)" = "404" ] || fail "domain-ask pela rede interna deveria dar 404 (sem corpo) para um host que o app não serve"
 code=$(curl -sk "${RESOLVE[@]}" -o /dev/null -w '%{http_code}' "$CARD/form.js")
 [ "$code" = "200" ] || fail "GET $CARD/form.js deveria ser 200, veio $code"
 for path in /healthz / /api/health; do

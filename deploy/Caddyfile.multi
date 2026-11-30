@@ -5,11 +5,24 @@
 #
 # Não edite este arquivo (vem do git): para personalizar, copie para deploy/Caddyfile.local (fora do git) e use
 # CADDYFILE=Caddyfile.local. Sem desafio DNS, use a lista fixa de lojas descrita em docs/instalacao.md ("Várias lojas").
+# TLS sob demanda (domínio próprio das lojas, definido pelo painel): o Caddy só emite certificado para um nome depois de
+# perguntar ao app, que responde 200 apenas para o que ele serve (o DOMAIN, o PLATFORM_DOMAIN, o <slug> de uma loja que
+# existe e o domínio próprio JÁ VERIFICADO de uma loja). Domínio pendente nunca recebe certificado.
+{
+	on_demand_tls {
+		ask http://app:3000/api/internal/domain-ask
+	}
+}
+
 {$DOMAIN} {
 	# HSTS (1 ano): o navegador não volta a tentar http:// (rebaixamento na rede local justo na página do cartão). Fora
 	# da lista de pré-carga dos navegadores por padrão (difícil de desfazer): entre nela depois de estável, se quiser.
 	header Strict-Transport-Security "max-age=31536000"
 	encode zstd gzip
+	# Rotas internas do app (a pergunta do TLS sob demanda do Caddy ao app): ninguém de fora chega nelas; só o Caddy as
+	# chama, pela rede do compose (app:3000). Numa cópia Caddyfile.local, mantenha este bloco em todo site.
+	@internal path /api/internal/*
+	respond @internal 404
 	# Rota antiga do cartão (saiu do app): uma aba aberta antes da atualização ainda pode mandar o cartão para ela; os
 	# bytes param aqui e nunca entram no processo do Next. Numa cópia Caddyfile.local, mantenha este bloco em todo site.
 	@legacyCard {
@@ -27,6 +40,34 @@
 	# da lista de pré-carga dos navegadores por padrão (difícil de desfazer): entre nela depois de estável, se quiser.
 	header Strict-Transport-Security "max-age=31536000"
 	encode zstd gzip
+	# Rotas internas do app (a pergunta do TLS sob demanda do Caddy ao app): ninguém de fora chega nelas; só o Caddy as
+	# chama, pela rede do compose (app:3000). Numa cópia Caddyfile.local, mantenha este bloco em todo site.
+	@internal path /api/internal/*
+	respond @internal 404
+	# Rota antiga do cartão (saiu do app): uma aba aberta antes da atualização ainda pode mandar o cartão para ela; os
+	# bytes param aqui e nunca entram no processo do Next. Numa cópia Caddyfile.local, mantenha este bloco em todo site.
+	@legacyCard {
+		path /api/checkout/card
+	}
+	respond @legacyCard 404
+	reverse_proxy app:3000
+}
+
+# Qualquer outro nome que chegar (o domínio próprio de uma loja): o certificado sai no primeiro acesso, se o app autorizar
+# (`ask` acima). A loja é achada pelo Host, como nos outros sites. O DNS do domínio aponta para o servidor (CNAME para
+# cname.<PLATFORM_DOMAIN> ou A para o IP), com o proxy da Cloudflare desligado (docs/instalacao.md, seção 2 e 11).
+https:// {
+	tls {
+		on_demand
+	}
+	# HSTS (1 ano): o navegador não volta a tentar http:// (rebaixamento na rede local justo na página do cartão). Fora
+	# da lista de pré-carga dos navegadores por padrão (difícil de desfazer): entre nela depois de estável, se quiser.
+	header Strict-Transport-Security "max-age=31536000"
+	encode zstd gzip
+	# Rotas internas do app (a pergunta do TLS sob demanda do Caddy ao app): ninguém de fora chega nelas; só o Caddy as
+	# chama, pela rede do compose (app:3000). Numa cópia Caddyfile.local, mantenha este bloco em todo site.
+	@internal path /api/internal/*
+	respond @internal 404
 	# Rota antiga do cartão (saiu do app): uma aba aberta antes da atualização ainda pode mandar o cartão para ela; os
 	# bytes param aqui e nunca entram no processo do Next. Numa cópia Caddyfile.local, mantenha este bloco em todo site.
 	@legacyCard {

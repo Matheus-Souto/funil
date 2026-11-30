@@ -8,6 +8,10 @@
 	# da lista de pré-carga dos navegadores por padrão (difícil de desfazer): entre nela depois de estável, se quiser.
 	header Strict-Transport-Security "max-age=31536000"
 	encode zstd gzip
+	# Rotas internas do app (a pergunta do TLS sob demanda do Caddy ao app): ninguém de fora chega nelas; só o Caddy as
+	# chama, pela rede do compose (app:3000). Numa cópia Caddyfile.local, mantenha este bloco em todo site.
+	@internal path /api/internal/*
+	respond @internal 404
 	# Rota antiga do cartão (saiu do app): uma aba aberta antes da atualização ainda pode mandar o cartão para ela; os
 	# bytes param aqui e nunca entram no processo do Next. Numa cópia Caddyfile.local, mantenha este bloco em todo site.
 	@legacyCard {

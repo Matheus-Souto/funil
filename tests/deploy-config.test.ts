@@ -19,6 +19,10 @@ const PRODUCTION = [
   "MODE",
   "BASE_URL",
   "PLATFORM_DOMAIN",
+  // Domínio próprio das lojas pelo painel (só o app lê; o serviço de cartão não).
+  "DOMAIN_CNAME_TARGET",
+  "DOMAIN_SERVER_IP",
+  "DOMAIN_RESOLVERS",
   "DATABASE_URL",
   "OWNER_DATABASE_URL",
   "SECRET",
@@ -220,6 +224,34 @@ describe("Caddy: domínio do cartão só para o card, e nada do card fora dele",
       }
     });
   }
+
+  for (const file of ["deploy/Caddyfile", "deploy/Caddyfile.multi"]) {
+    test(`${file}: as rotas internas do app (/api/internal/*) morrem no Caddy em todo site`, () => {
+      for (const site of caddySites(read(file))) {
+        expect(site.body, site.head).toMatch(/@internal path \/api\/internal\/\*\n\s*respond @internal 404/);
+      }
+    });
+  }
+
+  test("Caddyfile.multi: TLS sob demanda — pergunta ao app (rede interna) e um site `https://` pega os outros nomes", () => {
+    const text = read("deploy/Caddyfile.multi");
+    // Bloco global (primeiro bloco do arquivo): só o `ask`, para o app pela rede do compose.
+    expect(text).toMatch(/^\{\n\ton_demand_tls \{\n\t\task http:\/\/app:3000\/api\/internal\/domain-ask\n\t\}\n\}$/m);
+    expect(text.indexOf("on_demand_tls")).toBeLessThan(text.indexOf("{$DOMAIN} {"));
+    const catchAll = caddySites(text).find((x) => x.head === "https://");
+    expect(catchAll, "site catch-all https://").toBeDefined();
+    expect(catchAll!.body).toMatch(/tls \{\n\s*on_demand\n\s*\}/);
+    expect(catchAll!.body).toContain("reverse_proxy app:3000");
+    // Só o catch-all usa o TLS sob demanda; os sites com nome continuam com certificado normal.
+    for (const x of caddySites(text).filter((y) => y.head !== "https://")) expect(x.body, x.head).not.toContain("on_demand");
+    // O cartão isolado continua importado, depois dos sites do app.
+    expect(text.indexOf("import card/*.caddy")).toBeGreaterThan(text.indexOf("https:// {"));
+  });
+
+  test("compose: o app recebe as variáveis do domínio próprio (vazias por padrão)", () => {
+    const appEnv = compose.services.app!.environment!;
+    for (const k of ["DOMAIN_CNAME_TARGET", "DOMAIN_SERVER_IP", "DOMAIN_RESOLVERS"]) expect(appEnv[k]).toBe(`\${${k}:-}`);
+  });
 
   test("compose: o Caddy não recebe mais CARD_ISOLATED (a rota antiga para sem condição)", () => {
     expect("CARD_ISOLATED" in compose.services.caddy!.environment!).toBe(false);
