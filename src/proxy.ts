@@ -1,6 +1,6 @@
 // Proxy do Next (antigo middleware): CSP com nonce SÓ nas páginas do comprador (/c checkout e /o pedido), onde roda o
 // Meta Pixel e se digita cartão/CPF (PCI DSS 4.0 6.4.3 / 11.6.1). O Next lê o nonce do header da REQUISIÇÃO e o aplica
-// aos próprios scripts (as páginas são dinâmicas). API, /d e /t.js ficam fora do matcher. O painel (/admin) entra só
+// aos próprios scripts (as páginas são dinâmicas). API, /d e /t.js ficam fora do matcher (inclusive o upload do PDF, que não pode ter o corpo bufferizado). O painel (/admin) entra só
 // para repassar o caminho pedido ao layout de /admin (redirecionamento do MODE=multi para o host do painel), sem CSP.
 // Inventário e justificativa de cada script: docs/seguranca-pagamento.md.
 import { NextResponse, type NextRequest } from "next/server";
@@ -68,6 +68,9 @@ export function proxy(request: NextRequest): NextResponse {
   return response;
 }
 
+// `/admin/api/products/upload` fica FORA: o Next bufferiza o corpo de toda requisição que passa pelo proxy e só entrega
+// os primeiros 10 MB (middlewareClientMaxBodySize), o que truncava o PDF de produto (teto de 50 MB). A rota não usa o
+// cabeçalho do caminho (sessão e loja da aba vêm do host e do cabeçalho de loja), então o corpo segue direto ao handler.
 export const config = {
-  matcher: ["/c/:path*", "/o/:path*", "/admin", "/admin/:path*"],
+  matcher: ["/c/:path*", "/o/:path*", "/admin", "/admin/((?!api/products/upload$).*)"],
 };
