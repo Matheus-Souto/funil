@@ -296,7 +296,15 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
     await tab2.goto(`${multi.panelOrigin}/admin`);
     await switchTo(tab2, "beta");
     expect(await sessionStoreOf(ctxD)).toBe(id.beta);
-    await seedOrder(browser, tab2, "beta", 2990, "R$ 29,90");
+    // A rota de preparo do smoke só aceita dono: o dono é só administrador na beta, então o papel sobe durante a preparação
+    // e volta ao de administrador (o papel é relido a cada requisição).
+    const setBetaRole = (role: string) => db((sql) => sql`update membership set role = ${role} where store_id = ${id.beta} and user_id = (select id from users where email = ${DONO.email})`);
+    await setBetaRole("owner");
+    try {
+      await seedOrder(browser, tab2, "beta", 2990, "R$ 29,90");
+    } finally {
+      await setBetaRole("admin");
+    }
 
     const before = await snapshot();
     // Upload pela tela velha: o XHR real leva a loja da tela (alfa) e é recusado (409) com a mensagem na tela.
