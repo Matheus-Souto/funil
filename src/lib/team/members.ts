@@ -199,7 +199,8 @@ export const switchStore = defineAction({
   input: z.object({ storeId: z.uuid() }),
   permission: "account.self",
   // `account.self` está em TOKEN_DENIED: um token nunca chega aqui (e a ação não aparece no MCP).
-  auditInput: (i) => ({ to: i.storeId }),
+  // Chave de id (`*Id`): o redator de log só poupa UUID sob ela; sob `to`, ~2% dos UUIDs (13+ dígitos seguidos) viravam `[redacted]-...`.
+  auditInput: (i) => ({ toStoreId: i.storeId }),
   auditResult: (o: { role: Role }) => ({ role: o.role }),
   async run(ctx, input, _prepared, server?: SwitchServer): Promise<{ storeId: string; role: Role }> {
     const userId = userIdOf(ctx.actor);
