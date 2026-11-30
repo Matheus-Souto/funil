@@ -309,6 +309,13 @@
       "when": 1796050231388,
       "tag": "0043_store_domain_pending",
       "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1796071867886,
+      "tag": "0044_domain_proof_reverify",
+      "breakpoints": true
     }
   ]
 }

@@ -474,7 +474,7 @@ por e-mail também). Pedir, ativar e remover ficam no histórico de auditoria (`
 
 1. **DNS da plataforma:** crie `cname.PLATFORM_DOMAIN` (ex.: `cname.pingapay.com.br`) como registro **A** para o IP do
    servidor, com o proxy da Cloudflare desligado. (Outro nome? `DOMAIN_CNAME_TARGET=...` no `.env`.) Ponha o mesmo IP em
-   `DOMAIN_SERVER_IP` para as lojas com domínio raiz poderem usar o registro A. Reinicie o app (`docker compose up -d app`).
+   `DOMAIN_SERVER_IP` para o painel mostrar o registro A às lojas com domínio raiz. Reinicie o app (`docker compose up -d app`).
 2. **Caddy, sem derrubar as lojas.** O Caddy passa a perguntar ao app (`/api/internal/domain-ask`, só pela rede interna)
    se pode emitir o certificado de um nome; o app responde sim só para o `DOMAIN`, o `PLATFORM_DOMAIN`, o `<slug>` de uma loja
    que existe e o domínio ativo de uma loja. Os nomes que você já lista continuam com os certificados que têm: só se
@@ -527,6 +527,31 @@ por e-mail também). Pedir, ativar e remover ficam no histórico de auditoria (`
    já confere, na resposta do Turnstile, que o desafio foi resolvido num hostname do checkout **da própria loja**: por isso
    dá para deixar a lista de hostnames do widget sem restrição (aceita qualquer hostname) sem perder essa checagem.
    Decida entre manter a lista (mais restrito, um passo manual por domínio) e abrir a lista (nenhum passo manual).
+
+**A prova de posse continua valendo depois da ativação.** O app guarda o código do TXT do domínio ativo e o reconfere a
+cada 6 h (mesmo job, só DNS). Se o TXT sumir (domínio expirado ou vendido, DNS trocado), há 72 h de tolerância; passadas
+elas, o domínio fica **suspenso**: o host deixa de rotear (volta a 404), o `ask` do Caddy nega certificado novo e o card da
+loja mostra "Prova perdida", com o registro a recriar e o botão **Verificar agora**. Nada é apagado: se a prova volta, o
+domínio reativa sozinho (a próxima reconferência ou o botão). Tudo vai para a auditoria (`store.domainSuspended`,
+`store.domainReactivated`). Domínio definido pela CLI `store-domain` não tem prova e não é reconferido. Falha do resolvedor
+de DNS (tempo-limite) não conta como prova perdida. Um domínio raiz com ALIAS/ANAME/flattening, ou com registro A, confirma
+quando o A dele é o `DOMAIN_SERVER_IP` ou um dos A de `cname.PLATFORM_DOMAIN` (resolvidos na hora da conferência); por isso
+`DOMAIN_SERVER_IP` é opcional, desde que `cname.PLATFORM_DOMAIN` tenha registro A. O painel só orienta o registro A com o
+`DOMAIN_SERVER_IP` configurado; sem ele, recomenda um subdomínio.
+
+**Cota de certificados (Let's Encrypt) é risco operacional.** A cota é da plataforma inteira, não por loja: hoje, 50
+certificados novos por semana por domínio registrado (por exemplo `.com.br` de cada loja conta separado, mas todos os
+subdomínios de um mesmo domínio contam juntos), 300 pedidos novos por conta a cada 3 horas e 5 falhas de validação por
+nome por hora (confira os valores atuais em letsencrypt.org/docs/rate-limits). Cada loja pode pedir 10 domínios por hora e só
+domínio verificado recebe certificado, mas uma rajada de ativações (migração de muitas lojas de uma vez) pode esgotar a
+cota e deixar os domínios novos sem HTTPS por dias. Por isso, quando as ativações passam de `DOMAIN_ACTIVATIONS_ALERT` por
+hora (padrão 20) na plataforma, o app grava no log o aviso estruturado `domain.activations_burst` (com a contagem e o
+limite); não bloqueia nada. Escalone as migrações em massa e acompanhe o log do Caddy (`docker compose logs caddy`).
+
+**Por que o `ask` não tem segredo.** O `/api/internal/domain-ask` só responde sim/não para um nome (nunca dado de loja); a
+porta 3000 do app não é publicada, o Caddy responde 404 para `/api/internal/*` em todos os sites e o app só aceita Host
+interno. Autenticar o `ask` com um segredo acrescentaria uma peça a rotacionar sem fechar nada que as duas barreiras não
+fechem. Se você expuser a porta do app, passe a tratar isto como um risco.
 
 Limites de emissão do Let's Encrypt (50 certificados por semana por domínio registrável, entre outros): o app só autoriza
 nomes já verificados, o que impede que alguém peça certificados de domínios que não são das lojas.

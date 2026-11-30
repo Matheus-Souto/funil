@@ -74,9 +74,38 @@ export function DomainCard({ view, checkoutHost, slug }: { view: View; checkoutH
             <small>Endereço do checkout agora</small>
             <b>{active ? active.display : checkoutHost}</b>
           </div>
-          {active ? <Badge tone={active.issuing ? "info" : "success"}>{active.issuing ? "Certificado em emissão" : "Ativo"}</Badge> : <Badge tone="neutral">Endereço da plataforma</Badge>}
+          {active ? (
+            active.suspended ? (
+              <Badge tone="danger">Prova perdida</Badge>
+            ) : (
+              <Badge tone={active.issuing ? "info" : "success"}>{active.issuing ? "Certificado em emissão" : "Ativo"}</Badge>
+            )
+          ) : (
+            <Badge tone="neutral">Endereço da plataforma</Badge>
+          )}
         </div>
 
+        {active?.suspended ? (
+          <div className={s.domPending} aria-live="polite">
+            <p className={s.hint}>
+              <b>Domínio suspenso.</b> Não encontramos mais a prova de que {active.display} é seu (o registro TXT abaixo) por mais de 3 dias. Enquanto isso, o checkout não abre nesse
+              endereço e novos certificados não são emitidos; a loja continua em {platformAddress}. Se o domínio é seu, recrie o registro (e confira que o apontamento segue
+              para a plataforma) e clique em Verificar agora: ele volta sozinho. Se não é mais seu, remova-o.
+            </p>
+            {active.txt ? <DnsRecord type="TXT" name={active.txt.name} value={active.txt.value} /> : null}
+            <DnsRecord type={active.ip ? "A ou CNAME" : "CNAME"} name={active.domain} value={active.ip ? `${active.ip} ou ${active.cname}` : active.cname} />
+            <div className={s.domActions}>
+              <button type="button" className={`${s.btn} ${s.btnPrimary}`} disabled={run.pending} onClick={() => void run.run(() => verifyDomainAction())}>
+                {run.pending ? "Conferindo…" : "Verificar agora"}
+              </button>
+            </div>
+          </div>
+        ) : active?.proofFailing ? (
+          <Notice tone="warning">
+            Não encontramos a prova do domínio (o registro TXT <code className={s.mono}>{active.txt?.name}</code>) na última conferência. Se ela continuar faltando por mais de 3 dias, o
+            domínio é suspenso.
+          </Notice>
+        ) : null}
         {active?.issuing ? (
           <Notice tone="info">
             O certificado HTTPS é emitido no primeiro acesso, em alguns segundos. Abra{" "}
@@ -131,7 +160,7 @@ export function DomainCard({ view, checkoutHost, slug }: { view: View; checkoutH
                       <DnsRecord type="CNAME" name={pending.domain} value={pending.cname} />
                     )}
                     {pending.apex && !pending.ip ? (
-                      <p className={s.hint}>Domínio raiz: use um CNAME “achatado” (ALIAS/ANAME/CNAME flattening) se o seu provedor oferecer; senão, prefira um subdomínio, como checkout.</p>
+                      <p className={s.hint}>Domínio raiz não aceita CNAME na maioria dos provedores. Prefira um subdomínio, como checkout.</p>
                     ) : null}
                   </li>
                 </ol>

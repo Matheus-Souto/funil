@@ -71,7 +71,8 @@ $$;
 --                                            revoke_downloads, pix_generated, abandoned...). Sem select.
 --   store_alert     insert                   aviso do disjuntor ao vendedor (alertSeller).
 --   audit_log       insert                   a conferência liquida pelo runAction(applyAsaasPayment), que audita.
---   store           select (id, slug, domain) origens da loja para o frame-ancestors do iframe (storeCheckoutOrigins);
+--   store           select (id, slug, domain, domain_suspended_at) origens da loja para o frame-ancestors do iframe
+--                                            (storeCheckoutOrigins; domínio suspenso fica de fora);
 --                                            notify_email e o resto ficam de fora.
 --
 -- Segurança: a política por loja depende de `app.store_id`, que quem tem a conexão escolhe; não é barreira contra um
@@ -97,7 +98,7 @@ begin
   grant update (status) on payment to card;
   grant select, insert, update, delete on rate_limit to card;
   grant insert on job, store_alert, audit_log to card;
-  grant select (id, slug, domain) on store to card;
+  grant select (id, slug, domain, domain_suspended_at) on store to card;
 
   -- Conexões: além do store_isolation (permissiva, todos os papéis), o `card` só vê a do Asaas.
   drop policy if exists card_asaas_only on integration;

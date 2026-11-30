@@ -212,7 +212,9 @@ Com o serviço de cartão configurado (`CARD_ORIGIN`), confere também a página
 (página `/form`):
 
 - o cabeçalho `Content-Security-Policy` é exatamente o de `cardFormCsp` (`src/card-service/page.ts`), com o
-  `frame-ancestors` das origens do checkout da loja;
+  `frame-ancestors` das origens do checkout da loja (cache de 60 s por loja no serviço de cartão: ao ativar, trocar,
+  remover ou suspender o domínio próprio de uma loja, o serviço de cartão pode levar até 60 s para refletir; é um
+  processo separado, sem como invalidar o cache a partir do app. Domínio suspenso sai das origens na próxima leitura);
 - o inventário de scripts: só `/form.js` do domínio do cartão, nenhum de terceiro (o Turnstile, quando configurado,
   roda no checkout, não no iframe) e nenhum script inline executável (a configuração vai num
   `<script type="application/json">`, que não executa);

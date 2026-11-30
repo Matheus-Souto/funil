@@ -66,9 +66,15 @@ describe("checkDomainDns", () => {
     expect(r).toEqual({ ok: false, txt: true, route: false, problems: ["route_missing"] });
   });
 
-  test("sem IP configurado, só o CNAME vale (A é ignorado)", async () => {
-    const r = await checkDomainDns(D, TOKEN, { cname: TARGET.cname, ip: null }, fakeDns({ txt: { [TXT]: [[TOKEN]] }, a: { [D]: ["203.0.113.10"] } }));
-    expect(r.route).toBe(false);
+  test("sem IP configurado: vale o A do próprio alvo cname.<PLATFORM_DOMAIN> (apex com A ou ALIAS/flattening); outro A não", async () => {
+    const noIp = { cname: TARGET.cname, ip: null };
+    const target = { [TARGET.cname]: ["203.0.113.10"] };
+    const ok = await checkDomainDns(D, TOKEN, noIp, fakeDns({ txt: { [TXT]: [[TOKEN]] }, a: { [D]: ["203.0.113.10"], ...target } }));
+    expect(ok.route).toBe(true);
+    const bad = await checkDomainDns(D, TOKEN, noIp, fakeDns({ txt: { [TXT]: [[TOKEN]] }, a: { [D]: ["198.51.100.7"], ...target } }));
+    expect(bad.route).toBe(false);
+    // O alvo sem A (nada para comparar): não confirma.
+    expect((await checkDomainDns(D, TOKEN, noIp, fakeDns({ txt: { [TXT]: [[TOKEN]] }, a: { [D]: ["203.0.113.10"] } }))).route).toBe(false);
   });
 
   test("TXT ausente: txt_missing; TXT com outro valor: txt_wrong (token de outra loja não vale)", async () => {

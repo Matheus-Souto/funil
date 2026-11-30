@@ -24,6 +24,7 @@ services:
       DOMAIN_CNAME_TARGET: ${DOMAIN_CNAME_TARGET:-}
       DOMAIN_SERVER_IP: ${DOMAIN_SERVER_IP:-}
       DOMAIN_RESOLVERS: ${DOMAIN_RESOLVERS:-}
+      DOMAIN_ACTIVATIONS_ALERT: ${DOMAIN_ACTIVATIONS_ALERT:-}
       SECRET: ${SECRET:?defina SECRET no .env (openssl rand -hex 32)}
       # Papel `app` (sem BYPASSRLS, não dono das tabelas): usado pelo app em execução.
       DATABASE_URL: postgres://app:${APP_DB_PASSWORD:?defina APP_DB_PASSWORD no .env (openssl rand -hex 24)}@postgres:5432/funil

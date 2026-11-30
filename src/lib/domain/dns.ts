@@ -29,9 +29,9 @@ export function resolversFrom(value: string | undefined): string[] {
 }
 
 export interface DnsTarget {
-  /** Alvo do CNAME (ex.: cname.plataforma.com.br). */
+  /** Alvo do CNAME (ex.: cname.plataforma.com.br). Os A dele também valem para o domínio (raiz com A ou flattening). */
   cname: string;
-  /** IP do servidor (A), para domínio raiz ou como alternativa ao CNAME. Opcional. */
+  /** IP do servidor (A), além dos A do alvo. Opcional. */
   ip?: string | null;
 }
 
@@ -84,11 +84,17 @@ export async function checkDomainDns(domain: string, token: string, target: DnsT
     unavailable ||= c.unavailable;
     const next = c.values.map(lower)[0];
     if (next === undefined) {
-      // Fim da cadeia: o nome final tem registro A igual ao IP do servidor?
-      if (target.ip) {
-        const a = await orEmpty(dns.resolve4(name));
-        unavailable ||= a.unavailable;
-        route = a.values.some((ip) => ip.trim() === target.ip);
+      // Fim da cadeia: o nome final (domínio raiz com A, ou ALIAS/ANAME/flattening, que o resolvedor devolve como A) tem
+      // algum A igual ao IP do servidor configurado ou aos A do alvo `cname.<PLATFORM_DOMAIN>` (resolvidos agora)?
+      const a = await orEmpty(dns.resolve4(name));
+      unavailable ||= a.unavailable;
+      const mine = a.values.map((ip) => ip.trim());
+      if (mine.length > 0) {
+        const want = new Set<string>(target.ip ? [target.ip] : []);
+        const t = await orEmpty(dns.resolve4(wantCname));
+        unavailable ||= t.unavailable;
+        for (const ip of t.values) want.add(ip.trim());
+        route = mine.some((ip) => want.has(ip));
       }
       break;
     }

@@ -385,10 +385,11 @@ describe("papel card: atributos e o que fica de fora", () => {
     expect((await t.ownerDb.select().from(orders).where(eq(orders.id, order.id)))[0]!.status).toBe("refunded");
   });
 
-  test("loja: lê id, slug e domain (origens do iframe); o e-mail do vendedor não", async () => {
+  test("loja: lê id, slug, domain e domain_suspended_at (origens do iframe); o e-mail do vendedor e a prova do domínio não", async () => {
     const { storeId } = await seedStore("Origens");
-    const [row] = await card`select id, slug, domain from store where id = ${storeId}`;
+    const [row] = await card`select id, slug, domain, domain_suspended_at from store where id = ${storeId}`;
     expect(row!.id).toBe(storeId);
+    await expect(card`select domain_token from store where id = ${storeId}`).rejects.toThrow(PERMISSION_DENIED);
     await expect(card`select notify_email from store where id = ${storeId}`).rejects.toThrow(PERMISSION_DENIED);
     await expect(card`update store set domain = 'x.example.com' where id = ${storeId}`).rejects.toThrow(PERMISSION_DENIED);
   });
@@ -543,6 +544,7 @@ const EXPECTED_GRANTS = [
   "rate_limit: UPDATE",
   "schema public: USAGE",
   "store.domain: SELECT",
+  "store.domain_suspended_at: SELECT",
   "store.id: SELECT",
   "store.slug: SELECT",
   "store_alert: INSERT",

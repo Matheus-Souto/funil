@@ -11,9 +11,10 @@ import { auditLog, rateLimit, store } from "@/lib/db/schema";
 import { storeBaseUrl } from "@/lib/delivery/links";
 import { getDomain, removeStoreDomain, requestStoreDomain, setDnsForTests, verifyStoreDomain } from "@/lib/domain/actions";
 import { isServedHost } from "@/lib/domain/ask";
-import { PENDING_TTL_MS, applyDnsCheck, setDomainConfigForTests, type DomainConfig } from "@/lib/domain/core";
+import { PENDING_TTL_MS, PROOF_RECHECK_MS, applyDnsCheck, setDomainConfigForTests, warnActivationsBurst, type DomainConfig } from "@/lib/domain/core";
 import type { DnsLookup } from "@/lib/domain/dns";
 import { RECHECK_BATCH, recheckDomains } from "@/lib/domain/job";
+import { log } from "@/lib/log";
 import { withStore } from "@/lib/db/client";
 import { resolveStore, storeCheckoutOrigins } from "@/lib/stores";
 import { createTestDb, seedStore, type TestDb } from "./db";
@@ -27,6 +28,7 @@ const CFG: DomainConfig = {
   serverIp: "203.0.113.10",
   resolvers: [],
   turnstile: true,
+  activationsAlert: 20,
 };
 const OPTS = { mode: "multi" as const, platformDomain: CFG.platformDomain };
 
@@ -388,7 +390,7 @@ describe("job de reconferência", () => {
     await request(b.storeId, "naopronto.loja.example.com");
     publish("pronto.loja.example.com", await token(a.storeId));
     const r = await recheckDomains(dns);
-    expect(r).toEqual({ checked: 2, activated: 1 });
+    expect(r).toEqual({ checked: 2, activated: 1, suspended: 0, reactivated: 0 });
     expect((await row(a.storeId)).domain).toBe("pronto.loja.example.com");
     expect((await audits(a.storeId)).find((x) => x.action === "store.domainActivated")!.actor).toEqual({ kind: "system" });
     // b foi conferido agora: a rodada seguinte (sem passar o intervalo) pula.
@@ -443,5 +445,176 @@ describe("ask do Caddy (isServedHost)", () => {
     const single = { MODE: "single" as const, PLATFORM_DOMAIN: undefined, BASE_URL: "https://checkout.minha.example.com" };
     expect(await isServedHost("checkout.minha.example.com", single)).toBe(true);
     expect(await isServedHost("ativo.loja.example.com", single)).toBe(false);
+  });
+});
+
+/** Ativa um domínio pelo fluxo real (pedido + DNS + verificação) e devolve o token da prova. */
+async function activate(storeId: string, domain: string): Promise<string> {
+  await request(storeId, domain);
+  const tok = await token(storeId);
+  publish(domain, tok);
+  await runAction(verifyStoreDomain, owner(storeId), {});
+  expect((await row(storeId)).domain).toBe(domain);
+  return tok;
+}
+const HOUR = 3600_000;
+
+describe("prova de posse do domínio ativo (reverificação, suspensão e reativação)", () => {
+  test("a ativação guarda o token da prova no domínio ativo (e a view mostra o TXT)", async () => {
+    const { storeId } = await seedStore();
+    const tok = await activate(storeId, "prova.loja.example.com");
+    const s = await row(storeId);
+    expect(s).toMatchObject({ domainToken: tok, pendingDomainToken: null, domainSuspendedAt: null, domainProofFailedAt: null });
+    const v = await runAction(getDomain, owner(storeId), {});
+    expect(v.enabled && v.active?.txt).toEqual({ name: "_pingapay.prova.loja.example.com", value: tok });
+  });
+
+  test("prova segue lá: reconfere só depois de 6 h e nada muda", async () => {
+    const { storeId } = await seedStore();
+    await activate(storeId, "prova.loja.example.com");
+    expect((await recheckDomains(dns)).checked).toBe(0); // acabou de conferir
+    const r = await recheckDomains(dns, new Date(Date.now() + PROOF_RECHECK_MS + 1000));
+    expect(r).toMatchObject({ checked: 1, suspended: 0 });
+    const s = await row(storeId);
+    expect(s.domainProofFailedAt).toBeNull();
+    expect(s.domainSuspendedAt).toBeNull();
+  });
+
+  test("TXT some: marca a falha, tolera até 72 h (continua roteando) e depois SUSPENDE (não roteia, ask nega, auditado, domínio mantido)", async () => {
+    const { storeId } = await seedStore();
+    await activate(storeId, "prova.loja.example.com");
+    zone.txt.clear();
+    const t0 = Date.now();
+    // 1ª falha: começa a contar; ainda roteia.
+    expect((await recheckDomains(dns, new Date(t0 + PROOF_RECHECK_MS + 1000))).suspended).toBe(0);
+    let s = await row(storeId);
+    expect(s.domainProofFailedAt).toBeInstanceOf(Date);
+    expect(s.domainSuspendedAt).toBeNull();
+    expect((await resolveStore("prova.loja.example.com", OPTS))?.id).toBe(storeId);
+    // Dentro da tolerância (71 h depois da 1ª falha): segue ativo.
+    expect((await recheckDomains(dns, new Date(t0 + PROOF_RECHECK_MS + 71 * HOUR))).suspended).toBe(0);
+    expect((await resolveStore("prova.loja.example.com", OPTS))?.id).toBe(storeId);
+    // Passada a tolerância: suspende.
+    const r = await recheckDomains(dns, new Date(t0 + PROOF_RECHECK_MS + 78 * HOUR));
+    expect(r.suspended).toBe(1);
+    s = await row(storeId);
+    expect(s.domain).toBe("prova.loja.example.com"); // nunca apaga sozinho
+    expect(s.domainSuspendedAt).toBeInstanceOf(Date);
+    expect(await resolveStore("prova.loja.example.com", OPTS)).toBeNull();
+    const e = { MODE: "multi" as const, PLATFORM_DOMAIN: CFG.platformDomain, BASE_URL: "https://app.plataforma.example.com" };
+    expect(await isServedHost("prova.loja.example.com", e)).toBe(false);
+    expect(await storeCheckoutOrigins(storeId, { mode: "multi", platformDomain: CFG.platformDomain, baseUrl: "https://app.plataforma.example.com" })).not.toContain("https://prova.loja.example.com");
+    const a = (await audits(storeId)).find((x) => x.action === "store.domainSuspended")!;
+    expect(a.actor).toEqual({ kind: "system" });
+    expect(JSON.stringify(a.input)).not.toMatch(/token/i);
+    const v = await runAction(getDomain, owner(storeId), {});
+    expect(v.enabled && v.active).toMatchObject({ suspended: true, proofFailing: true });
+  });
+
+  test("TXT volta: reativa sozinho no job (ou pelo Verificar agora), auditado", async () => {
+    const { storeId } = await seedStore();
+    const tok = await activate(storeId, "prova.loja.example.com");
+    await t.ownerDb.update(store).set({ domainSuspendedAt: new Date(), domainProofFailedAt: new Date(Date.now() - 80 * HOUR), domainProofCheckedAt: new Date(Date.now() - 7 * HOUR) }).where(eq(store.id, storeId));
+    expect(await resolveStore("prova.loja.example.com", OPTS)).toBeNull();
+    // Ainda sem TXT: continua suspenso (e o suspenso segue sendo reconferido).
+    zone.txt.clear();
+    expect((await recheckDomains(dns)).suspended).toBe(0);
+    expect((await row(storeId)).domainSuspendedAt).toBeInstanceOf(Date);
+    // Volta o TXT: o botão da loja reativa na hora.
+    zone.txt.set("_pingapay.prova.loja.example.com", [tok]);
+    const r = await runAction(verifyStoreDomain, owner(storeId), {});
+    expect(r.proof?.state).toBe("reactivated");
+    expect(r.view.active).toMatchObject({ suspended: false, proofFailing: false });
+    expect((await resolveStore("prova.loja.example.com", OPTS))?.id).toBe(storeId);
+    expect((await audits(storeId)).some((x) => x.action === "store.domainReactivated")).toBe(true);
+  });
+
+  test("o job também reativa (TXT volta antes da loja clicar)", async () => {
+    const { storeId } = await seedStore();
+    const tok = await activate(storeId, "prova.loja.example.com");
+    await t.ownerDb.update(store).set({ domainSuspendedAt: new Date(), domainProofFailedAt: new Date(Date.now() - 80 * HOUR), domainProofCheckedAt: new Date(Date.now() - 7 * HOUR) }).where(eq(store.id, storeId));
+    zone.txt.set("_pingapay.prova.loja.example.com", [tok]);
+    expect((await recheckDomains(dns)).reactivated).toBe(1);
+    expect((await row(storeId)).domainSuspendedAt).toBeNull();
+  });
+
+  test("DNS fora do ar não conta como prova perdida (não suspende por falha do resolvedor)", async () => {
+    const { storeId } = await seedStore();
+    await activate(storeId, "prova.loja.example.com");
+    await t.ownerDb.update(store).set({ domainProofFailedAt: new Date(Date.now() - 100 * HOUR) }).where(eq(store.id, storeId));
+    zone.down = true;
+    expect((await recheckDomains(dns, new Date(Date.now() + PROOF_RECHECK_MS + 1000))).suspended).toBe(0);
+    expect((await row(storeId)).domainSuspendedAt).toBeNull();
+  });
+
+  test("domínio da CLI (sem token) não é reverificado nem suspenso", async () => {
+    const { storeId } = await seedStore();
+    await t.ownerDb.update(store).set({ domain: "cli.loja.example.com" }).where(eq(store.id, storeId));
+    expect((await recheckDomains(dns, new Date(Date.now() + 30 * 24 * HOUR))).checked).toBe(0);
+    expect((await resolveStore("cli.loja.example.com", OPTS))?.id).toBe(storeId);
+  });
+
+  test("remover o domínio suspenso limpa a prova; depois outra loja pode pedi-lo", async () => {
+    const a = await seedStore();
+    const b = await seedStore();
+    await activate(a.storeId, "prova.loja.example.com");
+    await t.ownerDb.update(store).set({ domainSuspendedAt: new Date() }).where(eq(store.id, a.storeId));
+    await runAction(removeStoreDomain, owner(a.storeId), { which: "active" });
+    expect(await row(a.storeId)).toMatchObject({ domain: null, domainToken: null, domainSuspendedAt: null, domainProofFailedAt: null });
+    await request(b.storeId, "prova.loja.example.com");
+  });
+});
+
+describe("job: cancelamento e orçamento", () => {
+  test("signal já abortado: nenhuma loja é conferida; orçamento zerado também para", async () => {
+    const { storeId } = await seedStore();
+    await request(storeId, "lote.loja.example.com");
+    const ctl = new AbortController();
+    ctl.abort();
+    expect((await recheckDomains(dns, new Date(), ctl.signal)).checked).toBe(0);
+    expect((await recheckDomains(dns, new Date(), undefined, 0)).checked).toBe(0);
+    expect((await row(storeId)).domainCheckedAt).toBeNull();
+    expect((await recheckDomains(dns)).checked).toBe(1);
+  });
+
+  test("aborta no meio do lote: o que sobrou fica para a próxima rodada", async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const { storeId } = await seedStore();
+      ids.push(storeId);
+      await request(storeId, `lote${i}.loja.example.com`);
+    }
+    const ctl = new AbortController();
+    let calls = 0;
+    const abortAfterFirst: DnsLookup = {
+      ...dns,
+      async resolveTxt(name) {
+        if (++calls === 1) ctl.abort();
+        return dns.resolveTxt(name);
+      },
+    };
+    expect((await recheckDomains(abortAfterFirst, new Date(), ctl.signal)).checked).toBe(1);
+    expect((await recheckDomains(dns, new Date(Date.now() + 10 * 60 * 1000))).checked).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("alerta de ativações em rajada", () => {
+  test("acima do limite por hora loga domain.activations_burst (sem bloquear); abaixo, não", async () => {
+    const calls: unknown[][] = [];
+    const orig = log.warn;
+    log.warn = ((...a: unknown[]) => void calls.push(a)) as typeof log.warn;
+    try {
+      for (let i = 0; i < 3; i++) {
+        const { storeId } = await seedStore();
+        await t.ownerDb.update(store).set({ domainActivatedAt: new Date() }).where(eq(store.id, storeId));
+      }
+      expect(await withStore((await seedStore()).storeId, (tx) => warnActivationsBurst(tx, new Date(), 5))).toBe(3);
+      expect(calls.some((c) => c[0] === "domain.activations_burst")).toBe(false);
+      await withStore((await seedStore()).storeId, (tx) => warnActivationsBurst(tx, new Date(), 2));
+      const burst = calls.find((c) => c[0] === "domain.activations_burst");
+      expect(burst?.[1]).toEqual({ activationsLastHour: 3, limit: 2 });
+    } finally {
+      log.warn = orig;
+    }
   });
 });

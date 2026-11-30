@@ -2,7 +2,7 @@
 // e a ativação atômica. `store.domain` é o ÚNICO domínio que roteia; o pendente (`pending_domain`) só vira ativo depois
 // de a conferência de DNS passar (TXT com o token da loja + CNAME/A para a plataforma). O token nunca vai a log nem a
 // auditoria.
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, gt, ne, sql } from "drizzle-orm";
 import { ActionError, type Actor, type Origin } from "@/lib/actions/core";
 import { randomToken } from "@/lib/crypto";
 import type { Tx } from "@/lib/db/client";
@@ -17,15 +17,20 @@ import { DOMAIN_PROBLEM_TEXT, TXT_LABEL, displayDomain, isApexDomain, validateDo
 export const PENDING_TTL_MS = 72 * 60 * 60 * 1000;
 /** O certificado sai no primeiro acesso ao domínio ativo; por este tempo depois da ativação o cartão avisa "em emissão". */
 export const ISSUING_WINDOW_MS = 15 * 60 * 1000;
+/** A prova do domínio ATIVO é reconferida a cada 6 h; perdida por mais que 72 h seguidas, o domínio é suspenso (nunca apagado). */
+export const PROOF_RECHECK_MS = 6 * 60 * 60 * 1000;
+export const PROOF_TOLERANCE_MS = 72 * 60 * 60 * 1000;
 
 export interface DomainConfig extends DomainContext {
   serverIp: string | null;
   resolvers: string[];
   turnstile: boolean;
+  /** Ativações por hora na plataforma acima das quais o operador recebe o alerta `domain.activations_burst` (não bloqueia). */
+  activationsAlert: number;
 }
 
 /** Configuração do domínio próprio; `null` fora do MODE=multi (o recurso não existe no single). */
-export function domainConfig(e: Pick<typeof env, "MODE" | "PLATFORM_DOMAIN" | "BASE_URL" | "CARD_ORIGIN" | "DOMAIN_CNAME_TARGET" | "DOMAIN_SERVER_IP" | "DOMAIN_RESOLVERS" | "TURNSTILE_SITE_KEY"> = env): DomainConfig | null {
+export function domainConfig(e: Pick<typeof env, "MODE" | "PLATFORM_DOMAIN" | "BASE_URL" | "CARD_ORIGIN" | "DOMAIN_CNAME_TARGET" | "DOMAIN_SERVER_IP" | "DOMAIN_RESOLVERS" | "DOMAIN_ACTIVATIONS_ALERT" | "TURNSTILE_SITE_KEY"> = env): DomainConfig | null {
   if (e.MODE !== "multi" || !e.PLATFORM_DOMAIN) return null;
   const platform = normalizeHost(e.PLATFORM_DOMAIN);
   let panelHost = "";
@@ -48,6 +53,7 @@ export function domainConfig(e: Pick<typeof env, "MODE" | "PLATFORM_DOMAIN" | "B
     serverIp: e.DOMAIN_SERVER_IP ?? null,
     resolvers: resolversFrom(e.DOMAIN_RESOLVERS),
     turnstile: Boolean(e.TURNSTILE_SITE_KEY),
+    activationsAlert: e.DOMAIN_ACTIVATIONS_ALERT ?? 20,
   };
 }
 
@@ -75,6 +81,10 @@ interface Row {
   domainCheckedAt: Date | null;
   domainCheckError: string | null;
   domainActivatedAt: Date | null;
+  domainToken: string | null;
+  domainProofCheckedAt: Date | null;
+  domainProofFailedAt: Date | null;
+  domainSuspendedAt: Date | null;
 }
 
 const cols = {
@@ -87,6 +97,10 @@ const cols = {
   domainCheckedAt: store.domainCheckedAt,
   domainCheckError: store.domainCheckError,
   domainActivatedAt: store.domainActivatedAt,
+  domainToken: store.domainToken,
+  domainProofCheckedAt: store.domainProofCheckedAt,
+  domainProofFailedAt: store.domainProofFailedAt,
+  domainSuspendedAt: store.domainSuspendedAt,
 };
 
 /** Linha da loja, travada para escrita (serializa pedido, verificação, ativação e remoção da mesma loja). */
@@ -124,9 +138,23 @@ export interface PendingView {
   cname: string;
   ip: string | null;
 }
+export interface ActiveView {
+  domain: string;
+  display: string;
+  activatedAt: Date | null;
+  issuing: boolean;
+  /** Prova perdida por mais que a tolerância: o domínio não roteia nem recebe certificado até a prova voltar. */
+  suspended: boolean;
+  /** A última reconferência da prova falhou (ainda dentro da tolerância, ou já suspenso). */
+  proofFailing: boolean;
+  /** TXT que precisa existir (só em domínio ativado pelo painel; o definido pela CLI não tem prova). */
+  txt: { name: string; value: string } | null;
+  cname: string;
+  ip: string | null;
+}
 export interface DomainView {
   enabled: true;
-  active: { domain: string; display: string; activatedAt: Date | null; issuing: boolean } | null;
+  active: ActiveView | null;
   pending: PendingView | null;
   platformDomain: string;
   turnstile: boolean;
@@ -145,6 +173,11 @@ export function viewOf(row: Row, cfg: DomainConfig, now: Date = new Date()): Dom
         display: displayDomain(row.domain),
         activatedAt: row.domainActivatedAt,
         issuing: row.domainActivatedAt !== null && now.getTime() - row.domainActivatedAt.getTime() < ISSUING_WINDOW_MS,
+        suspended: row.domainSuspendedAt !== null,
+        proofFailing: row.domainProofFailedAt !== null,
+        txt: row.domainToken ? { name: `${TXT_LABEL}.${row.domain}`, value: row.domainToken } : null,
+        cname: cfg.cnameTarget,
+        ip: cfg.serverIp,
       }
     : null;
   let pending: PendingView | null = null;
@@ -242,6 +275,10 @@ export async function applyDnsCheck(
           .set({
             domain: row.pendingDomain,
             domainActivatedAt: now,
+            domainToken: row.pendingDomainToken,
+            domainProofCheckedAt: now,
+            domainProofFailedAt: null,
+            domainSuspendedAt: null,
             pendingDomain: null,
             pendingDomainToken: null,
             pendingDomainAt: null,
@@ -260,6 +297,7 @@ export async function applyDnsCheck(
     await audit(tx, storeId, who.actor, who.origin, "store.domainActivated", { domain: row.pendingDomain, previous: row.domain });
     // Aviso ao operador (não há canal próprio): o widget do Turnstile precisa do hostname novo (docs/instalacao.md, §11).
     log.warn("operador: domínio próprio ativado; adicione o hostname ao widget do Turnstile e confira o certificado", { storeId, domain: row.pendingDomain });
+    await warnActivationsBurst(tx, now);
     return { state: "active", problems: [], ...base };
   }
   const startedAt = row.pendingDomainAt ?? now;
@@ -285,7 +323,78 @@ export async function removeDomain(tx: Tx, storeId: string, which: "pending" | "
     return { removed: row.pendingDomain };
   }
   if (!row.domain) return { removed: null };
-  await tx.update(store).set({ domain: null, domainActivatedAt: null }).where(eq(store.id, storeId));
+  await tx
+    .update(store)
+    .set({ domain: null, domainActivatedAt: null, domainToken: null, domainProofCheckedAt: null, domainProofFailedAt: null, domainSuspendedAt: null })
+    .where(eq(store.id, storeId));
   await audit(tx, storeId, who.actor, who.origin, "store.domainRemoved", { domain: row.domain, kind: "active" });
   return { removed: row.domain };
+}
+
+/**
+ * Alerta de operador (não bloqueia): mais ativações de domínio na plataforma na última hora que o limite configurado
+ * (`DOMAIN_ACTIVATIONS_ALERT`, padrão 20) arrisca a cota de certificados do Let's Encrypt (docs/instalacao.md, seção 11).
+ * `store` não tem RLS: a contagem enxerga todas as lojas. Log estruturado `domain.activations_burst`, sem domínio nem loja.
+ */
+export async function warnActivationsBurst(tx: Tx, now: Date = new Date(), limit: number = currentDomainConfig()?.activationsAlert ?? 20): Promise<number> {
+  const [r] = await tx
+    .select({ n: sql<number>`count(*)::int` })
+    .from(store)
+    .where(gt(store.domainActivatedAt, new Date(now.getTime() - 60 * 60 * 1000)));
+  const n = r?.n ?? 0;
+  if (n > limit) log.warn("domain.activations_burst", { activationsLastHour: n, limit });
+  return n;
+}
+
+export type ProofState = "ok" | "reactivated" | "failing" | "suspended" | "still_suspended" | "unavailable";
+export interface ProofOutcome {
+  state: ProofState;
+  domain: string;
+}
+
+/**
+ * Grava a reconferência da prova de posse do domínio ATIVO (feita fora da transação). Passou → limpa a falha e, se estava
+ * suspenso, reativa (auditado). Falhou → marca desde quando falha; passada a tolerância (72 h seguidas), SUSPENDE (auditado):
+ * o host deixa de rotear e de receber certificado, e a loja vê "prova perdida". DNS indisponível não conta como falha
+ * (não suspende por um problema do resolvedor). Nunca apaga o domínio.
+ */
+export async function applyProofCheck(
+  tx: Tx,
+  storeId: string,
+  checked: { domain: string; token: string },
+  result: DnsResult,
+  who: { actor: Actor; origin: Origin },
+  now: Date = new Date(),
+): Promise<ProofOutcome> {
+  const row = await lockStore(tx, storeId);
+  if (row.domain !== checked.domain || row.domainToken !== checked.token) throw new ActionError("conflict", STALE);
+  const base = { domain: checked.domain };
+  if (result.ok) {
+    const wasSuspended = row.domainSuspendedAt !== null;
+    await tx
+      .update(store)
+      .set({ domainProofCheckedAt: now, domainProofFailedAt: null, domainSuspendedAt: null })
+      .where(eq(store.id, storeId));
+    if (wasSuspended) {
+      await audit(tx, storeId, who.actor, who.origin, "store.domainReactivated", base);
+      return { state: "reactivated", ...base };
+    }
+    return { state: "ok", ...base };
+  }
+  if (result.problems.includes("dns_unavailable")) {
+    await tx.update(store).set({ domainProofCheckedAt: now }).where(eq(store.id, storeId));
+    return { state: "unavailable", ...base };
+  }
+  const failedAt = row.domainProofFailedAt ?? now;
+  const suspend = row.domainSuspendedAt === null && now.getTime() - failedAt.getTime() >= PROOF_TOLERANCE_MS;
+  await tx
+    .update(store)
+    .set({ domainProofCheckedAt: now, domainProofFailedAt: failedAt, ...(suspend ? { domainSuspendedAt: now } : {}) })
+    .where(eq(store.id, storeId));
+  if (suspend) {
+    await audit(tx, storeId, who.actor, who.origin, "store.domainSuspended", { ...base, problems: result.problems });
+    log.warn("operador: domínio próprio suspenso (prova de posse perdida)", { storeId, domain: checked.domain });
+    return { state: "suspended", ...base };
+  }
+  return { state: row.domainSuspendedAt ? "still_suspended" : "failing", ...base };
 }

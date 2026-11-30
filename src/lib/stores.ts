@@ -1,4 +1,4 @@
-import { count, eq, sql } from "drizzle-orm";
+import { and, count, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { ActionError } from "@/lib/actions/core";
 import { hashPassword } from "@/lib/auth/password";
@@ -35,7 +35,8 @@ export async function resolveStore(
   }
   const h = normalizeHost(host);
   if (!h) return null;
-  const [byDomain] = await db.select(cols).from(store).where(eq(store.domain, h)).limit(1);
+  // Domínio suspenso (prova de posse perdida) não roteia: o host volta a 404 até a prova voltar.
+  const [byDomain] = await db.select(cols).from(store).where(and(eq(store.domain, h), isNull(store.domainSuspendedAt))).limit(1);
   if (byDomain) return byDomain;
   const base = opts.platformDomain ? normalizeHost(opts.platformDomain) : "";
   if (!base || !h.endsWith(`.${base}`)) return null;
@@ -301,7 +302,7 @@ export async function storeCheckoutOrigins(
   opts: OriginsOptions = { mode: env.MODE, platformDomain: env.PLATFORM_DOMAIN, baseUrl: env.BASE_URL },
 ): Promise<string[]> {
   const [row] = await db
-    .select({ id: store.id, slug: store.slug, domain: store.domain })
+    .select({ id: store.id, slug: store.slug, domain: store.domain, suspendedAt: store.domainSuspendedAt })
     .from(store)
     .where(eq(store.id, storeId))
     .limit(1);
@@ -314,7 +315,7 @@ export async function storeCheckoutOrigins(
     if (o) origins.push(o);
     else log.warn("origens do checkout: host da loja descartado por formato inválido", { storeId });
   };
-  if (row.domain) add("https", row.domain.toLowerCase());
+  if (row.domain && !row.suspendedAt) add("https", row.domain.toLowerCase());
   if (opts.platformDomain) {
     const dev = base.protocol === "http:" && isLoopbackUrl(base.origin);
     add(dev ? "http" : "https", `${row.slug}.${opts.platformDomain.toLowerCase()}`, dev ? base.port : "", row.slug);

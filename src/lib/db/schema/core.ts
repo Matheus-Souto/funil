@@ -24,6 +24,16 @@ export const store = pgTable(
     domainCheckError: text("domain_check_error"),
     /** Quando o domínio ativo foi ativado pelo painel (o certificado sai no primeiro acesso). Nulo: definido pela CLI. */
     domainActivatedAt: timestamp("domain_activated_at", { withTimezone: true }),
+    /**
+     * Prova de posse do domínio ATIVO (o token do TXT `_pingapay.<domínio>`), mantida depois da ativação para o app
+     * reverificar de tempos em tempos. Nulo: domínio definido pela CLI (sem prova; não é reverificado).
+     */
+    domainToken: text("domain_token"),
+    /** Última reverificação da prova do domínio ativo e desde quando ela falha seguido (nulo = a última conferência passou). */
+    domainProofCheckedAt: timestamp("domain_proof_checked_at", { withTimezone: true }),
+    domainProofFailedAt: timestamp("domain_proof_failed_at", { withTimezone: true }),
+    /** Domínio ativo SUSPENSO (prova perdida por mais que a tolerância): não roteia, não recebe certificado. Nunca é apagado sozinho. */
+    domainSuspendedAt: timestamp("domain_suspended_at", { withTimezone: true }),
     notifyEmail: text("notify_email"),
     /** Cor da marca no checkout (#RRGGBB). Nula = cor padrão da plataforma. O contraste é garantido em src/lib/brand.ts. */
     brandColor: text("brand_color"),

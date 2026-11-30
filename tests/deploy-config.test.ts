@@ -23,6 +23,7 @@ const PRODUCTION = [
   "DOMAIN_CNAME_TARGET",
   "DOMAIN_SERVER_IP",
   "DOMAIN_RESOLVERS",
+  "DOMAIN_ACTIVATIONS_ALERT",
   "DATABASE_URL",
   "OWNER_DATABASE_URL",
   "SECRET",
@@ -250,7 +251,7 @@ describe("Caddy: domínio do cartão só para o card, e nada do card fora dele",
 
   test("compose: o app recebe as variáveis do domínio próprio (vazias por padrão)", () => {
     const appEnv = compose.services.app!.environment!;
-    for (const k of ["DOMAIN_CNAME_TARGET", "DOMAIN_SERVER_IP", "DOMAIN_RESOLVERS"]) expect(appEnv[k]).toBe(`\${${k}:-}`);
+    for (const k of ["DOMAIN_CNAME_TARGET", "DOMAIN_SERVER_IP", "DOMAIN_RESOLVERS", "DOMAIN_ACTIVATIONS_ALERT"]) expect(appEnv[k]).toBe(`\${${k}:-}`);
   });
 
   test("compose: o Caddy não recebe mais CARD_ISOLATED (a rota antiga para sem condição)", () => {
