@@ -11,7 +11,7 @@ import { test, expect, type Browser, type BrowserContext, type Page } from "@pla
 import { PDFDocument } from "pdf-lib";
 import postgres from "postgres";
 import { startMultiApp, type MultiApp } from "./support/multi-app";
-import { DESKTOP, firstLogin, panelFetch, submitPasswordForm } from "./support/panel";
+import { DESKTOP, firstLogin, panelFetch, seedAction, submitPasswordForm, uploadProduct } from "./support/panel";
 
 const SESSION_COOKIE = "__Host-funil_session";
 /** Mensagem da recusa de uma aba que ficou para trás (src/lib/auth/tab-store.ts). */
@@ -30,6 +30,8 @@ const id = {} as Record<Key, string>;
 const navLink = (page: Page, name: string) => page.getByRole("navigation", { name: "Navegação do painel" }).getByRole("link", { name });
 /** Papel mostrado no rodapé do menu lateral (nome, papel e e-mail ficam em elementos separados). */
 const roleLabel = (page: Page, label: string) => page.getByRole("complementary", { name: "Menu do painel" }).getByText(label, { exact: true });
+/** Link "Exportar CSV" da lista de pedidos. */
+const csvLink = (page: Page) => page.getByRole("link", { name: "Exportar CSV" });
 const heading = (page: Page, key: Key) => page.getByRole("heading", { name: `Boas-vindas, ${NAME[key]}` });
 
 let multi: MultiApp;
@@ -235,34 +237,93 @@ test.describe("troca de loja no painel único (MODE=multi)", () => {
     expect(await db((sql) => sql`select notify_email from store where slug = 'alfa'`)).toEqual([{ notify_email: "aviso2@exemplo.com" }]);
   });
 
-  test("upload de PDF e download do CSV pela aba antiga são recusados (409), e a aba atual continua podendo", async () => {
-    // Sem pedidos nestas lojas a lista não mostra o link "Exportar CSV"; o endereço é o mesmo que o link montaria
-    // (`loja_da_tela` = loja em que a tela foi renderizada, src/app/admin/(panel)/orders/page.tsx).
-    await tab1.goto(`${multi.panelOrigin}/admin/orders`);
-    const csvOf = (storeId: string) => `/admin/orders.csv?tela=true&loja_da_tela=${storeId}`;
-    const tab2 = await ctxD.newPage();
-    await tab2.goto(`${multi.panelOrigin}/admin`);
-    await switchTo(tab2, "beta");
+  /**
+   * Deixa a loja da sessão da `page` com um pedido (o link "Exportar CSV" só existe com pedidos): Pix manual, produto e
+   * oferta pelo próprio painel (a página precisa estar renderizada nessa loja) e a compra pelo checkout do host da loja.
+   */
+  async function seedOrder(browser: Browser, page: Page, key: "alfa" | "beta", priceCents: number, price: string) {
+    await seedAction(page, "connections.savePixManual", { key: `pix@${key}.com.br`, name: NAME[key], city: "Sao Paulo" });
+    const productId = await uploadProduct(page, `Apostila Base ${key}`);
+    await seedAction(page, "offers.create", { productIds: [productId], priceCents, methods: ["pix"], pixMode: "manual", slug: `base-${key}`, name: `Oferta Base ${key}` });
+    const buyer = await (await newContext(browser)).newPage();
+    await buyer.goto(`${multi.storeOrigin(key)}/c/base-${key}`);
+    await buyer.getByLabel("Nome completo").fill("Maria Aparecida Souza");
+    await buyer.getByLabel("E-mail", { exact: true }).fill(`comprador.${key}.${stamp}@exemplo.com`);
+    await buyer.getByLabel("WhatsApp").fill("11987654321");
+    await buyer.getByRole("button", { name: `Gerar Pix de ${price}` }).click();
+    await expect(buyer).toHaveURL(new RegExp(`^${multi.storeOrigin(key).replace(/\./g, "\\.")}/o/[\\w-]+$`));
+    await buyer.context().close();
+  }
 
+  /** Abre "Novo produto" na página de produtos da `page` e deixa nome e PDF prontos (falta só "Criar produto"). */
+  async function prepareUpload(page: Page, name: string, pdf: Buffer) {
+    await page.goto(`${multi.panelOrigin}/admin/products`);
+    await page.getByRole("button", { name: "Novo produto" }).click();
+    const dialog = page.getByRole("dialog", { name: "Novo produto" });
+    await dialog.getByLabel("Nome do produto").fill(name);
+    await dialog.getByLabel("Arquivo PDF do produto").setInputFiles({ name: "produto.pdf", mimeType: "application/pdf", buffer: pdf });
+    await expect(dialog.getByRole("button", { name: "Criar produto" })).toBeEnabled();
+    return dialog;
+  }
+
+  /** Clica em "Criar produto" e devolve a requisição XHR real do upload (com os cabeçalhos que o navegador mandou) e a resposta. */
+  async function clickCreate(page: Page, dialog: ReturnType<Page["getByRole"]>) {
+    const isUpload = (u: string) => new URL(u).pathname === "/admin/api/products/upload";
+    const [req, res] = await Promise.all([
+      page.waitForRequest((r) => isUpload(r.url())),
+      page.waitForResponse((r) => isUpload(r.url())),
+      dialog.getByRole("button", { name: "Criar produto" }).click(),
+    ]);
+    return { headers: await req.allHeaders(), status: res.status() };
+  }
+
+  test("upload de PDF e download do CSV pela aba antiga são recusados (409), e a aba atual continua podendo; os controles reais mandam a loja da tela", async ({ browser }) => {
     const doc = await PDFDocument.create();
     doc.addPage([200, 200]);
     const pdf = Buffer.from(await doc.save());
-    const before = await snapshot();
-    // Aba 1 (renderizada na alfa, sessão agora na beta): o upload e o CSV são recusados antes de ler o corpo/gerar a planilha.
-    const upload = await panelFetch(tab1, "/admin/api/products/upload?name=Apostila%20Antiga&fileName=produto.pdf", { pdf });
-    expect(upload.status).toBe(409);
-    expect(JSON.stringify(upload.body)).toContain(STALE);
-    const csv = await panelFetch(tab1, csvOf(id.alfa));
-    expect(csv.status).toBe(409);
-    expect(await snapshot()).toEqual(before);
+    const LOJA = "x-funil-loja";
 
-    // Controle positivo na aba atual (renderizada na beta): o upload funciona e o CSV sai.
+    // Aba 1 (alfa): pedido para o link "Exportar CSV" existir; o endereço REAL do link e o diálogo de upload já preenchido.
+    await tab1.goto(`${multi.panelOrigin}/admin`);
+    await seedOrder(browser, tab1, "alfa", 1990, "R$ 19,90");
+    await tab1.goto(`${multi.panelOrigin}/admin/orders`);
+    const csvAlfa = (await csvLink(tab1).getAttribute("href"))!;
+    expect(csvAlfa).toContain(`loja_da_tela=${id.alfa}`);
+    const dialogAntigo = await prepareUpload(tab1, "Apostila Antiga", pdf);
+
+    // Aba 2 troca para a beta: a aba 1 fica velha (tela da alfa, sessão na beta).
+    const tab2 = await ctxD.newPage();
+    await tab2.goto(`${multi.panelOrigin}/admin`);
+    await switchTo(tab2, "beta");
+    expect(await sessionStoreOf(ctxD)).toBe(id.beta);
+    await seedOrder(browser, tab2, "beta", 2990, "R$ 29,90");
+
+    const before = await snapshot();
+    // Upload pela tela velha: o XHR real leva a loja da tela (alfa) e é recusado (409) com a mensagem na tela.
+    const old = await clickCreate(tab1, dialogAntigo);
+    expect(old.headers[LOJA]).toBe(id.alfa);
+    expect(old.status).toBe(409);
+    await expect(dialogAntigo.getByText(STALE)).toBeVisible();
+    // CSV pelo endereço real do link da tela velha: recusado.
+    expect((await panelFetch(tab1, csvAlfa)).status).toBe(409);
+    expect(await snapshot()).toEqual(before);
+    expect(await db((sql) => sql`select count(*)::int as n from product where name = 'Apostila Antiga'`)).toEqual([{ n: 0 }]);
+
+    // Controles positivos na aba atual (beta), também pelos controles reais: o XHR leva a loja da beta e passa (200); o
+    // link "Exportar CSV" da beta (loja_da_tela = beta) devolve a planilha.
+    const dialogNovo = await prepareUpload(tab2, "Apostila Nova", pdf);
+    const fresh = await clickCreate(tab2, dialogNovo);
+    expect(fresh.headers[LOJA]).toBe(id.beta);
+    expect(fresh.status).toBe(200);
     await tab2.goto(`${multi.panelOrigin}/admin/orders`);
-    const ok = await panelFetch(tab2, "/admin/api/products/upload?name=Apostila%20Nova&fileName=produto.pdf", { pdf });
-    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
-    expect((await panelFetch(tab2, csvOf(id.beta))).status).toBe(200);
+    const csvBeta = (await csvLink(tab2).getAttribute("href"))!;
+    expect(csvBeta).toContain(`loja_da_tela=${id.beta}`);
+    const csv = await panelFetch(tab2, csvBeta);
+    expect(csv.status).toBe(200);
+    expect(String(csv.body)).toContain(`comprador.beta.${stamp}@exemplo.com`);
+    expect(String(csv.body)).not.toContain(`comprador.alfa.${stamp}@exemplo.com`);
     // O produto novo ficou na beta (a loja da aba atual), e só nela.
-    expect(await db((sql) => sql`select store_id, name from product order by name`)).toEqual([{ store_id: id.beta, name: "Apostila Nova" }]);
+    expect(await db((sql) => sql`select store_id, name from product where name like 'Apostila %' and name not like 'Apostila Base%'`)).toEqual([{ store_id: id.beta, name: "Apostila Nova" }]);
 
     await switchTo(tab2, "alfa");
     await tab2.close();
