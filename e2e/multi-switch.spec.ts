@@ -72,7 +72,8 @@ async function login(page: Page, who: { email: string; password: string }) {
 async function switchTo(page: Page, key: Key) {
   await page.getByRole("button", { name: "Suas lojas" }).click();
   await page.getByRole("menuitem", { name: NAME[key] }).click();
-  await expect(heading(page, key)).toBeVisible();
+  // O nome da loja no menu lateral vale com ou sem pedidos (o título "Boas-vindas" só aparece enquanto a loja não tem vendas).
+  await expect(page.getByRole("complementary", { name: "Menu do painel" }).getByRole("link", { name: NAME[key] })).toBeVisible();
 }
 
 async function newContext(browser: Browser): Promise<BrowserContext> {
