@@ -461,6 +461,19 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
     return { release, done };
   }
 
+  test("auditoria guarda o id inteiro da loja escolhida, mesmo com 13+ dígitos seguidos no UUID (regressão do redator)", async () => {
+    const a = (await seedStore("Loja A")).storeId;
+    const fixed = "51188771-1398-4882-aa0c-dce363a08928";
+    await t.ownerDb.insert(store).values({ id: fixed, name: "Loja B", slug: `loja-${randomUUID()}` });
+    const me = await personIn([
+      [a, "owner"],
+      [fixed, "support"],
+    ]);
+    await switchTo(a, me.actor, me.token, fixed);
+    const [audit] = await auditsOf(a, "account.switchStore");
+    expect(audit).toMatchObject({ ok: true, input: { toStoreId: fixed } });
+  });
+
   test("loja com vínculo: o mesmo token passa a operar só a loja escolhida, com o papel de lá", async () => {
     const { a, b, me } = await twoStores();
     const [before] = await sessionsOf(me.userId);
@@ -474,7 +487,7 @@ describe("account.switchStore (Suas lojas, MODE=multi)", () => {
     expect(await lastStoreOf(me.userId)).toBe(b);
     // Auditoria na loja de onde a pessoa saiu: só o id da loja escolhida e o papel, nunca o token.
     const [audit] = await auditsOf(a, "account.switchStore");
-    expect(audit).toMatchObject({ ok: true, input: { to: b, result: { role: "support" } } });
+    expect(audit).toMatchObject({ ok: true, input: { toStoreId: b, result: { role: "support" } } });
     expect(JSON.stringify(audit)).not.toContain(me.token);
     // A sessão já não é de A: trocar "a partir de A" com ela não acha nada.
     expect((await failure(switchTo(a, me.actor, me.token, b))).code).toBe("forbidden");
