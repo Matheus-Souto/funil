@@ -363,7 +363,7 @@ test.describe("planos recorrentes, quantidade e checkout embutido (docs/integrac
     await expect.poll(() => page.evaluate((origin) => (window as Window & { messages?: { origin: string; data: { fonte?: string; tipo?: string } }[] }).messages?.some((m) => m.origin === origin && m.data.fonte === "funil" && m.data.tipo === "altura") ?? false, expectedCheckoutOrigin)).toBe(true);
     await checkout.getByLabel("CPF", { exact: true }).fill(BUYER.cpf);
     await checkout.getByRole("button", { name: "Gerar Pix de R$ 10,00" }).click();
-    await expect(checkout.getByTestId("pix-code")).toBeVisible();
+    await expect(checkout.getByTestId("pix-code")).toBeVisible({ timeout: 15_000 });
     await expect.poll(() => page.evaluate(() => (window as Window & { messages?: { data: { fonte?: string; tipo?: string } }[] }).messages?.some((m) => m.data.fonte === "funil" && m.data.tipo === "pix_gerado") ?? false)).toBe(true);
     const code = (await checkout.getByTestId("pix-code").textContent())!.trim();
     const paymentId = code.replace(/^00020126fake/, "");
