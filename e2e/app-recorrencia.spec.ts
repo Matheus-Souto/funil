@@ -345,15 +345,17 @@ test.describe("planos recorrentes, quantidade e checkout embutido (docs/integrac
   });
 
   test("checkout embutido: só a sessão embutida libera frame-ancestors para os Hosts de retorno; o resto continua 'none'", async ({ page }) => {
-    const missing = await api("pagamentos", { conta: conta("e"), oferta: CREDITS.slug, email: BUYER.email, nome: BUYER.nome, telefone: BUYER.telefone, quantidade: 10, embutido: true });
+    // E-mail próprio: o Funil limita 5 cobranças Asaas por e-mail por hora (ASAAS_LIMITS) e os testes acima já usam o do BUYER.
+    const EMBED_EMAIL = `embutido.${stamp}@exemplo.com`;
+    const missing = await api("pagamentos", { conta: conta("e"), oferta: CREDITS.slug, email: EMBED_EMAIL, nome: BUYER.nome, telefone: BUYER.telefone, quantidade: 10, embutido: true });
     expect(missing.status).toBe(422);
-    const embed = await api("pagamentos", { conta: conta("e"), oferta: CREDITS.slug, email: BUYER.email, nome: BUYER.nome, telefone: BUYER.telefone, quantidade: 10, embutido: true, retorno: RETORNO });
+    const embed = await api("pagamentos", { conta: conta("e"), oferta: CREDITS.slug, email: EMBED_EMAIL, nome: BUYER.nome, telefone: BUYER.telefone, quantidade: 10, embutido: true, retorno: RETORNO });
     expect(embed.status).toBe(201);
     const url = new URL(String(embed.json!.url));
     expect(url.searchParams.get("embed")).toBe("1");
     const embedded = await multi.hostRequest(HOST, `${url.pathname}${url.search}`);
     expect(String(embedded.headers["content-security-policy"])).toContain(`frame-ancestors https://${RETURN_HOST}`);
-    const plain = await api("pagamentos", { conta: conta("e"), oferta: CREDITS.slug, email: BUYER.email, nome: BUYER.nome, telefone: BUYER.telefone, quantidade: 10 });
+    const plain = await api("pagamentos", { conta: conta("e"), oferta: CREDITS.slug, email: EMBED_EMAIL, nome: BUYER.nome, telefone: BUYER.telefone, quantidade: 10 });
     const p = new URL(String(plain.json!.url));
     const forged = await multi.hostRequest(HOST, `${p.pathname}${p.search}&embed=1`);
     expect(String(forged.headers["content-security-policy"])).toContain("frame-ancestors 'none'");
@@ -371,7 +373,7 @@ test.describe("planos recorrentes, quantidade e checkout embutido (docs/integrac
     expect(((await paid.json()) as { webhookStatus: number }).webhookStatus).toBe(200);
     await expect.poll(() => page.evaluate(() => (window as Window & { messages?: { data: { fonte?: string; tipo?: string } }[] }).messages?.some((m) => m.data.fonte === "funil" && m.data.tipo === "pago") ?? false)).toBe(true);
 
-    const cardEmbed = await api("pagamentos", { conta: conta("e-card"), oferta: CREDITS.slug, email: BUYER.email, nome: BUYER.nome, telefone: BUYER.telefone, quantidade: 10, embutido: true, retorno: RETORNO });
+    const cardEmbed = await api("pagamentos", { conta: conta("e-card"), oferta: CREDITS.slug, email: EMBED_EMAIL, nome: BUYER.nome, telefone: BUYER.telefone, quantidade: 10, embutido: true, retorno: RETORNO });
     expect(cardEmbed.status).toBe(201);
     await openSession(page, String(cardEmbed.json!.url));
     await page.getByText("Cartão", { exact: true }).click();
