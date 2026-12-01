@@ -582,8 +582,20 @@ Se o controle responde, os resolvedores estão bons e o erro vale como **prova n
 código, não renova a confirmação). Só se o controle também falhar é "DNS indisponível": aí a contagem das 72 h **pausa**, até
 no máximo **7 dias acumulados**; passado isso, conta normalmente. Domínio da CLI não tem prova e não é reconferido.
 
+**Isolamento das colunas do domínio.** O pedido pendente (`pending_*`) e a prova (`domain_*`) ficam em `store`, tabela global sem
+RLS (como `domain` e `slug`, que o app precisa ler para todo host): o isolamento entre lojas é por código (toda leitura e
+escrita filtra pela loja do ator, sob o lock da linha), e o papel `card` só lê `id`, `slug`, `domain` e o estado da prova,
+nunca o código do TXT.
+
+**Registro A/AAAA do domínio raiz.** A rota só confirma se TODOS os A anunciados são do servidor (o `DOMAIN_SERVER_IP` ou os A de
+`cname.PLATFORM_DOMAIN`) e se NÃO há AAAA (não existe lista autorizada de IPv6). O IP certo misturado a um A ou AAAA de outro
+servidor não confirma, em nenhuma reconferência.
+
+**/t.js no MODE=multi.** O host que não resolve uma loja (domínio do painel sem prova, desconhecido, painel) recebe 404 sem
+cache; o script de sempre (cache longo) só vai para loja sem domínio do painel e para `MODE=single`.
+
 **Migração 0045.** Domínios que o painel já tinha ativado antes dela (nenhum em produção; só bancos de desenvolvimento):
-`domain_activated_at` preenchido identifica o domínio do painel (a CLI o zera); eles ganham código novo e ficam sem prova
+`domain_activated_at` preenchido identifica o domínio do painel, exceto quando o histórico de auditoria mostra um `store.setDomain` depois dele (a CLI antiga trocava o domínio sem limpar o timestamp): essas linhas são da CLI e têm a prova limpa; eles ganham código novo e ficam sem prova
 confirmada (não roteiam) até a primeira reconferência passar, que o job faz primeiro.
 
 Um domínio raiz com ALIAS/ANAME/flattening, ou com registro A, confirma

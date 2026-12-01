@@ -8,6 +8,7 @@ export interface DnsLookup {
   resolveTxt(name: string): Promise<string[][]>;
   resolveCname(name: string): Promise<string[]>;
   resolve4(name: string): Promise<string[]>;
+  resolve6(name: string): Promise<string[]>;
 }
 
 export const DEFAULT_RESOLVERS = ["1.1.1.1", "8.8.8.8"] as const;
@@ -94,17 +95,20 @@ export async function checkDomainDns(domain: string, token: string, target: DnsT
     unavailable ||= c.errored;
     const next = c.values.map(lower)[0];
     if (next === undefined) {
-      // Fim da cadeia: o nome final (domínio raiz com A, ou ALIAS/ANAME/flattening, que o resolvedor devolve como A) tem
-      // algum A igual ao IP do servidor configurado ou aos A do alvo `cname.<PLATFORM_DOMAIN>` (resolvidos agora)?
+      // Fim da cadeia: o nome final (domínio raiz com A, ou ALIAS/ANAME/flattening, que o resolvedor devolve como A) só
+      // confirma se TODOS os A anunciados são do servidor (o IP configurado ou os A do alvo `cname.<PLATFORM_DOMAIN>`,
+      // resolvidos agora) e NÃO há AAAA (não existe lista autorizada de IPv6). Um conjunto misto (o IP certo mais um A ou
+      // AAAA de outro servidor) reparte o tráfego e deixaria o dono servir a loja de um servidor dele: não confirma.
       const a = await orEmpty(dns.resolve4(name));
-      unavailable ||= a.errored;
+      const a6 = await orEmpty(dns.resolve6(name));
+      unavailable ||= a.errored || a6.errored;
       const mine = a.values.map((ip) => ip.trim());
-      if (mine.length > 0) {
+      if (mine.length > 0 && a6.values.length === 0 && !a6.errored) {
         const want = new Set<string>(target.ip ? [target.ip] : []);
         const t = await orEmpty(dns.resolve4(wantCname));
         unavailable ||= t.errored;
         for (const ip of t.values) want.add(ip.trim());
-        route = mine.some((ip) => want.has(ip));
+        route = mine.every((ip) => want.has(ip));
       }
       break;
     }

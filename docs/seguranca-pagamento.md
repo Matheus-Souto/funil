@@ -321,5 +321,5 @@ Domínio definido pela CLI (`store-domain`, sem prova): tudo pelo próprio domí
 
 O `/t.js` é gerado por requisição: para loja com domínio do painel injeta os hosts públicos válidos (o domínio só com a prova
 confirmada, mais o host da plataforma), com cache de 5 min; um snippet antigo com o `data-checkout` do domínio para de
-decorar links do domínio quando a prova se perde. Detalhes e a checagem de prontidão do host da plataforma:
+decorar links do domínio quando a prova se perde; no `MODE=multi`, o host que não resolve uma loja (domínio do painel sem prova) recebe 404 sem cache. Detalhes e a checagem de prontidão do host da plataforma:
 `docs/instalacao.md`, seção 11.

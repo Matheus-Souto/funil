@@ -50,6 +50,10 @@ const dns: DnsLookup = {
     if (!v) throw Object.assign(new Error("n"), { code: "ENODATA" });
     return [v];
   },
+  async resolve6() {
+    if (zone.down) throw Object.assign(new Error("t"), { code: "ETIMEOUT" });
+    throw Object.assign(new Error("n"), { code: "ENODATA" });
+  },
   async resolve4(name) {
     if (zone.down) throw Object.assign(new Error("t"), { code: "ETIMEOUT" });
     const v = zone.a.get(name);
@@ -861,7 +865,11 @@ describe("migração 0045: domínios ativados pelo painel antes dela", () => {
       .set({ domain: "painel-antigo.loja.example.com", domainActivatedAt: new Date(), domainProofOkAt: new Date(), domainProofCheckedAt: new Date() })
       .where(eq(store.id, a.storeId));
     await t.ownerDb.update(store).set({ domain: "cli-antigo.loja.example.com" }).where(eq(store.id, b.storeId));
-    expect(stmts.length).toBe(2);
+    // Loja que o painel ativou e a CLI ANTIGA trocou depois (sem limpar o timestamp): o histórico mostra `store.setDomain`.
+    const d = await seedStore();
+    await t.ownerDb.update(store).set({ domain: "cli-trocou.loja.example.com", domainActivatedAt: new Date(Date.now() - 3600_000), domainToken: "x".repeat(32), domainProofOkAt: new Date(), domainProofFailedAt: new Date() }).where(eq(store.id, d.storeId));
+    await t.ownerDb.insert(auditLog).values({ storeId: d.storeId, actor: { kind: "system" }, origin: "system", action: "store.setDomain", input: { domain: "cli-trocou.loja.example.com" }, ok: true });
+    expect(stmts.length).toBe(3);
     for (const q of stmts) await t.ownerDb.execute(sql.raw(q));
     const ra = await row(a.storeId);
     expect(ra).toMatchObject({ domainByPanel: true, domainProofOkAt: null, domainProofCheckedAt: null });
@@ -870,6 +878,9 @@ describe("migração 0045: domínios ativados pelo painel antes dela", () => {
     expect(await row(b.storeId)).toMatchObject({ domainByPanel: false, domainToken: null });
     expect((await resolveStore("cli-antigo.loja.example.com", OPTS))?.id).toBe(b.storeId);
     expect(await row(c.storeId)).toMatchObject({ domain: null, domainByPanel: false, domainToken: null });
+    // Trocada pela CLI depois da ativação: NÃO vira do painel e a prova antiga é limpa; roteia como domínio da CLI.
+    expect(await row(d.storeId)).toMatchObject({ domain: "cli-trocou.loja.example.com", domainByPanel: false, domainToken: null, domainActivatedAt: null, domainProofOkAt: null, domainProofFailedAt: null });
+    expect((await resolveStore("cli-trocou.loja.example.com", OPTS))?.id).toBe(d.storeId);
     // O job pega primeiro quem nunca foi conferido e, com o TXT certo no DNS, confirma.
     zone.txt.set("_pingapay.painel-antigo.loja.example.com", [ra.domainToken!]);
     zone.cname.set("painel-antigo.loja.example.com", CFG.cnameTarget);

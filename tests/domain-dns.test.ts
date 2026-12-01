@@ -4,7 +4,7 @@ import { checkDomainDns, resolversFrom, type DnsLookup } from "@/lib/domain/dns"
 const TOKEN = "tok-abc_123";
 const TARGET = { cname: "cname.plataforma.example.com", ip: "203.0.113.10" };
 
-type Zone = { servfail?: Set<string>; txt?: Record<string, string[][]>; cname?: Record<string, string>; a?: Record<string, string[]>; fail?: "timeout" };
+type Zone = { aaaa?: Record<string, string[]>; servfail?: Set<string>; txt?: Record<string, string[][]>; cname?: Record<string, string>; a?: Record<string, string[]>; fail?: "timeout" };
 function fakeDns(z: Zone): DnsLookup & { calls: string[] } {
   const calls: string[] = [];
   const err = (code: string) => Object.assign(new Error(code), { code });
@@ -24,6 +24,14 @@ function fakeDns(z: Zone): DnsLookup & { calls: string[] } {
       const v = z.cname?.[name];
       if (!v) throw err("ENODATA");
       return [v];
+    },
+    async resolve6(name) {
+      calls.push(`AAAA ${name}`);
+      if (z.fail) throw err("ETIMEOUT");
+      if (z.servfail?.has(`6:${name}`)) throw err("ESERVFAIL");
+      const v = z.aaaa?.[name];
+      if (!v) throw err("ENODATA");
+      return v;
     },
     async resolve4(name) {
       calls.push(`A ${name}`);
@@ -54,13 +62,39 @@ describe("checkDomainDns", () => {
 
   test("domínio raiz com A igual ao IP do servidor: ok", async () => {
     const apex = "loja.example.com";
-    const r = await checkDomainDns(apex, TOKEN, TARGET, fakeDns({ txt: { [`_pingapay.${apex}`]: [[TOKEN]] }, a: { [apex]: ["198.51.100.1", "203.0.113.10"] } }));
+    const r = await checkDomainDns(apex, TOKEN, TARGET, fakeDns({ txt: { [`_pingapay.${apex}`]: [[TOKEN]] }, a: { [apex]: ["203.0.113.10"] } }));
     expect(r.ok).toBe(true);
   });
 
   test("CNAME que termina num nome cujo A é o IP do servidor: ok", async () => {
     const r = await checkDomainDns(D, TOKEN, TARGET, fakeDns({ txt: { [TXT]: [[TOKEN]] }, cname: { [D]: "lb.example.net" }, a: { "lb.example.net": ["203.0.113.10"] } }));
     expect(r.ok).toBe(true);
+  });
+
+  test("conjunto MISTO de A (o IP da plataforma + um A alheio) NÃO confirma; todos do servidor confirma", async () => {
+    const z = (a: string[]) => fakeDns({ txt: { [TXT]: [[TOKEN]] }, a: { [D]: a, [TARGET.cname]: ["203.0.113.10", "203.0.113.11"] } });
+    expect((await checkDomainDns(D, TOKEN, TARGET, z(["203.0.113.10", "198.51.100.7"]))).route).toBe(false);
+    expect((await checkDomainDns(D, TOKEN, TARGET, z(["198.51.100.7", "203.0.113.10", "203.0.113.11"]))).problems).toEqual(["route_missing"]);
+    expect((await checkDomainDns(D, TOKEN, TARGET, z(["203.0.113.10", "203.0.113.11"]))).ok).toBe(true);
+    expect((await checkDomainDns(D, TOKEN, TARGET, z(["203.0.113.10"]))).ok).toBe(true);
+  });
+
+  test("AAAA no domínio NÃO confirma (sem lista autorizada de IPv6), mesmo com o A certo; sem AAAA, confirma", async () => {
+    const withAaaa = fakeDns({ txt: { [TXT]: [[TOKEN]] }, a: { [D]: [TARGET.ip!] }, aaaa: { [D]: ["2001:db8::1"] } });
+    const r = await checkDomainDns(D, TOKEN, TARGET, withAaaa);
+    expect(r).toMatchObject({ ok: false, txt: true, route: false, problems: ["route_missing"] });
+    // Só AAAA, sem A: também não.
+    expect((await checkDomainDns(D, TOKEN, TARGET, fakeDns({ txt: { [TXT]: [[TOKEN]] }, aaaa: { [D]: ["2001:db8::1"] } }))).route).toBe(false);
+    // Misto A certo + AAAA de outro servidor, atrás de um nome intermediário (cadeia de CNAME).
+    const chain = fakeDns({ txt: { [TXT]: [[TOKEN]] }, cname: { [D]: "lb.example.net" }, a: { "lb.example.net": [TARGET.ip!] }, aaaa: { "lb.example.net": ["2001:db8::9"] } });
+    expect((await checkDomainDns(D, TOKEN, TARGET, chain)).route).toBe(false);
+    // O CNAME direto para o alvo da plataforma segue confirmando (o AAAA do alvo é da plataforma).
+    expect((await checkDomainDns(D, TOKEN, TARGET, fakeDns({ txt: { [TXT]: [[TOKEN]] }, cname: { [D]: TARGET.cname }, aaaa: { [TARGET.cname]: ["2001:db8::1"] } }))).ok).toBe(true);
+  });
+
+  test("SERVFAIL na consulta AAAA: não confirma (falha fechada)", async () => {
+    const dns = fakeDns({ txt: { [TXT]: [[TOKEN]] }, a: { [D]: [TARGET.ip!] }, servfail: new Set([`6:${D}`]) });
+    expect((await checkDomainDns(D, TOKEN, TARGET, dns)).route).toBe(false);
   });
 
   test("A com outro IP (ex.: proxy da Cloudflare ligado): rota ausente", async () => {
@@ -127,7 +161,7 @@ describe("checkDomainDns", () => {
   test("só consulta DNS (TXT, CNAME, A): nenhuma outra chamada", async () => {
     const dns = fakeDns({ txt: { [TXT]: [[TOKEN]] }, cname: { [D]: TARGET.cname } });
     await checkDomainDns(D, TOKEN, TARGET, dns);
-    expect(dns.calls.every((c) => /^(TXT|CNAME|A) /.test(c))).toBe(true);
+    expect(dns.calls.every((c) => /^(TXT|CNAME|A|AAAA) /.test(c))).toBe(true);
   });
 });
 

@@ -5,7 +5,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { Window } from "happy-dom";
-import { GET } from "@/app/t.js/route";
+import { GET, tJsResponse } from "@/app/t.js/route";
 import { store } from "@/lib/db/schema";
 import { tScript } from "@/lib/tracking/tjs";
 import { createTestDb, seedStore, type TestDb } from "./db";
@@ -114,5 +114,55 @@ describe("t.js no navegador com o snippet antigo (data-checkout = domínio)", ()
     await panel({ domainProofFailedAt: new Date() });
     const w = run((await fetchJs()).body, links, OWN);
     expect([decorated(w, 0), decorated(w, 1), decorated(w, 2)]).toEqual([false, true, false]);
+  });
+});
+
+describe("MODE=multi: o /t.js pelo Host do domínio próprio", () => {
+  const MULTI = { MODE: "multi" as const, BASE_URL: "https://app.plataforma.example.com", PLATFORM_DOMAIN: "plataforma.example.com" };
+  const ask = (host: string) => tJsResponse(host, MULTI);
+
+  test("domínio do painel com a prova válida: script com os hosts válidos, cache curto", async () => {
+    await panel();
+    const slug = (await t.ownerDb.select().from(store).where(eq(store.id, storeId)))[0]!.slug;
+    const res = await ask(OWN);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("public, max-age=300");
+    expect(hostsIn(await res.text())).toEqual([OWN, `${slug}.plataforma.example.com`]);
+  });
+
+  test("domínio do painel que PERDEU a prova (falhando, suspenso, velho, nunca confirmado): 404 sem cache, sem script, sem CORS de cache longo", async () => {
+    for (const set of [{ domainProofFailedAt: new Date() }, { domainSuspendedAt: new Date() }, { domainProofOkAt: new Date(Date.now() - 19 * HOUR) }, { domainProofOkAt: null }]) {
+      await panel({ domainProofFailedAt: null, domainSuspendedAt: null, domainProofOkAt: new Date(), ...set });
+      const res = await ask(OWN);
+      expect([JSON.stringify(set), res.status]).toEqual([JSON.stringify(set), 404]);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(await res.text()).toBe("");
+    }
+  });
+
+  test("host desconhecido ou do painel (não resolve loja): 404 sem cache; o host da plataforma da loja segue servindo, com os hosts válidos", async () => {
+    await panel({ domainProofFailedAt: new Date() });
+    const slug = (await t.ownerDb.select().from(store).where(eq(store.id, storeId)))[0]!.slug;
+    for (const h of ["desconhecido.example.org", "app.plataforma.example.com"]) {
+      const r = await ask(h);
+      expect([h, r.status, r.headers.get("cache-control")]).toEqual([h, 404, "no-store"]);
+    }
+    const ok = await ask(`${slug}.plataforma.example.com`);
+    expect(ok.status).toBe(200);
+    expect(hostsIn(await ok.text())).toEqual([`${slug}.plataforma.example.com`]);
+  });
+
+  test("loja da CLI (ex.: Kids) no multi: o script de sempre, cache longo, mesmo sem prova", async () => {
+    await t.ownerDb.update(store).set({ domain: OWN, domainByPanel: false }).where(eq(store.id, storeId));
+    const res = await ask(OWN);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("public, max-age=86400, stale-while-revalidate=604800");
+    expect(await res.text()).toBe(tScript());
+  });
+
+  test("MODE=single: host qualquer recebe o script de sempre (fallback só no single)", async () => {
+    const res = await tJsResponse("qualquer.example.org", { MODE: "single", BASE_URL: "http://localhost:3000", PLATFORM_DOMAIN: undefined });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(tScript());
   });
 });
