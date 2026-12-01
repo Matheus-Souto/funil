@@ -2,6 +2,7 @@ import { headers } from "next/headers";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getOrderPublic, type OrderPublic } from "@/lib/checkout";
+import { getStoreAddr } from "@/lib/stores";
 import { brl, dateTimeSP, splitUniqueAmount, validUntilSP } from "@/lib/format";
 import { getStoreBrandColor, resolveStore } from "@/lib/stores";
 import s from "../../(design)/buyer.module.css";
@@ -11,6 +12,7 @@ import { APP_ACCESS_TEXT } from "../../c/[slug]/texts";
 import { regeneratePixAction } from "./actions";
 import { PurchasePixel } from "./pixel";
 import { CopyPixButton, OrderLive } from "./status";
+import { PageOrder, novaTentativaHref, novaTentativaOrigemDe } from "./nova-tentativa";
 import { pendingView } from "./view";
 
 export const dynamic = "force-dynamic";
@@ -28,8 +30,12 @@ export default async function OrderPage({
   const pixNotice = (await searchParams).pix;
   const store = await resolveStore((await headers()).get("host") ?? "");
   if (!store) notFound();
-  const order = await getOrderPublic(store.id, publicId);
-  if (!order) notFound();
+  const found = await getOrderPublic(store.id, publicId);
+  if (!found) notFound();
+  // Com domínio ativado pelo painel, os links que levam a sessão do app (`?s=`) saem pelo host da plataforma, nunca pelo
+  // domínio da loja (que pode mudar de dono): ver `novaTentativaOrigemDe`.
+  const addr = await getStoreAddr(store.id);
+  const order: PageOrder = { ...found, novaTentativaOrigem: addr ? novaTentativaOrigemDe(addr) : null };
   const brandColor = await getStoreBrandColor(store.id);
 
   return (
@@ -40,7 +46,7 @@ export default async function OrderPage({
   );
 }
 
-function OrderBody({ order, storeName, publicId, pixNotice }: { order: OrderPublic; storeName: string; publicId: string; pixNotice?: string }) {
+function OrderBody({ order, storeName, publicId, pixNotice }: { order: PageOrder; storeName: string; publicId: string; pixNotice?: string }) {
   switch (order.status) {
     case "pending":
       // Sessão do app encerrada antes de qualquer meio de pagamento (regra e exceção do cartão em `pendingView`).
@@ -94,7 +100,7 @@ function CodeBox({ code }: { code: string }) {
   );
 }
 
-function ManualPix({ order, storeName }: { order: OrderPublic; storeName: string }) {
+function ManualPix({ order, storeName }: { order: PageOrder; storeName: string }) {
   const amount = order.manualAmountCents ?? order.totalCents;
   const [same, diff] = splitUniqueAmount(order.totalCents, amount);
   const extra = amount - order.totalCents;
@@ -176,7 +182,7 @@ function ManualPix({ order, storeName }: { order: OrderPublic; storeName: string
   );
 }
 
-function AsaasPix({ order, storeName, publicId, pixNotice }: { order: OrderPublic; storeName: string; publicId: string; pixNotice?: string }) {
+function AsaasPix({ order, storeName, publicId, pixNotice }: { order: PageOrder; storeName: string; publicId: string; pixNotice?: string }) {
   const pix = order.pix;
   const app = order.offer.delivery === "app";
   return (
@@ -253,11 +259,11 @@ function AsaasPix({ order, storeName, publicId, pixNotice }: { order: OrderPubli
       </p>
       <p className={s.foot}>
         Pedido #{order.code}
-        {order.offer.methods.includes("card") && retryHref(order, true) ? (
+        {order.offer.methods.includes("card") && novaTentativaHref(order, true) ? (
           <>
             {" · "}
             {/* Pelo app, o cartão abre na mesma sessão (só enquanto ela serve; o checkout de app não abre sem ela). */}
-            <Link href={retryHref(order, true)!}>Pagar com cartão</Link>
+            <Link href={novaTentativaHref(order, true)!}>Pagar com cartão</Link>
           </>
         ) : null}
       </p>
@@ -265,7 +271,7 @@ function AsaasPix({ order, storeName, publicId, pixNotice }: { order: OrderPubli
   );
 }
 
-function CardPending({ order }: { order: OrderPublic }) {
+function CardPending({ order }: { order: PageOrder }) {
   return (
     <main className={s.main}>
       <div className={s.banner} role="status" aria-live="polite">
@@ -286,7 +292,7 @@ function CardPending({ order }: { order: OrderPublic }) {
   );
 }
 
-function ThankYou({ order, storeName, publicId }: { order: OrderPublic; storeName: string; publicId: string }) {
+function ThankYou({ order, storeName, publicId }: { order: PageOrder; storeName: string; publicId: string }) {
   const paidWith = order.method === "card_asaas" ? "cartão" : "Pix";
   return (
     <main className={`${s.main} ${s.mainCenter}`}>
@@ -367,23 +373,8 @@ function ThankYou({ order, storeName, publicId }: { order: OrderPublic; storeNam
   );
 }
 
-/**
- * Link de nova tentativa no checkout. Pedido de app: só com a sessão ainda utilizável (`?s=`); senão `null`, e a página
- * orienta reabrir o pagamento pelo app. Pedido de download: o checkout da oferta, como antes.
- */
-function retryHref(order: OrderPublic, card = false): string | null {
-  const q = new URLSearchParams();
-  if (order.offer.delivery === "app") {
-    if (!order.app?.sessionId) return null;
-    q.set("s", order.app.sessionId);
-  }
-  if (card) q.set("metodo", "cartao");
-  const qs = q.toString();
-  return `/c/${order.offer.slug}${qs ? `?${qs}` : ""}`;
-}
-
 /** Pedido de app sem sessão utilizável: nova tentativa só pelo app (com o botão de volta quando o app mandou o retorno). */
-function BackToApp({ order }: { order: OrderPublic }) {
+function BackToApp({ order }: { order: PageOrder }) {
   return (
     <>
       <p className={`${s.p0} ${s.muted}`}>Para pagar de novo, abra o pagamento outra vez pelo app.</p>
@@ -397,7 +388,7 @@ function BackToApp({ order }: { order: OrderPublic }) {
 }
 
 /** Pedido de app pendente com a sessão encerrada: só o desfecho e "Voltar ao app" (sem QR, código nem botões de pagar). */
-function AppSessionClosed({ order, closed }: { order: OrderPublic; closed: "paid" | "expired" }) {
+function AppSessionClosed({ order, closed }: { order: PageOrder; closed: "paid" | "expired" }) {
   const paid = closed === "paid";
   return (
     <main className={`${s.main} ${s.mainCenter}`}>
@@ -428,9 +419,9 @@ function AppSessionClosed({ order, closed }: { order: OrderPublic; closed: "paid
   );
 }
 
-function Expired({ order }: { order: OrderPublic }) {
-  const pixAgain = retryHref(order);
-  const cardAgain = order.offer.methods.includes("card") ? retryHref(order, true) : null;
+function Expired({ order }: { order: PageOrder }) {
+  const pixAgain = novaTentativaHref(order);
+  const cardAgain = order.offer.methods.includes("card") ? novaTentativaHref(order, true) : null;
   return (
     <main className={`${s.main} ${s.mainCenter}`}>
       <div className={s.hero}>
@@ -474,7 +465,7 @@ function Expired({ order }: { order: OrderPublic }) {
   );
 }
 
-function Closed({ order }: { order: OrderPublic }) {
+function Closed({ order }: { order: PageOrder }) {
   const text: Record<string, { title: string; body: string }> = {
     declined: { title: "Pagamento não aprovado", body: "Nenhum valor foi cobrado. Você pode tentar de novo." },
     refunded: { title: "Pedido reembolsado", body: "O valor deste pedido foi devolvido." },
@@ -492,8 +483,8 @@ function Closed({ order }: { order: OrderPublic }) {
       </div>
       {order.status === "declined" ? (
         <section className={`${s.card} ${s.actions}`}>
-          {retryHref(order) ? (
-            <Link className={`${s.btn} ${s.btnLg} ${s.btnFull}`} href={retryHref(order)!}>
+          {novaTentativaHref(order) ? (
+            <Link className={`${s.btn} ${s.btnLg} ${s.btnFull}`} href={novaTentativaHref(order)!}>
               Tentar de novo
             </Link>
           ) : (

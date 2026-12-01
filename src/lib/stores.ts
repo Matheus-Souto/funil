@@ -5,7 +5,7 @@ import { hashPassword } from "@/lib/auth/password";
 import { randomToken, timingSafeEqualStr } from "@/lib/crypto";
 import { db, ownerDb } from "@/lib/db/client";
 import { auditLog, membership, store, users } from "@/lib/db/schema";
-import { PROOF_VALID_MS, ownDomainInUse } from "@/lib/delivery/links";
+import { PROOF_VALID_MS, ownDomainInUse, storeAddrCols, type StoreAddr } from "@/lib/delivery/links";
 import { env, isLoopbackUrl } from "@/lib/env";
 import { log } from "@/lib/log";
 import { isPanelHost, normalizeHost } from "@/lib/hosts";
@@ -307,6 +307,12 @@ export async function setStoreDomain(
     }
     throw e;
   }
+}
+
+/** Endereço da loja (slug, domínio próprio e estado da prova): para montar URLs. A tabela `store` não tem RLS. */
+export async function getStoreAddr(storeId: string): Promise<StoreAddr | null> {
+  const [row] = await db.select(storeAddrCols).from(store).where(eq(store.id, storeId)).limit(1);
+  return row ?? null;
 }
 
 /** Cor da marca da loja no checkout (`null` = padrão). A tabela `store` não tem RLS. */

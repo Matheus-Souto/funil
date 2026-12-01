@@ -313,7 +313,7 @@ Loja com domínio ativado pelo painel (`domain_by_panel`), em `MODE=multi`:
 
 | O que | Host | Por quê |
 | --- | --- | --- |
-| `/d/<token>` (download), `/sair/<token>` (descadastro), convite, `/c/<oferta>?s=<sessão>` (a `url` de `/pagamentos`), `t.js` do snippet | **sempre** `<slug>.PLATFORM_DOMAIN` | carrega segredo bearer (inclusive parâmetro-segredo no query) ou código executável: um domínio que expirou ou mudou de dono nunca pode recebê-los |
+| `/d/<token>` (download), `/sair/<token>` (descadastro), convite, `/c/<oferta>?s=<sessão>` (a `url` de `/pagamentos` e os links "Pagar com cartão"/"Tentar de novo" da página do pedido `/o`, mesmo aberta no domínio da loja), `t.js` do snippet | **sempre** `<slug>.PLATFORM_DOMAIN` | carrega segredo bearer (inclusive parâmetro-segredo no query) ou código executável: um domínio que expirou ou mudou de dono nunca pode recebê-los |
 | `/c/<oferta>` (checkout, sem `?s=`), `/o/<publicId>` (pedido), origem do cartão (`frame-ancestors`) | o domínio, só com a prova confirmada há até 18 h (sem falha nem suspensão); senão `<slug>.PLATFORM_DOMAIN` | páginas públicas, sem segredo; precisam da prova para o domínio ser confiável |
 | roteamento do host próprio e certificado (`ask` do Caddy) | só com a mesma prova; suspenso = 404 | |
 

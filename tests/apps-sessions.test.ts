@@ -7,6 +7,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { NextRequest } from "next/server";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
+import { novaTentativaHref, novaTentativaOrigemDe } from "@/app/o/[publicId]/nova-tentativa";
+import { getStoreAddr } from "@/lib/stores";
 import { ActionError, runAction, type Actor } from "@/lib/actions/core";
 import {
   APP_OFFER_NOT_FOUND_MESSAGE,
@@ -240,6 +242,43 @@ describe("apps.createPayment", () => {
       runAction(createPayment, { storeId: s.storeId, actor: { kind: "token", tokenId: randomUUID(), role: "owner" }, origin: "mcp" }, payment()),
     ).rejects.toMatchObject({ code: "forbidden" });
     expect(MCP_EXCLUDED["apps.createPayment"]).toBeDefined();
+  });
+});
+
+describe("página do pedido (/o): o link que leva a sessão (?s=) com domínio do painel", () => {
+  const MULTI = { MODE: "multi" as const, BASE_URL: "https://app.plataforma.example.com", PLATFORM_DOMAIN: "plataforma.example.com" };
+  test("aberta no domínio da loja ou na plataforma, novaTentativaHref de app leva o ?s= SEMPRE ao host da plataforma; domínio da CLI e pedido de download inalterados", async () => {
+    const s = await seedAppStore();
+    const id = sessionIdOf((await runAction(createPayment, api(s.storeId), payment({ conta: "pagina-pedido" }))).url);
+    await runAction(checkoutStart, pub(s.storeId), sessionStart("start-anual", id));
+    const [o] = await t.ownerDb.select().from(orders).where(eq(orders.storeId, s.storeId));
+    const order = (await getOrderPublic(s.storeId, o!.publicId))!;
+    expect(order.app?.sessionId).toBe(id);
+    const slug = (await t.ownerDb.select().from(store).where(eq(store.id, s.storeId)))[0]!.slug;
+    const PLATFORM = `https://${slug}.plataforma.example.com`;
+
+    // Domínio ativado pelo painel (prova perfeita): o `/o` aberto em `s.domain` NÃO emite o ?s= nesse domínio.
+    await t.ownerDb.update(store).set({ domainByPanel: true, domainProofOkAt: new Date() }).where(eq(store.id, s.storeId));
+    const addr = (await getStoreAddr(s.storeId))!;
+    const origin = novaTentativaOrigemDe(addr, MULTI);
+    expect(origin).toBe(PLATFORM);
+    const page = { ...order, novaTentativaOrigem: origin };
+    expect(novaTentativaHref(page)).toBe(`${PLATFORM}/c/${order.offer.slug}?s=${id}`);
+    expect(novaTentativaHref(page, true)).toBe(`${PLATFORM}/c/${order.offer.slug}?s=${id}&metodo=cartao`);
+    expect(novaTentativaHref(page)).not.toContain(s.domain);
+    // Em qualquer estado da prova o resultado é o mesmo (nunca o domínio).
+    await t.ownerDb.update(store).set({ domainProofOkAt: null, domainSuspendedAt: new Date() }).where(eq(store.id, s.storeId));
+    expect(novaTentativaOrigemDe((await getStoreAddr(s.storeId))!, MULTI)).toBe(PLATFORM);
+
+    // Domínio da CLI (sem domain_by_panel): inalterado, link relativo ao host da página.
+    await t.ownerDb.update(store).set({ domainByPanel: false, domainProofOkAt: null, domainSuspendedAt: null }).where(eq(store.id, s.storeId));
+    const cliOrigin = novaTentativaOrigemDe((await getStoreAddr(s.storeId))!, MULTI);
+    expect(cliOrigin).toBeNull();
+    expect(novaTentativaHref({ ...order, novaTentativaOrigem: cliOrigin })).toBe(`/c/${order.offer.slug}?s=${id}`);
+
+    // Sessão encerrada: sem link; pedido de download: relativo e sem segredo, mesmo com origem definida.
+    expect(novaTentativaHref({ ...order, app: { ...order.app!, sessionId: null }, novaTentativaOrigem: PLATFORM })).toBeNull();
+    expect(novaTentativaHref({ ...order, offer: { ...order.offer, delivery: "download" }, app: undefined, novaTentativaOrigem: PLATFORM })).toBe(`/c/${order.offer.slug}`);
   });
 });
 
