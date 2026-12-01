@@ -15,6 +15,7 @@ import { PENDING_TTL_MS, PROOF_PAUSE_CAP_S, PROOF_RECHECK_MS, applyDnsCheck, app
 import type { DnsLookup } from "@/lib/domain/dns";
 import { RECHECK_BATCH, recheckDomains } from "@/lib/domain/job";
 import { log } from "@/lib/log";
+import { setReadinessFetchForTests } from "@/lib/domain/readiness";
 import { getStoreSettings } from "@/lib/store-settings";
 import { readFileSync } from "node:fs";
 import { withStore } from "@/lib/db/client";
@@ -61,10 +62,13 @@ beforeAll(async () => {
   t = await createTestDb();
   setDomainConfigForTests(CFG);
   setDnsForTests(dns);
+  // Nenhum teste fala com a rede: o host da plataforma da loja responde, salvo o teste que troca isto.
+  setReadinessFetchForTests(async () => new Response("{}", { status: 200 }));
 });
 afterAll(async () => {
   setDomainConfigForTests(undefined);
   setDnsForTests(null);
+  setReadinessFetchForTests(null);
   await t.drop();
 });
 beforeEach(async () => {
@@ -871,5 +875,77 @@ describe("migração 0045: domínios ativados pelo painel antes dela", () => {
     zone.cname.set("painel-antigo.loja.example.com", CFG.cnameTarget);
     expect((await recheckDomains(dns)).checked).toBe(1);
     expect((await resolveStore("painel-antigo.loja.example.com", OPTS))?.id).toBe(a.storeId);
+  });
+});
+
+describe("prontidão do host da plataforma da loja (links com segredo)", () => {
+  const warns = () => {
+    const calls: unknown[][] = [];
+    const orig = log.warn;
+    log.warn = ((...a: unknown[]) => void calls.push(a)) as typeof log.warn;
+    return { calls, restore: () => void (log.warn = orig) };
+  };
+  const OK = async () => new Response("{}", { status: 200 });
+  afterAll(() => setReadinessFetchForTests(OK));
+
+  test("a checagem pede SÓ o /api/health do host da plataforma da loja (nunca o domínio da pessoa), com timeout e sem seguir redirecionamento", async () => {
+    const seen: { url: string; init: RequestInit | undefined }[] = [];
+    setReadinessFetchForTests(async (u, init) => {
+      seen.push({ url: String(u), init });
+      return new Response("{}", { status: 200 });
+    });
+    const { storeId } = await seedStore();
+    await activate(storeId, "pronto.loja.example.com");
+    const slug = (await row(storeId)).slug;
+    expect(seen.map((x) => x.url)).toEqual([`https://${slug}.${CFG.platformDomain}/api/health`]);
+    expect(seen[0]!.init?.redirect).toBe("manual");
+    expect(seen[0]!.init?.signal).toBeInstanceOf(AbortSignal);
+    expect(seen.some((x) => x.url.includes("pronto.loja.example.com"))).toBe(false);
+    expect((await row(storeId)).domainSlugHostFailedAt).toBeNull();
+    setReadinessFetchForTests(OK);
+  });
+
+  test("host não atendido na ativação: grava o estado, o card avisa, loga domain.slug_host_unreachable uma vez e NÃO bloqueia a ativação", async () => {
+    setReadinessFetchForTests(async () => {
+      throw new Error("ECONNREFUSED");
+    });
+    const w = warns();
+    try {
+      const { storeId } = await seedStore();
+      await request(storeId, "fora.loja.example.com");
+      publish("fora.loja.example.com", await token(storeId));
+      const r = await runAction(verifyStoreDomain, owner(storeId), {});
+      expect(r.outcome.state).toBe("active"); // ativou mesmo assim
+      expect((await row(storeId)).domain).toBe("fora.loja.example.com");
+      const s = await row(storeId);
+      expect(s.domainSlugHostFailedAt).toBeInstanceOf(Date);
+      const v = await runAction(getDomain, owner(storeId), {});
+      expect(v.enabled && v.active?.slugHostUnreachable).toBe(true);
+      expect(w.calls.filter((c) => c[0] === "domain.slug_host_unreachable")).toHaveLength(1);
+      expect(w.calls.find((c) => c[0] === "domain.slug_host_unreachable")?.[1]).toMatchObject({ storeId, host: `${s.slug}.${CFG.platformDomain}` });
+      // Reconferência (job) com o host ainda fora: continua marcado, sem repetir o log.
+      await t.ownerDb.update(store).set({ domainProofCheckedAt: new Date(Date.now() - 7 * HOUR) }).where(eq(store.id, storeId));
+      await recheckDomains(dns);
+      expect(w.calls.filter((c) => c[0] === "domain.slug_host_unreachable")).toHaveLength(1);
+      expect((await row(storeId)).domainSlugHostFailedAt!.getTime()).toBe(s.domainSlugHostFailedAt!.getTime());
+      // O operador liga o host: a próxima reconferência limpa o aviso.
+      setReadinessFetchForTests(OK);
+      await t.ownerDb.update(store).set({ domainProofCheckedAt: new Date(Date.now() - 7 * HOUR) }).where(eq(store.id, storeId));
+      await recheckDomains(dns);
+      expect((await row(storeId)).domainSlugHostFailedAt).toBeNull();
+    } finally {
+      w.restore();
+      setReadinessFetchForTests(OK);
+    }
+  });
+
+  test("resposta que não é 200 (404, 502) também é 'não atendido'; ativação pelo job checa também", async () => {
+    setReadinessFetchForTests(async () => new Response("nope", { status: 404 }));
+    const { storeId } = await seedStore();
+    await request(storeId, "job.loja.example.com");
+    publish("job.loja.example.com", await token(storeId));
+    expect((await recheckDomains(dns)).activated).toBe(1);
+    expect((await row(storeId)).domainSlugHostFailedAt).toBeInstanceOf(Date);
+    setReadinessFetchForTests(OK);
   });
 });

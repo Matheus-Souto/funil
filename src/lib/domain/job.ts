@@ -10,6 +10,7 @@ import { store } from "@/lib/db/schema";
 import type { JobHandler } from "@/lib/jobs";
 import { log } from "@/lib/log";
 import { dnsFor } from "./actions";
+import { recordSlugHostCheck } from "./readiness";
 import { PROOF_RECHECK_MS, applyDnsCheck, applyProofCheck, currentDomainConfig, dnsCheckPending } from "./core";
 import type { DnsLookup } from "./dns";
 
@@ -36,7 +37,7 @@ export async function recheckDomains(dns?: DnsLookup, now: Date = new Date(), si
   let failed = 0;
 
   const pendings = await db
-    .select({ id: store.id, domain: store.pendingDomain, token: store.pendingDomainToken })
+    .select({ id: store.id, slug: store.slug, domain: store.pendingDomain, token: store.pendingDomainToken })
     .from(store)
     .where(
       and(
@@ -55,7 +56,10 @@ export async function recheckDomains(dns?: DnsLookup, now: Date = new Date(), si
       const result = await dnsCheckPending(pending, cfg, resolver);
       const outcome = await withStore(r.id, (tx) => applyDnsCheck(tx, r.id, pending, result, { actor: { kind: "system" }, origin: "system" }, now));
       out.checked++;
-      if (outcome.state === "active") out.activated++;
+      if (outcome.state === "active") {
+        out.activated++;
+        await recordSlugHostCheck(r.id, r.slug, cfg.platformDomain);
+      }
       log.info("domínio próprio conferido", { storeId: r.id, state: outcome.state });
     } catch (e) {
       // Pedido trocado/removido durante a conferência: o próximo ciclo pega o novo.
@@ -67,7 +71,7 @@ export async function recheckDomains(dns?: DnsLookup, now: Date = new Date(), si
 
   // Domínios ativos com prova (ativados pelo painel): reconferência a cada 6 h, inclusive os suspensos (para reativar).
   const actives = await db
-    .select({ id: store.id, domain: store.domain, token: store.domainToken })
+    .select({ id: store.id, slug: store.slug, domain: store.domain, token: store.domainToken })
     .from(store)
     .where(
       and(
@@ -88,6 +92,8 @@ export async function recheckDomains(dns?: DnsLookup, now: Date = new Date(), si
       out.checked++;
       if (outcome.state === "suspended") out.suspended++;
       if (outcome.state === "reactivated") out.reactivated++;
+      // Domínio em uso (prova confirmada): mantém a checagem de prontidão do host da plataforma em dia (a cada 6 h).
+      if (outcome.state === "ok" || outcome.state === "reactivated") await recordSlugHostCheck(r.id, r.slug, cfg.platformDomain);
       if (outcome.state !== "ok") log.info("prova do domínio próprio reconferida", { storeId: r.id, state: outcome.state });
     } catch (e) {
       if (e instanceof ActionError && e.code === "conflict") continue;

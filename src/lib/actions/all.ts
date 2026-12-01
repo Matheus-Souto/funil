@@ -36,3 +36,4 @@ import "@/lib/team/accept";
 import "@/lib/team/invites";
 import "@/lib/team/members";
 import "@/lib/tracking/meta";
+import "@/lib/tracking/script-hosts";

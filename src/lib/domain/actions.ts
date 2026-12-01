@@ -9,6 +9,7 @@ import { store } from "@/lib/db/schema";
 import { checkRateLimit } from "@/lib/payments/ratelimit";
 import { applyDnsCheck, applyProofCheck, currentDomainConfig, dnsCheckPending, getDomainView, removeDomain, requestDomain, type CheckOutcome, type DomainConfig, type DomainView, type ProofOutcome } from "./core";
 import { createResolver, type DnsLookup, type DnsResult } from "./dns";
+import { recordSlugHostCheck } from "./readiness";
 
 /** Pedidos de domínio e conferências manuais por loja e por hora. */
 export const REQUESTS_PER_HOUR = 10;
@@ -112,6 +113,14 @@ export const verifyStoreDomain = defineAction({
     }
     const outcome = await applyDnsCheck(ctx.tx, ctx.storeId, prepared.checked, prepared.result, who);
     return { outcome, proof: null, view: await getDomainView(ctx.tx, ctx.storeId, cfg) };
+  },
+  // Depois do commit (rede fora da transação): ativou ou reativou → o host da plataforma da loja, que serve os links com
+  // segredo, está atendido? Só o host da PLATAFORMA; falha vira aviso no card e log de operador, sem desfazer a ativação.
+  async afterCommit(call, _input, output) {
+    const cfg = currentDomainConfig();
+    if (!cfg || !(output.outcome.state === "active" || output.proof?.state === "reactivated")) return;
+    const [s] = await db.select({ slug: store.slug }).from(store).where(eq(store.id, call.storeId)).limit(1);
+    if (s) await recordSlugHostCheck(call.storeId, s.slug, cfg.platformDomain);
   },
 });
 

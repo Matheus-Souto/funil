@@ -243,26 +243,32 @@ describe("apps.createPayment", () => {
   });
 });
 
-describe("POST /api/integracao/v1/pagamentos: domínio ativado pelo painel", () => {
-  test("a url (página pública) usa o domínio só com a prova confirmada há até 18 h; senão, o host da plataforma; domínio da CLI inalterado", async () => {
+describe("POST /api/integracao/v1/pagamentos: o ?s= (segredo) nunca sai por domínio ativado pelo painel", () => {
+  test("domínio do painel: a url com ?s= sai SEMPRE pelo host da plataforma, em qualquer estado da prova; domínio da CLI inalterado", async () => {
     const s = await seedAppStore();
     const { token, hash, last4 } = mintMcpToken(s.storeId);
     await t.ownerDb.insert(mcpToken).values({ storeId: s.storeId, name: "App", role: "integration", tokenHash: hash, last4 });
     const call = (body: unknown) =>
       POST(new Request("http://localhost:3000/api/integracao/v1/pagamentos", { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) }));
-    const url = async (conta: string) => ((await (await call(payment({ conta }))).json()) as { url: string }).url;
-    // Domínio da CLI (sem prova): como sempre.
+    const url = async (conta: string, extra: Record<string, unknown> = {}) => ((await (await call(payment({ conta, ...extra }))).json()) as { url: string }).url;
+    // Domínio da CLI (sem prova): como sempre, pelo próprio domínio.
     expect(await url("conta-cli")).toStartWith(`https://${s.domain}/c/start-anual?s=`);
-    // Ativado pelo painel, prova OK: usa o domínio.
+    // Ativado pelo painel, com a prova perfeita: o `s` é segredo, então a plataforma (o domínio só serve páginas sem segredo).
     await t.ownerDb.update(store).set({ domainByPanel: true, domainProofOkAt: new Date() }).where(eq(store.id, s.storeId));
-    expect(await url("conta-ok")).toStartWith(`https://${s.domain}/c/start-anual?s=`);
-    // Prova velha, falhando ou suspenso: host da plataforma.
-    await t.ownerDb.update(store).set({ domainProofOkAt: new Date(Date.now() - 19 * 3600_000) }).where(eq(store.id, s.storeId));
-    expect(await url("conta-velha")).toStartWith("http://localhost:3000/c/start-anual?s=");
-    await t.ownerDb.update(store).set({ domainProofOkAt: new Date(), domainProofFailedAt: new Date() }).where(eq(store.id, s.storeId));
-    expect(await url("conta-falhando")).toStartWith("http://localhost:3000/c/start-anual?s=");
-    await t.ownerDb.update(store).set({ domainSuspendedAt: new Date() }).where(eq(store.id, s.storeId));
-    expect(await url("conta-suspensa")).toStartWith("http://localhost:3000/c/start-anual?s=");
+    expect(await url("conta-ok")).toStartWith("http://localhost:3000/c/start-anual?s=");
+    expect(await url("conta-ok")).not.toContain(s.domain);
+    for (const set of [{ domainProofOkAt: new Date(Date.now() - 19 * 3600_000) }, { domainProofOkAt: new Date(), domainProofFailedAt: new Date() }, { domainSuspendedAt: new Date() }]) {
+      await t.ownerDb.update(store).set(set).where(eq(store.id, s.storeId));
+      expect(await url(`conta-${JSON.stringify(Object.keys(set))}`)).toStartWith("http://localhost:3000/c/start-anual?s=");
+    }
+  });
+
+  test("retorno: aceita o domínio da loja e o host da plataforma", async () => {
+    const s = await seedAppStore();
+    await t.ownerDb.update(store).set({ domainByPanel: true, domainProofOkAt: new Date() }).where(eq(store.id, s.storeId));
+    const r = (retorno: string) => runAction(createPayment, api(s.storeId), payment({ conta: `ret-${retorno.length}`, retorno }));
+    await r(`https://${s.domain}/voltar`);
+    await r("https://localhost:3000/voltar");
   });
 });
 

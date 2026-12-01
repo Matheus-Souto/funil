@@ -111,6 +111,12 @@ export function DomainCard({ view, checkoutHost, slug }: { view: View; checkoutH
             sozinhos a cada poucas horas. Se não voltar, confira os registros de DNS e clique em Verificar agora.
           </Notice>
         ) : null}
+        {active?.slugHostUnreachable ? (
+          <Notice tone="warning">
+            Os links de entrega e de descadastro usam o endereço da plataforma ({platformAddress}), que ainda não está atendido. Fale com o suporte da plataforma para
+            ligá-lo: enquanto isso, esses links não abrem.
+          </Notice>
+        ) : null}
         {active?.issuing ? (
           <Notice tone="info">
             O certificado HTTPS é emitido no primeiro acesso, em alguns segundos. Abra{" "}

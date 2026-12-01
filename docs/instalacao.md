@@ -470,6 +470,15 @@ continua valendo até o novo verificar. Remover o ativo faz o checkout deixar de
 por e-mail também). Pedir, ativar e remover ficam no histórico de auditoria (`store.requestDomain`, `store.domainActivated`,
 `store.domainRemoved`; o código do TXT nunca é gravado).
 
+**Antes de ligar (passo do operador, nesta ordem):**
+
+1. Migre o `deploy/Caddyfile.local` da produção para o modo sob demanda (passo 2 abaixo) e recrie o Caddy: o `ask` passa a
+   autorizar também o `<slug>.PLATFORM_DOMAIN` de toda loja que existe, que é o host de `/d`, `/sair`, `/t.js` e dos links
+   com `?s=` (na lista fixa antiga, cada slug novo ficaria sem certificado).
+2. Crie o registro `cname.PLATFORM_DOMAIN` (passo 1 abaixo).
+3. Confira que um slug qualquer responde em HTTPS:
+   `curl -s -o /dev/null -w '%{http_code}\n' https://<slug de uma loja>.PLATFORM_DOMAIN/api/health` deve dar `200`.
+
 **Ligar na sua instalação (uma vez):**
 
 1. **DNS da plataforma:** crie `cname.PLATFORM_DOMAIN` (ex.: `cname.pingapay.com.br`) como registro **A** para o IP do
@@ -530,9 +539,24 @@ por e-mail também). Pedir, ativar e remover ficam no histórico de auditoria (`
 
 **Quem recebe o quê (domínio ativado pelo painel).** Tudo o que carrega segredo ou código executável sai SEMPRE pelo host da
 plataforma (`<slug>.PLATFORM_DOMAIN`), nunca pelo domínio da loja: link de download `/d/<token>`, descadastro `/sair/<token>`,
-convites e o `t.js` do snippet da página de vendas (o `data-checkout` do snippet segue o endereço público). Só as páginas
-públicas (checkout `/c/...`, página do pedido `/o/<publicId>` e a `url` de `/pagamentos`) usam o domínio, e só enquanto a
-prova estiver CONFIRMADA. Assim, um domínio que expire ou mude de dono nunca recebe um token nem serve script à página de
+convites, a `url` de `/pagamentos` (leva `?s=<sessão>`, que dá nome e e-mail do comprador: qualquer URL com parâmetro-segredo
+no query) e o `t.js` do snippet da página de vendas. Só as páginas públicas sem segredo (checkout `/c/<oferta>`, página do
+pedido `/o/<publicId>`) usam o domínio, e só enquanto a prova estiver CONFIRMADA.
+
+**`t.js` acompanha a prova.** O snippet novo carrega o script do host da plataforma. O `/t.js` é gerado a cada resposta: para
+loja com domínio do painel, injeta os hosts públicos VÁLIDOS (o domínio só com a prova confirmada, mais o host da
+plataforma) e o script só decora links desses hosts, com cache de 5 min (`Vary: Host`; CORS e CORP como sempre). Assim um
+snippet já colado, mesmo com o `data-checkout` antigo apontando para o domínio, para de decorar links do domínio quando a
+prova se perde e volta quando ela volta. O `data-checkout` antigo segue funcionando enquanto o host bate. Loja sem domínio do
+painel (domínio da CLI, `MODE=single`) recebe o script de sempre, com cache de 24 h. (Um script em cache de uma loja que
+acabou de ativar um domínio só passa a decorar o domínio novo quando o cache expirar.)
+
+**Checagem de prontidão do host da plataforma.** Ao ativar ou reativar um domínio pelo painel, e a cada reconferência de 6 h, o
+app faz uma requisição HTTPS ao PRÓPRIO host da plataforma da loja (`https://<slug>.PLATFORM_DOMAIN/api/health`, 4 s,
+sem seguir redirecionamento; nunca ao domínio da pessoa). Se não responder 200, o card mostra "os links de entrega usam o
+endereço da plataforma, que ainda não está atendido; fale com o suporte" e o app registra o log de operador
+`domain.slug_host_unreachable` (uma vez por episódio). A ativação não é bloqueada; o aviso some quando o host passa a
+responder. Assim, um domínio que expire ou mude de dono nunca recebe um token nem serve script à página de
 vendas. Domínio definido pela CLI (`store-domain`, sem prova; é o caso do `checkout.moradah.com.br`) **não muda**: continua
 em tudo como sempre. Nenhuma loja tem domínio ativado pelo painel em produção ainda, então não há link antigo nem snippet
 colado a migrar. Por isso **cada `<slug>.PLATFORM_DOMAIN` precisa estar atendido pelo Caddy** (o curinga do

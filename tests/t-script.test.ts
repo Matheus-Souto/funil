@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { Window } from "happy-dom";
+import { tScript } from "@/lib/tracking/tjs";
 
-// public/t.js rodando num DOM de verdade (happy-dom), como na página de vendas externa.
-const SRC = readFileSync(join(import.meta.dir, "..", "public", "t.js"), "utf8");
+// O t.js (src/lib/tracking/tjs.ts) rodando num DOM de verdade (happy-dom), como na página de vendas externa.
+const SRC = tScript();
 const CHECKOUT = "pay.loja.example";
 
 type Win = Window & { localStorage: Storage; __err?: unknown };
@@ -39,7 +38,7 @@ const href = (w: Win, i: number) => new URL(w.document.getElementById(`l${i}`)!.
 const ft = (u: URL) => JSON.parse(Buffer.from(u.searchParams.get("ft")!, "base64url").toString("utf8")) as Record<string, string>;
 const dump = (w: Win) => ({ funil_touch: w.localStorage.getItem("funil_touch")! });
 
-describe("public/t.js", () => {
+describe("t.js", () => {
   test("tem menos de 3 KB e não usa cookies", () => {
     expect(Buffer.byteLength(SRC)).toBeLessThan(3072);
     expect(SRC).not.toContain("cookie");

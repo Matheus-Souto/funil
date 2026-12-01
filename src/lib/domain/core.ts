@@ -91,6 +91,7 @@ interface Row {
   domainProofCheckedAt: Date | null;
   domainProofFailedAt: Date | null;
   domainSuspendedAt: Date | null;
+  domainSlugHostFailedAt: Date | null;
 }
 
 const cols = {
@@ -110,6 +111,7 @@ const cols = {
   domainProofCheckedAt: store.domainProofCheckedAt,
   domainProofFailedAt: store.domainProofFailedAt,
   domainSuspendedAt: store.domainSuspendedAt,
+  domainSlugHostFailedAt: store.domainSlugHostFailedAt,
 };
 
 /** Linha da loja, travada para escrita (serializa pedido, verificação, ativação e remoção da mesma loja). */
@@ -154,6 +156,8 @@ export interface ActiveView {
   issuing: boolean;
   /** Prova perdida por mais que a tolerância: o domínio não roteia nem recebe certificado até a prova voltar. */
   suspended: boolean;
+  /** O host da plataforma da loja (que serve os links com segredo) não respondeu na última checagem de prontidão. */
+  slugHostUnreachable: boolean;
   /** O domínio está em uso agora (roteia, entra nas URLs públicas e na origem do cartão): prova confirmada há até 18 h. */
   inUse: boolean;
   /** A última reconferência da prova falhou (ainda dentro da tolerância, ou já suspenso). */
@@ -184,6 +188,7 @@ export function viewOf(row: Row, cfg: DomainConfig, now: Date = new Date()): Dom
         display: displayDomain(row.domain),
         activatedAt: row.domainActivatedAt,
         issuing: row.domainActivatedAt !== null && now.getTime() - row.domainActivatedAt.getTime() < ISSUING_WINDOW_MS,
+        slugHostUnreachable: row.domainSlugHostFailedAt !== null,
         inUse: ownDomainInUse(row, now),
         suspended: row.domainSuspendedAt !== null,
         proofFailing: row.domainProofFailedAt !== null,

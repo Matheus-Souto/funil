@@ -13,7 +13,7 @@ if (!ISOLATED) {
     const run = spawnSync(process.execPath, ["test", import.meta.path], { env: { ...process.env, DOMAIN_CARD_ISOLATED: "1" }, encoding: "utf8" });
     if (run.status !== 0) console.error(run.stdout, run.stderr);
     expect(run.status).toBe(0);
-    expect(run.stderr).toMatch(/\b16 pass\b/);
+    expect(run.stderr).toMatch(/\b17 pass\b/);
   }, 60_000);
 } else {
   await suite();
@@ -50,6 +50,7 @@ async function suite() {
     activatedAt: new Date(0),
     issuing: false,
     inUse: true,
+    slugHostUnreachable: false,
     suspended: false,
     proofFailing: false,
     txt: { name: "_pingapay.checkout.loja.example.com", value: "token-ativo-456" },
@@ -152,6 +153,14 @@ async function suite() {
     expect(t).toContain("não foi confirmada nas últimas 18 horas");
     expect(t).toContain("minhaloja.plataforma.example.com");
     expect(text(html({ active: activeOf({ inUse: true }) }))).not.toContain("18 horas");
+  });
+
+  test("host da plataforma não atendido: avisa que os links de entrega não abrem e pede o suporte", () => {
+    const t = text(html({ active: activeOf({ slugHostUnreachable: true }) }));
+    expect(t).toContain("minhaloja.plataforma.example.com");
+    expect(t).toContain("ainda não está atendido");
+    expect(t).toContain("Fale com o suporte");
+    expect(text(html({ active: activeOf() }))).not.toContain("ainda não está atendido");
   });
 
   test("prova falhando dentro da tolerância: só um aviso (ainda ativo)", () => {

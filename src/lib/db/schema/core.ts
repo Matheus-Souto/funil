@@ -41,6 +41,11 @@ export const store = pgTable(
     domainProofOkAt: timestamp("domain_proof_ok_at", { withTimezone: true }),
     /** Segundos de indisponibilidade VERIFICADA do DNS já descontados da contagem das 72 h (teto de 7 dias). */
     domainProofPausedS: integer("domain_proof_paused_s").notNull().default(0),
+    /**
+     * Desde quando o host da plataforma da loja (`https://<slug>.<PLATFORM_DOMAIN>/api/health`) NÃO responde: os links com segredo
+     * (download, descadastro, `t.js`) saem por ele, então a loja precisa saber. Nulo = respondeu na última checagem.
+     */
+    domainSlugHostFailedAt: timestamp("domain_slug_host_failed_at", { withTimezone: true }),
     /** Domínio ativo SUSPENSO (prova perdida por mais que a tolerância): não roteia, não recebe certificado. Nunca é apagado sozinho. */
     domainSuspendedAt: timestamp("domain_suspended_at", { withTimezone: true }),
     notifyEmail: text("notify_email"),

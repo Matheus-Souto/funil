@@ -313,8 +313,13 @@ Loja com domínio ativado pelo painel (`domain_by_panel`), em `MODE=multi`:
 
 | O que | Host | Por quê |
 | --- | --- | --- |
-| `/d/<token>` (download), `/sair/<token>` (descadastro), convite, `t.js` do snippet | **sempre** `<slug>.PLATFORM_DOMAIN` | carrega segredo bearer ou código executável: um domínio que expirou ou mudou de dono nunca pode recebê-los |
-| `/c/...` (checkout), `/o/<publicId>` (pedido), `url` de `/pagamentos`, origem do cartão (`frame-ancestors`) | o domínio, só com a prova confirmada há até 18 h (sem falha nem suspensão); senão `<slug>.PLATFORM_DOMAIN` | páginas públicas, sem segredo; precisam da prova para o domínio ser confiável |
+| `/d/<token>` (download), `/sair/<token>` (descadastro), convite, `/c/<oferta>?s=<sessão>` (a `url` de `/pagamentos`), `t.js` do snippet | **sempre** `<slug>.PLATFORM_DOMAIN` | carrega segredo bearer (inclusive parâmetro-segredo no query) ou código executável: um domínio que expirou ou mudou de dono nunca pode recebê-los |
+| `/c/<oferta>` (checkout, sem `?s=`), `/o/<publicId>` (pedido), origem do cartão (`frame-ancestors`) | o domínio, só com a prova confirmada há até 18 h (sem falha nem suspensão); senão `<slug>.PLATFORM_DOMAIN` | páginas públicas, sem segredo; precisam da prova para o domínio ser confiável |
 | roteamento do host próprio e certificado (`ask` do Caddy) | só com a mesma prova; suspenso = 404 | |
 
 Domínio definido pela CLI (`store-domain`, sem prova): tudo pelo próprio domínio, como sempre.
+
+O `/t.js` é gerado por requisição: para loja com domínio do painel injeta os hosts públicos válidos (o domínio só com a prova
+confirmada, mais o host da plataforma), com cache de 5 min; um snippet antigo com o `data-checkout` do domínio para de
+decorar links do domínio quando a prova se perde. Detalhes e a checagem de prontidão do host da plataforma:
+`docs/instalacao.md`, seção 11.

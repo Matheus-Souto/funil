@@ -48,7 +48,8 @@ export function ownDomainInUse(s: Pick<StoreAddr, "domain" | "domainByPanel" | "
 }
 
 type BaseEnv = Pick<typeof env, "MODE" | "BASE_URL" | "PLATFORM_DOMAIN">;
-const platformBase = (slug: string, e: BaseEnv): string =>
+/** Origem da loja no host da plataforma (`<slug>.PLATFORM_DOMAIN` no multi; BASE_URL no single): nunca um domínio próprio. */
+export const platformBaseUrl = (slug: string, e: BaseEnv = env): string =>
   e.MODE === "multi" && e.PLATFORM_DOMAIN ? `https://${slug}.${e.PLATFORM_DOMAIN}` : e.BASE_URL.replace(/\/+$/, "");
 
 /**
@@ -56,7 +57,7 @@ const platformBase = (slug: string, e: BaseEnv): string =>
  * próprio enquanto ele estiver em uso (`ownDomainInUse`); senão `<slug>.PLATFORM_DOMAIN` (multi) ou BASE_URL (single).
  */
 export function storeBaseUrl(s: StoreAddr, e: BaseEnv = env, now: Date = new Date()): string {
-  return ownDomainInUse(s, now) ? `https://${s.domain}` : platformBase(s.slug, e);
+  return ownDomainInUse(s, now) ? `https://${s.domain}` : platformBaseUrl(s.slug, e);
 }
 
 /**
@@ -67,7 +68,7 @@ export function storeBaseUrl(s: StoreAddr, e: BaseEnv = env, now: Date = new Dat
  */
 export function storeSecretBaseUrl(s: StoreAddr, e: BaseEnv = env): string {
   if (s.domain && !s.domainByPanel) return `https://${s.domain}`;
-  return platformBase(s.slug, e);
+  return platformBaseUrl(s.slug, e);
 }
 
 export interface DeliveryLink {
