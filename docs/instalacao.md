@@ -470,11 +470,20 @@ continua valendo até o novo verificar. Remover o ativo faz o checkout deixar de
 por e-mail também). Pedir, ativar e remover ficam no histórico de auditoria (`store.requestDomain`, `store.domainActivated`,
 `store.domainRemoved`; o código do TXT nunca é gravado).
 
+**Antes de ligar (passo do operador, nesta ordem):**
+
+1. Migre o `deploy/Caddyfile.local` da produção para o modo sob demanda (passo 2 abaixo) e recrie o Caddy: o `ask` passa a
+   autorizar também o `<slug>.PLATFORM_DOMAIN` de toda loja que existe, que é o host de `/d`, `/sair`, `/t.js` e dos links
+   com `?s=` (na lista fixa antiga, cada slug novo ficaria sem certificado).
+2. Crie o registro `cname.PLATFORM_DOMAIN` (passo 1 abaixo).
+3. Confira que um slug qualquer responde em HTTPS:
+   `curl -s -o /dev/null -w '%{http_code}\n' https://<slug de uma loja>.PLATFORM_DOMAIN/api/health` deve dar `200`.
+
 **Ligar na sua instalação (uma vez):**
 
 1. **DNS da plataforma:** crie `cname.PLATFORM_DOMAIN` (ex.: `cname.pingapay.com.br`) como registro **A** para o IP do
    servidor, com o proxy da Cloudflare desligado. (Outro nome? `DOMAIN_CNAME_TARGET=...` no `.env`.) Ponha o mesmo IP em
-   `DOMAIN_SERVER_IP` para as lojas com domínio raiz poderem usar o registro A. Reinicie o app (`docker compose up -d app`).
+   `DOMAIN_SERVER_IP` para o painel mostrar o registro A às lojas com domínio raiz. Reinicie o app (`docker compose up -d app`).
 2. **Caddy, sem derrubar as lojas.** O Caddy passa a perguntar ao app (`/api/internal/domain-ask`, só pela rede interna)
    se pode emitir o certificado de um nome; o app responde sim só para o `DOMAIN`, o `PLATFORM_DOMAIN`, o `<slug>` de uma loja
    que existe e o domínio ativo de uma loja. Os nomes que você já lista continuam com os certificados que têm: só se
@@ -527,6 +536,86 @@ por e-mail também). Pedir, ativar e remover ficam no histórico de auditoria (`
    já confere, na resposta do Turnstile, que o desafio foi resolvido num hostname do checkout **da própria loja**: por isso
    dá para deixar a lista de hostnames do widget sem restrição (aceita qualquer hostname) sem perder essa checagem.
    Decida entre manter a lista (mais restrito, um passo manual por domínio) e abrir a lista (nenhum passo manual).
+
+**Quem recebe o quê (domínio ativado pelo painel).** Tudo o que carrega segredo ou código executável sai SEMPRE pelo host da
+plataforma (`<slug>.PLATFORM_DOMAIN`), nunca pelo domínio da loja: link de download `/d/<token>`, descadastro `/sair/<token>`,
+convites, a `url` de `/pagamentos` (leva `?s=<sessão>`, que dá nome e e-mail do comprador: qualquer URL com parâmetro-segredo
+no query) e o `t.js` do snippet da página de vendas. Só as páginas públicas sem segredo (checkout `/c/<oferta>`, página do
+pedido `/o/<publicId>`) usam o domínio, e só enquanto a prova estiver CONFIRMADA.
+
+**`t.js` acompanha a prova.** O snippet novo carrega o script do host da plataforma. O `/t.js` é gerado a cada resposta: para
+loja com domínio do painel, injeta os hosts públicos VÁLIDOS (o domínio só com a prova confirmada, mais o host da
+plataforma) e o script só decora links desses hosts, com cache de 5 min (`Vary: Host`; CORS e CORP como sempre). Assim um
+snippet já colado, mesmo com o `data-checkout` antigo apontando para o domínio, para de decorar links do domínio quando a
+prova se perde e volta quando ela volta. O `data-checkout` antigo segue funcionando enquanto o host bate. Loja sem domínio do
+painel (domínio da CLI, `MODE=single`) recebe o script de sempre, com cache de 24 h. (Um script em cache de uma loja que
+acabou de ativar um domínio só passa a decorar o domínio novo quando o cache expirar.)
+
+**Checagem de prontidão do host da plataforma.** Ao ativar ou reativar um domínio pelo painel, e a cada reconferência de 6 h, o
+app faz uma requisição HTTPS ao PRÓPRIO host da plataforma da loja (`https://<slug>.PLATFORM_DOMAIN/api/health`, 4 s,
+sem seguir redirecionamento; nunca ao domínio da pessoa). Se não responder 200, o card mostra "os links de entrega usam o
+endereço da plataforma, que ainda não está atendido; fale com o suporte" e o app registra o log de operador
+`domain.slug_host_unreachable` (uma vez por episódio). A ativação não é bloqueada; o aviso some quando o host passa a
+responder. Assim, um domínio que expire ou mude de dono nunca recebe um token nem serve script à página de
+vendas. Domínio definido pela CLI (`store-domain`, sem prova; é o caso do `checkout.moradah.com.br`) **não muda**: continua
+em tudo como sempre. Nenhuma loja tem domínio ativado pelo painel em produção ainda, então não há link antigo nem snippet
+colado a migrar. Por isso **cada `<slug>.PLATFORM_DOMAIN` precisa estar atendido pelo Caddy** (o curinga do
+`Caddyfile.multi` já atende; na lista fixa do `Caddyfile.local`, cada slug de loja com domínio do painel precisa estar na
+lista) e o app já serve `/d`, `/sair`, `/o` e o `t.js` nesse host (a loja vem do Host, por `resolveStore`).
+
+**A prova de posse continua valendo depois da ativação.** O app guarda o código do TXT do domínio ativo e o reconfere a
+cada 6 h (mesmo job, só DNS). Cada conferência bem-sucedida (TXT **e** rota) grava `domain_proof_ok_at`; o domínio só é
+usado (host que roteia, URLs públicas, origem do cartão no `frame-ancestors`) se isso for de **até 18 h atrás** (3× o
+intervalo), sem falha em curso e sem suspensão. Passou disso, ou na primeira falha confirmada, as URLs públicas e o cartão
+voltam ao host da plataforma e o host próprio deixa de rotear (404; o `ask` do Caddy nega certificado novo). O serviço de
+cartão guarda as origens por 60 s: a mudança de estado pode levar até isso para refletir lá. Se o TXT sumir (domínio
+expirado ou vendido, DNS trocado), há 72 h de tolerância; passadas elas, o domínio fica **suspenso**: o card da loja mostra
+"Prova perdida", com o registro a recriar e o botão **Verificar agora**. Nada é apagado: se a prova volta, o domínio
+reativa sozinho (a próxima reconferência ou o botão). Tudo vai para a auditoria (`store.domainProofLost`,
+`store.domainSuspended`, `store.domainReactivated`). **Ao perder a prova, o desafio é invalidado:** o código do TXT muda na
+1ª falha e só o código novo (que o card mostra) reativa; o TXT antigo, que é público, nunca reativa, nem na suspensão. A CLI
+`store-domain` zera código, prova, suspensão e pedido pendente ao trocar ou remover o domínio.
+
+**Resolvedor fora do ar não é prova perdida, mas só quando é de verdade.** Quando uma consulta do domínio dá erro (tempo-limite,
+SERVFAIL, recusa), o app faz uma consulta de **controle** a um nome da própria plataforma (o alvo `cname.PLATFORM_DOMAIN`).
+Se o controle responde, os resolvedores estão bons e o erro vale como **prova não confirmada** (conta como falha, troca o
+código, não renova a confirmação). Só se o controle também falhar é "DNS indisponível": aí a contagem das 72 h **pausa**, até
+no máximo **7 dias acumulados**; passado isso, conta normalmente. Domínio da CLI não tem prova e não é reconferido.
+
+**Isolamento das colunas do domínio.** O pedido pendente (`pending_*`) e a prova (`domain_*`) ficam em `store`, tabela global sem
+RLS (como `domain` e `slug`, que o app precisa ler para todo host): o isolamento entre lojas é por código (toda leitura e
+escrita filtra pela loja do ator, sob o lock da linha), e o papel `card` só lê `id`, `slug`, `domain` e o estado da prova,
+nunca o código do TXT.
+
+**Registro A/AAAA do domínio raiz.** A rota só confirma se TODOS os A anunciados são do servidor (o `DOMAIN_SERVER_IP` ou os A de
+`cname.PLATFORM_DOMAIN`) e se NÃO há AAAA (não existe lista autorizada de IPv6). O IP certo misturado a um A ou AAAA de outro
+servidor não confirma, em nenhuma reconferência.
+
+**/t.js no MODE=multi.** O host que não resolve uma loja (domínio do painel sem prova, desconhecido, painel) recebe 404 sem
+cache; o script de sempre (cache longo) só vai para loja sem domínio do painel e para `MODE=single`.
+
+**Migração 0045.** Domínios que o painel já tinha ativado antes dela (nenhum em produção; só bancos de desenvolvimento):
+`domain_activated_at` preenchido identifica o domínio do painel, exceto quando o histórico de auditoria mostra um `store.setDomain` depois dele (a CLI antiga trocava o domínio sem limpar o timestamp): essas linhas são da CLI e têm a prova limpa; eles ganham código novo e ficam sem prova
+confirmada (não roteiam) até a primeira reconferência passar, que o job faz primeiro.
+
+Um domínio raiz com ALIAS/ANAME/flattening, ou com registro A, confirma
+quando o A dele é o `DOMAIN_SERVER_IP` ou um dos A de `cname.PLATFORM_DOMAIN` (resolvidos na hora da conferência); por isso
+`DOMAIN_SERVER_IP` é opcional, desde que `cname.PLATFORM_DOMAIN` tenha registro A. O painel só orienta o registro A com o
+`DOMAIN_SERVER_IP` configurado; sem ele, recomenda um subdomínio.
+
+**Cota de certificados (Let's Encrypt) é risco operacional.** A cota é da plataforma inteira, não por loja: hoje, 50
+certificados novos por semana por domínio registrado (por exemplo `.com.br` de cada loja conta separado, mas todos os
+subdomínios de um mesmo domínio contam juntos), 300 pedidos novos por conta a cada 3 horas e 5 falhas de validação por
+nome por hora (confira os valores atuais em letsencrypt.org/docs/rate-limits). Cada loja pode pedir 10 domínios por hora e só
+domínio verificado recebe certificado, mas uma rajada de ativações (migração de muitas lojas de uma vez) pode esgotar a
+cota e deixar os domínios novos sem HTTPS por dias. Por isso, quando as ativações passam de `DOMAIN_ACTIVATIONS_ALERT` por
+hora (padrão 20) na plataforma, o app grava no log o aviso estruturado `domain.activations_burst` (com a contagem e o
+limite); não bloqueia nada. Escalone as migrações em massa e acompanhe o log do Caddy (`docker compose logs caddy`).
+
+**Por que o `ask` não tem segredo.** O `/api/internal/domain-ask` só responde sim/não para um nome (nunca dado de loja); a
+porta 3000 do app não é publicada, o Caddy responde 404 para `/api/internal/*` em todos os sites e o app só aceita Host
+interno. Autenticar o `ask` com um segredo acrescentaria uma peça a rotacionar sem fechar nada que as duas barreiras não
+fechem. Se você expuser a porta do app, passe a tratar isto como um risco.
 
 Limites de emissão do Let's Encrypt (50 certificados por semana por domínio registrável, entre outros): o app só autoriza
 nomes já verificados, o que impede que alguém peça certificados de domínios que não são das lojas.

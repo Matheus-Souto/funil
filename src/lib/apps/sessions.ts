@@ -19,7 +19,7 @@ import { ActionError, defineAction, type Ctx } from "@/lib/actions/core";
 import { sha256 } from "@/lib/crypto";
 import { appCheckoutSession, appTrial, offer, orders, store } from "@/lib/db/schema";
 import { offerSlugSchema } from "@/lib/catalog/offers";
-import { storeBaseUrl } from "@/lib/delivery/links";
+import { platformBaseUrl, storeAddrCols, storeBaseUrl, storeSecretBaseUrl } from "@/lib/delivery/links";
 import { recoveryEmailHash } from "@/lib/recovery/rules";
 import { fbcFromFbclid, type Touch, type TouchRecord } from "@/lib/tracking/touch";
 import { normalizeBrMobile, validEmail } from "@/lib/validation/br";
@@ -178,8 +178,8 @@ const createInput = z.object({
 });
 
 /** Hosts aceitos no `retorno`: o da loja e os `returnHosts` da conexão do app (`app_webhook`, configurada no painel). */
-async function allowedReturnHosts(ctx: Ctx, storeHost: string): Promise<Set<string>> {
-  const hosts = new Set([storeHost.toLowerCase()]);
+async function allowedReturnHosts(ctx: Ctx, storeHosts: string[]): Promise<Set<string>> {
+  const hosts = new Set(storeHosts.map((h) => h.toLowerCase()));
   for (const h of (await readAppWebhookConfig(ctx.tx, ctx.storeId))?.returnHosts ?? []) hosts.add(h);
   return hosts;
 }
@@ -223,10 +223,13 @@ export const createPayment = defineAction({
       .where(and(eq(offer.slug, input.oferta), eq(offer.active, true), eq(offer.delivery, "app")));
     if (!o) throw new ActionError("not_found", APP_OFFER_NOT_FOUND_MESSAGE);
     // A tabela `store` não tem RLS: filtra pela loja do ator.
-    const [st] = await ctx.tx.select({ slug: store.slug, domain: store.domain }).from(store).where(eq(store.id, ctx.storeId));
-    const base = storeBaseUrl({ slug: st!.slug, domain: st!.domain });
+    const [st] = await ctx.tx.select(storeAddrCols).from(store).where(eq(store.id, ctx.storeId));
+    // O `?s=<id>` é segredo (dá nome e e-mail da sessão): a URL sai SEMPRE pelo endereço seguro (para loja com domínio ativado
+    // pelo painel, o host da plataforma; domínio da CLI, o próprio domínio). Um domínio que mudou de dono nunca o recebe.
+    const base = storeSecretBaseUrl(st!);
     if (input.retorno !== undefined) {
-      const hosts = await allowedReturnHosts(ctx, new URL(base).host);
+      // O retorno pode apontar para qualquer host da própria loja (o domínio em uso e o host da plataforma).
+      const hosts = await allowedReturnHosts(ctx, [new URL(storeBaseUrl(st!)).host, new URL(platformBaseUrl(st!.slug)).host]);
       if (!hosts.has(new URL(input.retorno).host.toLowerCase())) {
         throw new ActionError("invalid_input", RETURN_URL_MESSAGE, [{ path: ["retorno"], message: RETURN_URL_MESSAGE }]);
       }

@@ -395,10 +395,18 @@ export async function requestDomainAction(input: unknown) {
   return call(panel, requestStoreDomain, input, () => "Domínio pedido. Crie os registros de DNS abaixo e clique em Verificar agora.");
 }
 
-export async function verifyDomainAction() {
+export async function verifyDomainAction(target: "pending" | "active") {
   const panel = await requirePanelActor();
-  return call(panel, verifyStoreDomain, {}, ({ outcome }) =>
-    outcome.state === "active"
+  return call(panel, verifyStoreDomain, { target }, ({ outcome, proof }) =>
+    proof
+      ? proof.state === "reactivated"
+        ? "Prova conferida: o domínio foi reativado."
+        : proof.state === "ok"
+          ? "Prova do domínio conferida."
+          : proof.state === "unavailable"
+            ? "Não foi possível consultar o DNS agora. Tente de novo em instantes."
+            : "A prova do domínio ainda não está no DNS. Veja os registros abaixo."
+      : outcome.state === "active"
       ? "Domínio verificado e ativado."
       : outcome.state === "taken"
         ? "Este domínio já foi ativado por outra loja."

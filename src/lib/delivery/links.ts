@@ -4,7 +4,7 @@
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { randomToken, sha256 } from "@/lib/crypto";
 import type { Tx } from "@/lib/db/client";
-import { downloadLink, downloadToken, orderItem, product } from "@/lib/db/schema";
+import { downloadLink, downloadToken, orderItem, product, store } from "@/lib/db/schema";
 import { env } from "@/lib/env";
 import { itemOrder } from "@/lib/orders/items";
 
@@ -13,14 +13,62 @@ export const MAX_DOWNLOADS = 5;
 /** `randomToken()` = 32 bytes em base64url = 43 caracteres. */
 export const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
 
+/** O que as funções de URL da loja precisam saber: slug, domínio próprio e o estado da prova de posse dele. */
+export interface StoreAddr {
+  domain: string | null;
+  slug: string;
+  /** Domínio ativado pelo painel (com prova de posse). Falso: definido pela CLI, sem prova, usado como sempre. */
+  domainByPanel: boolean;
+  domainProofOkAt: Date | null;
+  domainProofFailedAt: Date | null;
+  domainSuspendedAt: Date | null;
+}
+/** Colunas de `store` para montar um `StoreAddr` (`select({ ...storeAddrCols, ... })`). */
+export const storeAddrCols = {
+  domain: store.domain,
+  slug: store.slug,
+  domainByPanel: store.domainByPanel,
+  domainProofOkAt: store.domainProofOkAt,
+  domainProofFailedAt: store.domainProofFailedAt,
+  domainSuspendedAt: store.domainSuspendedAt,
+};
+
+/** Validade da confirmação da prova: 3× o intervalo de 6 h da reconferência. Passou disso, o domínio próprio sai de uso. */
+export const PROOF_VALID_MS = 18 * 60 * 60 * 1000;
+
 /**
- * Origem pública da loja (onde `/d/<token>` resolve para ela): domínio próprio, `<slug>.PLATFORM_DOMAIN` no modo
- * multi, ou BASE_URL no modo single.
+ * O domínio próprio da loja pode ser usado agora (URLs públicas, host que roteia, origem do cartão)? Domínio da CLI (sem
+ * prova): sim, como sempre. Domínio do painel: só com a prova CONFIRMADA há até 18 h, sem falha em curso e sem suspensão.
  */
-export function storeBaseUrl(s: { domain: string | null; slug: string }, e: Pick<typeof env, "MODE" | "BASE_URL" | "PLATFORM_DOMAIN"> = env): string {
-  if (s.domain) return `https://${s.domain}`;
-  if (e.MODE === "multi" && e.PLATFORM_DOMAIN) return `https://${s.slug}.${e.PLATFORM_DOMAIN}`;
-  return e.BASE_URL.replace(/\/+$/, "");
+export function ownDomainInUse(s: Pick<StoreAddr, "domain" | "domainByPanel" | "domainProofOkAt" | "domainProofFailedAt" | "domainSuspendedAt">, now: Date = new Date()): boolean {
+  if (!s.domain) return false;
+  if (!s.domainByPanel) return true;
+  if (s.domainSuspendedAt || s.domainProofFailedAt || !s.domainProofOkAt) return false;
+  return now.getTime() - s.domainProofOkAt.getTime() <= PROOF_VALID_MS;
+}
+
+type BaseEnv = Pick<typeof env, "MODE" | "BASE_URL" | "PLATFORM_DOMAIN">;
+/** Origem da loja no host da plataforma (`<slug>.PLATFORM_DOMAIN` no multi; BASE_URL no single): nunca um domínio próprio. */
+export const platformBaseUrl = (slug: string, e: BaseEnv = env): string =>
+  e.MODE === "multi" && e.PLATFORM_DOMAIN ? `https://${slug}.${e.PLATFORM_DOMAIN}` : e.BASE_URL.replace(/\/+$/, "");
+
+/**
+ * Origem das páginas PÚBLICAS da loja (checkout `/c/...`, página do pedido `/o/<publicId>`, `url` de /pagamentos): o domínio
+ * próprio enquanto ele estiver em uso (`ownDomainInUse`); senão `<slug>.PLATFORM_DOMAIN` (multi) ou BASE_URL (single).
+ */
+export function storeBaseUrl(s: StoreAddr, e: BaseEnv = env, now: Date = new Date()): string {
+  return ownDomainInUse(s, now) ? `https://${s.domain}` : platformBaseUrl(s.slug, e);
+}
+
+/**
+ * Origem de tudo o que carrega SEGREDO ou CÓDIGO EXECUTÁVEL (link de download `/d/<token>`, descadastro `/sair/<token>`,
+ * convite, `t.js`): para loja com domínio ativado pelo painel é SEMPRE o host da plataforma. Um domínio que outra pessoa
+ * passe a controlar (expirou, foi vendido) nunca recebe um token bearer nem serve script à página de vendas. Domínio da
+ * CLI (sem prova): como sempre, o próprio domínio.
+ */
+export function storeSecretBaseUrl(s: StoreAddr, e: BaseEnv = env): string {
+  if (s.domain && !s.domainByPanel) return `https://${s.domain}`;
+  return platformBaseUrl(s.slug, e);
 }
 
 export interface DeliveryLink {

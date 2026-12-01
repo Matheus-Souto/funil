@@ -1,3 +1,4 @@
+import { storeAddrCols, type StoreAddr } from "@/lib/delivery/links";
 import { and, asc, desc, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
@@ -312,11 +313,11 @@ export async function getPanelIdentity(panel: PanelActor): Promise<{
   userName: string;
   userEmail: string;
   storeName: string;
-  store: { slug: string; domain: string | null; brandColor: string | null };
+  store: StoreAddr & { brandColor: string | null };
 }> {
   const [u] = await db.select({ name: users.name, email: users.email }).from(users).where(eq(users.id, panel.actor.userId)).limit(1);
   const [s] = await db
-    .select({ name: store.name, slug: store.slug, domain: store.domain, brandColor: store.brandColor })
+    .select({ name: store.name, ...storeAddrCols, brandColor: store.brandColor })
     .from(store)
     .where(eq(store.id, panel.storeId))
     .limit(1);
@@ -324,6 +325,14 @@ export async function getPanelIdentity(panel: PanelActor): Promise<{
     userName: u?.name ?? "",
     userEmail: u?.email ?? "",
     storeName: s?.name ?? "",
-    store: { slug: s?.slug ?? "", domain: s?.domain ?? null, brandColor: s?.brandColor ?? null },
+    store: {
+      slug: s?.slug ?? "",
+      domain: s?.domain ?? null,
+      domainByPanel: s?.domainByPanel ?? false,
+      domainProofOkAt: s?.domainProofOkAt ?? null,
+      domainProofFailedAt: s?.domainProofFailedAt ?? null,
+      domainSuspendedAt: s?.domainSuspendedAt ?? null,
+      brandColor: s?.brandColor ?? null,
+    },
   };
 }

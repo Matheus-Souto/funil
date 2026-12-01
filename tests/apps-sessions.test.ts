@@ -7,6 +7,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { NextRequest } from "next/server";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
+import { novaTentativaHref, novaTentativaOrigemDe } from "@/app/o/[publicId]/nova-tentativa";
+import { getStoreAddr } from "@/lib/stores";
 import { ActionError, runAction, type Actor } from "@/lib/actions/core";
 import {
   APP_OFFER_NOT_FOUND_MESSAGE,
@@ -240,6 +242,72 @@ describe("apps.createPayment", () => {
       runAction(createPayment, { storeId: s.storeId, actor: { kind: "token", tokenId: randomUUID(), role: "owner" }, origin: "mcp" }, payment()),
     ).rejects.toMatchObject({ code: "forbidden" });
     expect(MCP_EXCLUDED["apps.createPayment"]).toBeDefined();
+  });
+});
+
+describe("página do pedido (/o): o link que leva a sessão (?s=) com domínio do painel", () => {
+  const MULTI = { MODE: "multi" as const, BASE_URL: "https://app.plataforma.example.com", PLATFORM_DOMAIN: "plataforma.example.com" };
+  test("aberta no domínio da loja ou na plataforma, novaTentativaHref de app leva o ?s= SEMPRE ao host da plataforma; domínio da CLI e pedido de download inalterados", async () => {
+    const s = await seedAppStore();
+    const id = sessionIdOf((await runAction(createPayment, api(s.storeId), payment({ conta: "pagina-pedido" }))).url);
+    await runAction(checkoutStart, pub(s.storeId), sessionStart("start-anual", id));
+    const [o] = await t.ownerDb.select().from(orders).where(eq(orders.storeId, s.storeId));
+    const order = (await getOrderPublic(s.storeId, o!.publicId))!;
+    expect(order.app?.sessionId).toBe(id);
+    const slug = (await t.ownerDb.select().from(store).where(eq(store.id, s.storeId)))[0]!.slug;
+    const PLATFORM = `https://${slug}.plataforma.example.com`;
+
+    // Domínio ativado pelo painel (prova perfeita): o `/o` aberto em `s.domain` NÃO emite o ?s= nesse domínio.
+    await t.ownerDb.update(store).set({ domainByPanel: true, domainProofOkAt: new Date() }).where(eq(store.id, s.storeId));
+    const addr = (await getStoreAddr(s.storeId))!;
+    const origin = novaTentativaOrigemDe(addr, MULTI);
+    expect(origin).toBe(PLATFORM);
+    const page = { ...order, novaTentativaOrigem: origin };
+    expect(novaTentativaHref(page)).toBe(`${PLATFORM}/c/${order.offer.slug}?s=${id}`);
+    expect(novaTentativaHref(page, true)).toBe(`${PLATFORM}/c/${order.offer.slug}?s=${id}&metodo=cartao`);
+    expect(novaTentativaHref(page)).not.toContain(s.domain);
+    // Em qualquer estado da prova o resultado é o mesmo (nunca o domínio).
+    await t.ownerDb.update(store).set({ domainProofOkAt: null, domainSuspendedAt: new Date() }).where(eq(store.id, s.storeId));
+    expect(novaTentativaOrigemDe((await getStoreAddr(s.storeId))!, MULTI)).toBe(PLATFORM);
+
+    // Domínio da CLI (sem domain_by_panel): inalterado, link relativo ao host da página.
+    await t.ownerDb.update(store).set({ domainByPanel: false, domainProofOkAt: null, domainSuspendedAt: null }).where(eq(store.id, s.storeId));
+    const cliOrigin = novaTentativaOrigemDe((await getStoreAddr(s.storeId))!, MULTI);
+    expect(cliOrigin).toBeNull();
+    expect(novaTentativaHref({ ...order, novaTentativaOrigem: cliOrigin })).toBe(`/c/${order.offer.slug}?s=${id}`);
+
+    // Sessão encerrada: sem link; pedido de download: relativo e sem segredo, mesmo com origem definida.
+    expect(novaTentativaHref({ ...order, app: { ...order.app!, sessionId: null }, novaTentativaOrigem: PLATFORM })).toBeNull();
+    expect(novaTentativaHref({ ...order, offer: { ...order.offer, delivery: "download" }, app: undefined, novaTentativaOrigem: PLATFORM })).toBe(`/c/${order.offer.slug}`);
+  });
+});
+
+describe("POST /api/integracao/v1/pagamentos: o ?s= (segredo) nunca sai por domínio ativado pelo painel", () => {
+  test("domínio do painel: a url com ?s= sai SEMPRE pelo host da plataforma, em qualquer estado da prova; domínio da CLI inalterado", async () => {
+    const s = await seedAppStore();
+    const { token, hash, last4 } = mintMcpToken(s.storeId);
+    await t.ownerDb.insert(mcpToken).values({ storeId: s.storeId, name: "App", role: "integration", tokenHash: hash, last4 });
+    const call = (body: unknown) =>
+      POST(new Request("http://localhost:3000/api/integracao/v1/pagamentos", { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) }));
+    const url = async (conta: string, extra: Record<string, unknown> = {}) => ((await (await call(payment({ conta, ...extra }))).json()) as { url: string }).url;
+    // Domínio da CLI (sem prova): como sempre, pelo próprio domínio.
+    expect(await url("conta-cli")).toStartWith(`https://${s.domain}/c/start-anual?s=`);
+    // Ativado pelo painel, com a prova perfeita: o `s` é segredo, então a plataforma (o domínio só serve páginas sem segredo).
+    await t.ownerDb.update(store).set({ domainByPanel: true, domainProofOkAt: new Date() }).where(eq(store.id, s.storeId));
+    expect(await url("conta-ok")).toStartWith("http://localhost:3000/c/start-anual?s=");
+    expect(await url("conta-ok")).not.toContain(s.domain);
+    for (const set of [{ domainProofOkAt: new Date(Date.now() - 19 * 3600_000) }, { domainProofOkAt: new Date(), domainProofFailedAt: new Date() }, { domainSuspendedAt: new Date() }]) {
+      await t.ownerDb.update(store).set(set).where(eq(store.id, s.storeId));
+      expect(await url(`conta-${JSON.stringify(Object.keys(set))}`)).toStartWith("http://localhost:3000/c/start-anual?s=");
+    }
+  });
+
+  test("retorno: aceita o domínio da loja e o host da plataforma", async () => {
+    const s = await seedAppStore();
+    await t.ownerDb.update(store).set({ domainByPanel: true, domainProofOkAt: new Date() }).where(eq(store.id, s.storeId));
+    const r = (retorno: string) => runAction(createPayment, api(s.storeId), payment({ conta: `ret-${retorno.length}`, retorno }));
+    await r(`https://${s.domain}/voltar`);
+    await r("https://localhost:3000/voltar");
   });
 });
 

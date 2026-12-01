@@ -5,7 +5,7 @@ import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { ActionError, defineAction } from "@/lib/actions/core";
 import { store } from "@/lib/db/schema";
-import { storeBaseUrl } from "@/lib/delivery/links";
+import { storeBaseUrl, storeSecretBaseUrl } from "@/lib/delivery/links";
 import { emailProviderReady } from "@/lib/recovery/settings";
 import { trackingSnippet } from "@/lib/tracking/touch";
 
@@ -32,7 +32,7 @@ export const getStoreSettings = defineAction({
       recovery: { on: s.recoveryOn, lead: s.recoveryLead, pix: s.recoveryPix, card: s.recoveryCard },
       acceptCnpj: s.acceptCnpj,
       checkoutBaseUrl: base,
-      trackingSnippet: trackingSnippet(base),
+      trackingSnippet: trackingSnippet(storeSecretBaseUrl(s), base),
     };
   },
 });

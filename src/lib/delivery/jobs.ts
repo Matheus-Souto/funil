@@ -14,7 +14,7 @@ import { enqueue, hasOpenJob, type Job, type JobHandler } from "@/lib/jobs";
 import { log } from "@/lib/log";
 import { limitResend } from "@/lib/mcp/limits";
 import { groupItems, itemOrder } from "@/lib/orders/items";
-import { LINK_TTL_MS, MAX_DOWNLOADS, deliveryLinks, newTokens, restoreLinks, revokeLinks, saveTokens, storeBaseUrl } from "./links";
+import { LINK_TTL_MS, MAX_DOWNLOADS, deliveryLinks, newTokens, restoreLinks, revokeLinks, saveTokens, storeSecretBaseUrl } from "./links";
 import { logEmail, sendMail, type EmailProvider } from "./mailer";
 import { deliveryEmail, methodLabel, sellerEmail } from "./templates";
 import { deleteWatermarks, ensureWatermarkedPdf, watermarkText } from "./watermark";
@@ -107,7 +107,7 @@ export const deliverOrderJob: JobHandler = async (j, signal) => {
   const { o, c, s, files } = prep;
   throwIfAborted(signal);
   // Tokens só em memória até o e-mail sair: SMTP falhando (ou caindo no meio) não muda nem invalida nada.
-  const links = newTokens(prep.links, storeBaseUrl(s));
+  const links = newTokens(prep.links, storeSecretBaseUrl(s));
 
   const buyerName = o.buyerName ?? c.name;
   const mail = deliveryEmail({

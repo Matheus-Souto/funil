@@ -86,8 +86,11 @@ export function parseTouch(url: URL, cookies: { _fbc?: string; _fbp?: string }, 
   return out;
 }
 
-/** Trecho para colar na página de vendas (o painel mostra; Task 14). `checkoutBaseUrl` = origem pública do checkout. */
-export function trackingSnippet(checkoutBaseUrl: string): string {
-  const u = new URL(checkoutBaseUrl);
-  return `<script src="${u.origin}/t.js" data-checkout="${u.host}" defer></script>`;
+/**
+ * Trecho para colar na página de vendas (o painel mostra; Task 14). `scriptBaseUrl` = origem de onde o `t.js` é servido (é
+ * código executável na página de vendas: nunca um domínio próprio ativado pelo painel; ver `storeSecretBaseUrl`);
+ * `checkoutBaseUrl` = origem pública do checkout, cujos links o script completa. Sem o segundo, é o mesmo endereço.
+ */
+export function trackingSnippet(scriptBaseUrl: string, checkoutBaseUrl: string = scriptBaseUrl): string {
+  return `<script src="${new URL(scriptBaseUrl).origin}/t.js" data-checkout="${new URL(checkoutBaseUrl).host}" defer></script>`;
 }

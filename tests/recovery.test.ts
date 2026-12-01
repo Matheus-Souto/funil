@@ -8,7 +8,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { runAction } from "@/lib/actions/core";
 import { withStore } from "@/lib/db/client";
 import { auditLog, cardAttempt, checkoutLead, emailLog, emailOptout, job, offer, orders, recoveryEmail, store } from "@/lib/db/schema";
-import { storeBaseUrl } from "@/lib/delivery/links";
+import { storeAddrCols, storeBaseUrl } from "@/lib/delivery/links";
 import { saveSmtp, setMailTransportForTests, type SentMail } from "@/lib/delivery/mailer";
 import { saveResend, setEmailProvider, setResendFetchForTests } from "@/lib/delivery/resend";
 import { dateTimeSP } from "@/lib/format";
@@ -827,7 +827,7 @@ describe("recovery_send", () => {
   const rowOf = async (id: string) => (await t.ownerDb.select().from(recoveryEmail).where(eq(recoveryEmail.id, id)))[0]!;
   const logsOf = (storeId: string) => t.ownerDb.select().from(emailLog).where(eq(emailLog.storeId, storeId));
   const baseOf = async (storeId: string) => {
-    const [s] = await t.ownerDb.select({ domain: store.domain, slug: store.slug }).from(store).where(eq(store.id, storeId));
+    const [s] = await t.ownerDb.select(storeAddrCols).from(store).where(eq(store.id, storeId));
     return storeBaseUrl(s!);
   };
   const slugOf = async (offerId: string) => {
@@ -864,6 +864,47 @@ describe("recovery_send", () => {
     expect(logs.map((x) => [x.kind, x.status, x.toHash, x.orderId, x.jobId, x.provider])).toEqual([
       ["recovery", "sent", emailHash(l.email), null, j.id, "smtp"],
     ]);
+  });
+
+  describe("domínio próprio: o que sai por cada host", () => {
+    const panelOk = { domainByPanel: true, domainToken: "t".repeat(32), domainActivatedAt: new Date() };
+    async function sentWith(set: Record<string, unknown>) {
+      outbox.length = 0;
+      const s = await mailShop();
+      const domain = `rec-${s.storeId.slice(0, 8)}.loja.example.com`;
+      await t.ownerDb.update(store).set({ domain, ...set }).where(eq(store.id, s.storeId));
+      await lead(s, ago(61 * MIN));
+      const { job: j } = await queued(s.storeId);
+      await send(j);
+      expect(outbox).toHaveLength(1);
+      return { m: outbox[0]!, domain };
+    }
+    test("domínio do painel com a prova OK: o link público (/c) usa o domínio; o descadastro (/sair/<token>) usa o host da plataforma", async () => {
+      const { m, domain } = await sentWith({ ...panelOk, domainProofOkAt: new Date() });
+      expect(m.text).toContain(`https://${domain}/c/`);
+      expect(m.text).toContain("http://localhost:3000/sair/");
+      expect(m.text).not.toContain(`https://${domain}/sair/`);
+      expect(m.html).not.toContain(`${domain}/sair/`);
+    });
+    test("domínio da CLI (sem prova): inalterado, tudo pelo próprio domínio", async () => {
+      const { m, domain } = await sentWith({});
+      expect(m.text).toContain(`https://${domain}/c/`);
+      expect(m.text).toContain(`https://${domain}/sair/`);
+    });
+    for (const [label, set] of [
+      ["prova falhando", { domainProofOkAt: new Date(), domainProofFailedAt: new Date() }],
+      ["domínio suspenso", { domainProofOkAt: new Date(), domainProofFailedAt: new Date(), domainSuspendedAt: new Date() }],
+      ["prova velha (mais de 18 h)", { domainProofOkAt: new Date(Date.now() - 19 * 3600_000) }],
+      ["sem prova confirmada", { domainProofOkAt: null }],
+    ] as const) {
+      test(`${label}: link e descadastro saem pelo host da plataforma, nunca pelo domínio`, async () => {
+        const { m, domain } = await sentWith({ ...panelOk, ...set });
+        expect(m.text).toContain("http://localhost:3000/c/");
+        expect(m.text).toContain("http://localhost:3000/sair/");
+        expect(m.text).not.toContain(domain);
+        expect(m.html).not.toContain(domain);
+      });
+    }
   });
 
   test("pix → link /o/<publicId>", async () => {

@@ -13,7 +13,7 @@ if (!ISOLATED) {
     const run = spawnSync(process.execPath, ["test", import.meta.path], { env: { ...process.env, DOMAIN_CARD_ISOLATED: "1" }, encoding: "utf8" });
     if (run.status !== 0) console.error(run.stdout, run.stderr);
     expect(run.status).toBe(0);
-    expect(run.stderr).toMatch(/\b13 pass\b/);
+    expect(run.stderr).toMatch(/\b17 pass\b/);
   }, 60_000);
 } else {
   await suite();
@@ -44,6 +44,20 @@ async function suite() {
     ...over,
   });
   const html = (view: Partial<View>) => renderToStaticMarkup(<DomainCard view={{ ...base, ...view }} checkoutHost="minhaloja.plataforma.example.com" slug="minhaloja" />);
+  const activeOf = (over: Partial<NonNullable<View["active"]>> = {}): NonNullable<View["active"]> => ({
+    domain: "checkout.loja.example.com",
+    display: "checkout.loja.example.com",
+    activatedAt: new Date(0),
+    issuing: false,
+    inUse: true,
+    slugHostUnreachable: false,
+    suspended: false,
+    proofFailing: false,
+    txt: { name: "_pingapay.checkout.loja.example.com", value: "token-ativo-456" },
+    cname: "cname.plataforma.example.com",
+    ip: "203.0.113.10",
+    ...over,
+  });
   const text = (h: string) => h.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 
   describe("DomainCard", () => {
@@ -59,7 +73,7 @@ async function suite() {
     });
 
     test("ativo: selo Ativo, botão de remover e o formulário de troca avisa que o atual segue valendo", () => {
-      const t = text(html({ active: { domain: "checkout.loja.example.com", display: "checkout.loja.example.com", activatedAt: new Date(0), issuing: false } }));
+      const t = text(html({ active: activeOf({ domain: "checkout.loja.example.com", display: "checkout.loja.example.com", activatedAt: new Date(0), issuing: false }) }));
       expect(t).toContain("Ativo");
       expect(t).toContain("Remover domínio");
       expect(t).toContain("Trocar de domínio");
@@ -68,13 +82,13 @@ async function suite() {
     });
 
     test("recém-ativado: 'Certificado em emissão' com a orientação de abrir o endereço", () => {
-      const t = text(html({ active: { domain: "checkout.loja.example.com", display: "checkout.loja.example.com", activatedAt: NOW, issuing: true } }));
+      const t = text(html({ active: activeOf({ domain: "checkout.loja.example.com", display: "checkout.loja.example.com", activatedAt: NOW, issuing: true }) }));
       expect(t).toContain("Certificado em emissão");
       expect(t).toContain("emitido no primeiro acesso");
     });
 
     test("Turnstile ligado: avisa que o endereço precisa ser liberado no antibot", () => {
-      const active = { domain: "checkout.loja.example.com", display: "checkout.loja.example.com", activatedAt: NOW, issuing: false };
+      const active = activeOf({ activatedAt: NOW });
       expect(text(html({ active, turnstile: true }))).toContain("Turnstile");
       expect(text(html({ active, turnstile: false }))).not.toContain("Turnstile");
     });
@@ -117,11 +131,50 @@ async function suite() {
       expect(withIp).toContain("203.0.113.10");
       expect(withIp).toContain("registro é do tipo A");
       const noIp = text(html({ pending: pending({ domain: "minhaloja.com.br", display: "minhaloja.com.br", apex: true, ip: null }) }));
-      expect(noIp).toContain("CNAME “achatado”");
+      expect(noIp).toContain("Prefira um subdomínio");
+    expect(noIp).not.toContain("achatado");
       expect(noIp).not.toContain("203.0.113.10");
     });
 
-    test("expirado: selo, explicação e a conferência manual continua", () => {
+    test("prova perdida: selo, texto de como reativar, TXT com o token e Verificar agora; a loja segue na plataforma", () => {
+    const t = text(html({ active: activeOf({ suspended: true, proofFailing: true }) }));
+    expect(t).toContain("Prova perdida");
+    expect(t).toContain("Domínio suspenso");
+    expect(t).toContain("minhaloja.plataforma.example.com");
+    expect(t).toContain("_pingapay.checkout.loja.example.com");
+    expect(t).toContain("token-ativo-456");
+    expect(t).toContain("Verificar agora");
+    expect(t).toContain("Remover domínio");
+    expect(t).not.toContain("Certificado em emissão");
+  });
+
+  test("sem prova confirmada nas últimas 18 h (domínio fora de uso): avisa que a loja usa o endereço da plataforma", () => {
+    const t = text(html({ active: activeOf({ inUse: false }) }));
+    expect(t).toContain("não foi confirmada nas últimas 18 horas");
+    expect(t).toContain("minhaloja.plataforma.example.com");
+    expect(text(html({ active: activeOf({ inUse: true }) }))).not.toContain("18 horas");
+  });
+
+  test("host da plataforma não atendido: avisa que os links de entrega não abrem e pede o suporte", () => {
+    const t = text(html({ active: activeOf({ slugHostUnreachable: true }) }));
+    expect(t).toContain("minhaloja.plataforma.example.com");
+    expect(t).toContain("ainda não está atendido");
+    expect(t).toContain("Fale com o suporte");
+    expect(text(html({ active: activeOf() }))).not.toContain("ainda não está atendido");
+  });
+
+  test("prova falhando dentro da tolerância: só um aviso (ainda ativo)", () => {
+    const t = text(html({ active: activeOf({ proofFailing: true }) }));
+    expect(t).toContain("Ativo");
+    expect(t).toContain("mais de 3 dias");
+    // O desafio foi invalidado: o card mostra o TXT NOVO e avisa que o antigo não vale mais.
+    expect(t).toContain("_pingapay.checkout.loja.example.com");
+    expect(t).toContain("token-ativo-456");
+    expect(t).toContain("o antigo não vale mais");
+    expect(t).not.toContain("Domínio suspenso");
+  });
+
+  test("expirado: selo, explicação e a conferência manual continua", () => {
       const t = text(html({ pending: pending({ status: "expired", checkedAt: NOW, missing: ["route_missing"] }) }));
       expect(t).toContain("Prazo encerrado");
       expect(t).toContain("Verificar agora");
@@ -136,7 +189,7 @@ async function suite() {
     });
 
     test("troca em andamento: o ativo aparece junto do pendente", () => {
-      const t = text(html({ active: { domain: "antigo.example.com", display: "antigo.example.com", activatedAt: new Date(0), issuing: false }, pending: pending() }));
+      const t = text(html({ active: activeOf({ domain: "antigo.example.com", display: "antigo.example.com", activatedAt: new Date(0), issuing: false }), pending: pending() }));
       expect(t).toContain("antigo.example.com");
       expect(t).toContain("Aguardando DNS");
       expect(t).toContain("Remover domínio");

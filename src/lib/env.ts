@@ -57,6 +57,9 @@ const schema = z.object({
     .min(1)
     .refine((v) => v.split(",").every((r) => isIp(r.trim())), "deve ser uma lista de IPs separada por vírgula (ex.: 1.1.1.1,8.8.8.8)")
     .optional(),
+  // Alerta de operador (log `domain.activations_burst`) quando as ativações de domínio próprio passam deste número por hora
+  // na plataforma (cota do Let's Encrypt). Não bloqueia. Padrão 20.
+  DOMAIN_ACTIVATIONS_ALERT: z.string().regex(/^\d{1,4}$/, "deve ser um número inteiro (ex.: 20)").transform(Number).optional(),
   DATABASE_URL: z.string().min(1),
   // Papel dono: só migrações, CLI store-create e testes (ver requireOwnerUrl em db/client.ts). Em produção o
   // entrypoint da imagem a remove do ambiente do servidor.

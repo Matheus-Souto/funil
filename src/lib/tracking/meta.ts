@@ -24,7 +24,7 @@ import { ActionError, defineAction } from "@/lib/actions/core";
 import { readAppWebhookConfig } from "@/lib/apps/config";
 import { withStore, type Tx } from "@/lib/db/client";
 import { appTrial, conversion, customer, integration, offer, orderItem, orders, store } from "@/lib/db/schema";
-import { storeBaseUrl } from "@/lib/delivery/links";
+import { storeAddrCols, storeBaseUrl } from "@/lib/delivery/links";
 import { env } from "@/lib/env";
 import { getIntegration, saveIntegration } from "@/lib/integrations";
 import { enqueue, type JobHandler } from "@/lib/jobs";
@@ -376,7 +376,7 @@ export const metaEventJob: JobHandler = async (j, signal) => {
     const pixelId = validPixel(of?.pixelId) ?? validPixel((conn.config as MetaConfig).pixelId);
     if (!of || !pixelId) return { skip: "sem_pixel" };
     const [c] = await tx.select({ email: customer.email, name: customer.name, phone: customer.phone }).from(customer).where(eq(customer.id, o.customerId));
-    const [s] = await tx.select({ domain: store.domain, slug: store.slug }).from(store).where(eq(store.id, storeId));
+    const [s] = await tx.select(storeAddrCols).from(store).where(eq(store.id, storeId));
     if (!c || !s) throw new Error("pedido sem cliente ou loja");
     const identity = o.appAccount !== null ? await appIdentity(tx, storeId, o.appAccount, of.appCode, o) : await downloadIdentity(tx, o);
 
@@ -507,7 +507,7 @@ async function startTrialJob(storeId: string, trialId: string, signal: AbortSign
       await forgetClient(tx);
       return { skip };
     }
-    const [s] = await tx.select({ domain: store.domain, slug: store.slug }).from(store).where(eq(store.id, storeId));
+    const [s] = await tx.select(storeAddrCols).from(store).where(eq(store.id, storeId));
     if (!s) throw new Error("teste sem loja");
     const userData: MetaUserData = { em: [tr.emailHash], external_id: [sha256(tr.account)] };
     if (tr.clientIp) userData.client_ip_address = tr.clientIp;

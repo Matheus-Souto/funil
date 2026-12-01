@@ -1,10 +1,11 @@
-import { count, eq, sql } from "drizzle-orm";
+import { and, count, eq, gt, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { ActionError } from "@/lib/actions/core";
 import { hashPassword } from "@/lib/auth/password";
 import { randomToken, timingSafeEqualStr } from "@/lib/crypto";
 import { db, ownerDb } from "@/lib/db/client";
 import { auditLog, membership, store, users } from "@/lib/db/schema";
+import { PROOF_VALID_MS, ownDomainInUse, storeAddrCols, type StoreAddr } from "@/lib/delivery/links";
 import { env, isLoopbackUrl } from "@/lib/env";
 import { log } from "@/lib/log";
 import { isPanelHost, normalizeHost } from "@/lib/hosts";
@@ -35,7 +36,18 @@ export async function resolveStore(
   }
   const h = normalizeHost(host);
   if (!h) return null;
-  const [byDomain] = await db.select(cols).from(store).where(eq(store.domain, h)).limit(1);
+  // Domínio do painel só roteia com a prova CONFIRMADA há até 18 h, sem falha em curso e sem suspensão; fora disso o host volta
+  // a 404 até a prova voltar. Domínio da CLI (sem prova) roteia sempre.
+  const proofOk = and(
+    isNull(store.domainSuspendedAt),
+    isNull(store.domainProofFailedAt),
+    gt(store.domainProofOkAt, new Date(Date.now() - PROOF_VALID_MS)),
+  );
+  const [byDomain] = await db
+    .select(cols)
+    .from(store)
+    .where(and(eq(store.domain, h), or(eq(store.domainByPanel, false), proofOk)))
+    .limit(1);
   if (byDomain) return byDomain;
   const base = opts.platformDomain ? normalizeHost(opts.platformDomain) : "";
   if (!base || !h.endsWith(`.${base}`)) return null;
@@ -258,7 +270,27 @@ export async function setStoreDomain(
         .for("update")
         .limit(1);
       if (!row) throw new ActionError("not_found", "Loja não encontrada");
-      await tx.update(store).set({ domain }).where(eq(store.id, row.id));
+      // A CLI troca ou remove o domínio sem prova de posse: zera tudo o que era do domínio anterior (token, prova, suspensão) e
+      // o pedido pendente, para nada do painel valer para o domínio novo.
+      await tx
+        .update(store)
+        .set({
+          domain,
+          domainToken: null,
+          domainByPanel: false,
+          domainProofOkAt: null,
+          domainProofPausedS: 0,
+          domainActivatedAt: null,
+          domainProofCheckedAt: null,
+          domainProofFailedAt: null,
+          domainSuspendedAt: null,
+          pendingDomain: null,
+          pendingDomainToken: null,
+          pendingDomainAt: null,
+          domainCheckedAt: null,
+          domainCheckError: null,
+        })
+        .where(eq(store.id, row.id));
       await tx.insert(auditLog).values({
         storeId: row.id,
         actor: { kind: "system" },
@@ -275,6 +307,12 @@ export async function setStoreDomain(
     }
     throw e;
   }
+}
+
+/** Endereço da loja (slug, domínio próprio e estado da prova): para montar URLs. A tabela `store` não tem RLS. */
+export async function getStoreAddr(storeId: string): Promise<StoreAddr | null> {
+  const [row] = await db.select(storeAddrCols).from(store).where(eq(store.id, storeId)).limit(1);
+  return row ?? null;
 }
 
 /** Cor da marca da loja no checkout (`null` = padrão). A tabela `store` não tem RLS. */
@@ -301,7 +339,15 @@ export async function storeCheckoutOrigins(
   opts: OriginsOptions = { mode: env.MODE, platformDomain: env.PLATFORM_DOMAIN, baseUrl: env.BASE_URL },
 ): Promise<string[]> {
   const [row] = await db
-    .select({ id: store.id, slug: store.slug, domain: store.domain })
+    .select({
+      id: store.id,
+      slug: store.slug,
+      domain: store.domain,
+      domainByPanel: store.domainByPanel,
+      domainProofOkAt: store.domainProofOkAt,
+      domainProofFailedAt: store.domainProofFailedAt,
+      domainSuspendedAt: store.domainSuspendedAt,
+    })
     .from(store)
     .where(eq(store.id, storeId))
     .limit(1);
@@ -314,7 +360,8 @@ export async function storeCheckoutOrigins(
     if (o) origins.push(o);
     else log.warn("origens do checkout: host da loja descartado por formato inválido", { storeId });
   };
-  if (row.domain) add("https", row.domain.toLowerCase());
+  // Domínio do painel sem prova confirmada (há mais de 18 h, falhando ou suspenso): sai da origem confiável do cartão.
+  if (row.domain && ownDomainInUse(row)) add("https", row.domain.toLowerCase());
   if (opts.platformDomain) {
     const dev = base.protocol === "http:" && isLoopbackUrl(base.origin);
     add(dev ? "http" : "https", `${row.slug}.${opts.platformDomain.toLowerCase()}`, dev ? base.port : "", row.slug);

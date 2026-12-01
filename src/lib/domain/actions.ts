@@ -7,8 +7,9 @@ import { ActionError, defineAction } from "@/lib/actions/core";
 import { db } from "@/lib/db/client";
 import { store } from "@/lib/db/schema";
 import { checkRateLimit } from "@/lib/payments/ratelimit";
-import { applyDnsCheck, currentDomainConfig, dnsCheckPending, getDomainView, removeDomain, requestDomain, type CheckOutcome, type DomainConfig, type DomainView } from "./core";
+import { applyDnsCheck, applyProofCheck, currentDomainConfig, dnsCheckPending, getDomainView, removeDomain, requestDomain, type CheckOutcome, type DomainConfig, type DomainView, type ProofOutcome } from "./core";
 import { createResolver, type DnsLookup, type DnsResult } from "./dns";
+import { recordSlugHostCheck } from "./readiness";
 
 /** Pedidos de domínio e conferências manuais por loja e por hora. */
 export const REQUESTS_PER_HOUR = 10;
@@ -72,34 +73,54 @@ export const requestStoreDomain = defineAction({
   },
 });
 
-interface Prepared {
-  checked: { domain: string; token: string };
-  result: DnsResult;
-}
+type Prepared = { kind: "pending" | "active"; checked: { domain: string; token: string }; result: DnsResult };
 
 export const verifyStoreDomain = defineAction({
   name: "store.verifyDomain",
-  description: "Confere agora o DNS do domínio pendente (TXT de posse e CNAME/A). Se tudo confere, o domínio vira o ativo.",
-  input: z.object({}),
+  description:
+    "Confere agora o DNS do domínio pendente (TXT de posse e CNAME/A): se tudo confere, vira o ativo. Sem pedido pendente, reconfere a prova do domínio ativo (reativa um domínio suspenso por prova perdida).",
+  /** `pending` (pedido em andamento) ou `active` (prova do domínio ativo). Omitido: o pendente, se houver, senão o ativo. */
+  input: z.object({ target: z.enum(["pending", "active"]).optional() }),
   permission: "domain.manage",
-  // Ativação e falhas de conferência têm a trilha própria (`store.domainActivated`); a conferência em si é rotina.
+  // Ativação, suspensão e reativação têm a trilha própria (`store.domain*`); a conferência em si é rotina.
   audit: false,
-  async prepare(call): Promise<Prepared> {
+  async prepare(call, input): Promise<Prepared> {
     const cfg = requireConfig();
     await limit(`domain:verify:${call.storeId}`, VERIFIES_PER_HOUR, "verificações");
     const [row] = await db
-      .select({ domain: store.pendingDomain, token: store.pendingDomainToken })
+      .select({ pending: store.pendingDomain, pendingToken: store.pendingDomainToken, domain: store.domain, token: store.domainToken })
       .from(store)
       .where(eq(store.id, call.storeId))
       .limit(1);
-    if (!row?.domain || !row.token) throw new ActionError("not_found", "Nenhum domínio pendente para verificar");
-    const checked = { domain: row.domain, token: row.token };
-    return { checked, result: await dnsCheckPending(checked, cfg, dnsFor(cfg)) };
+    let kind: Prepared["kind"];
+    let checked: Prepared["checked"];
+    if (input.target !== "active" && row?.pending && row.pendingToken) {
+      kind = "pending";
+      checked = { domain: row.pending, token: row.pendingToken };
+    } else if (input.target !== "pending" && row?.domain && row.token) {
+      kind = "active";
+      checked = { domain: row.domain, token: row.token };
+    } else throw new ActionError("not_found", "Nenhum domínio para verificar");
+    return { kind, checked, result: await dnsCheckPending(checked, cfg, dnsFor(cfg)) };
   },
-  async run(ctx, _input, prepared): Promise<{ outcome: CheckOutcome; view: DomainView }> {
+  async run(ctx, _input, prepared): Promise<{ outcome: CheckOutcome; proof: ProofOutcome | null; view: DomainView }> {
     const cfg = requireConfig();
-    const outcome = await applyDnsCheck(ctx.tx, ctx.storeId, prepared.checked, prepared.result, { actor: ctx.actor, origin: ctx.origin });
-    return { outcome, view: await getDomainView(ctx.tx, ctx.storeId, cfg) };
+    const who = { actor: ctx.actor, origin: ctx.origin };
+    if (prepared.kind === "active") {
+      const proof = await applyProofCheck(ctx.tx, ctx.storeId, prepared.checked, prepared.result, who);
+      const outcome: CheckOutcome = { state: "waiting", domain: proof.domain, problems: prepared.result.problems };
+      return { outcome, proof, view: await getDomainView(ctx.tx, ctx.storeId, cfg) };
+    }
+    const outcome = await applyDnsCheck(ctx.tx, ctx.storeId, prepared.checked, prepared.result, who);
+    return { outcome, proof: null, view: await getDomainView(ctx.tx, ctx.storeId, cfg) };
+  },
+  // Depois do commit (rede fora da transação): ativou ou reativou → o host da plataforma da loja, que serve os links com
+  // segredo, está atendido? Só o host da PLATAFORMA; falha vira aviso no card e log de operador, sem desfazer a ativação.
+  async afterCommit(call, _input, output) {
+    const cfg = currentDomainConfig();
+    if (!cfg || !(output.outcome.state === "active" || output.proof?.state === "reactivated")) return;
+    const [s] = await db.select({ slug: store.slug }).from(store).where(eq(store.id, call.storeId)).limit(1);
+    if (s) await recordSlugHostCheck(call.storeId, s.slug, cfg.platformDomain);
   },
 });
 

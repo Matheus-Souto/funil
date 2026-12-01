@@ -309,6 +309,27 @@
       "when": 1796050231388,
       "tag": "0043_store_domain_pending",
       "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1796071867886,
+      "tag": "0044_domain_proof_reverify",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1796079809080,
+      "tag": "0045_domain_proof_ok",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "7",
+      "when": 1796082792094,
+      "tag": "0046_domain_slug_host",
+      "breakpoints": true
     }
   ]
 }
