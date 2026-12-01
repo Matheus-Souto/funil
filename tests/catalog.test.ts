@@ -437,7 +437,7 @@ describe("offers", () => {
     }
     for (const changes of [{ appAccount: null }, { appSessionId: null }]) {
       await expectCheckViolation(withStore(storeId, (tx) => tx.update(orders)
-        .set(changes).where(eq(orders.id, orderId))), "orders_app_account_session_check");
+        .set(changes).where(eq(orders.id, orderId))), "orders_app_origin_check");
     }
     for (const event of [{ eventType: "ping", orderId }, { eventType: "pagamento.confirmado", orderId: null }]) {
       await expectCheckViolation(withStore(storeId, (tx) => tx.insert(appWebhookDelivery).values({

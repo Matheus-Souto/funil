@@ -4,14 +4,22 @@
 // para repassar o caminho pedido ao layout de /admin (redirecionamento do MODE=multi para o host do painel), sem CSP.
 // Inventário e justificativa de cada script: docs/seguranca-pagamento.md.
 import { NextResponse, type NextRequest } from "next/server";
+import { runAction } from "@/lib/actions/core";
+import { checkoutEmbedAncestors } from "@/lib/apps/embed";
 import { cardServiceConfigured, env } from "@/lib/env";
 import { PANEL_PATH_HEADER } from "@/lib/hosts";
+import { log } from "@/lib/log";
+import { resolveStore } from "@/lib/stores";
 
 /**
  * Política das páginas do comprador. `turnstile`: o desafio da Cloudflare pode ser carregado no checkout.
  * `cardOrigin` (com o serviço de cartão configurado): o formulário do cartão vem em iframe desse domínio.
  */
-export function buyerCsp(nonce: string, opts: { dev: boolean; turnstile: boolean; cardOrigin?: string }): string {
+/**
+ * `frameAncestors`: checkout embutido (sessão criada com `embutido: true`), as origens dos Hosts de retorno do app que
+ * podem emoldurar a página. Ausente ou vazio: `'none'`, como sempre.
+ */
+export function buyerCsp(nonce: string, opts: { dev: boolean; turnstile: boolean; cardOrigin?: string; frameAncestors?: string[] }): string {
   const scripts = ["'self'", `'nonce-${nonce}'`, "https://connect.facebook.net"];
   if (opts.turnstile) scripts.push("https://challenges.cloudflare.com");
   // Só em `next dev`: o React usa eval para as pilhas de erro (não em produção).
@@ -24,7 +32,7 @@ export function buyerCsp(nonce: string, opts: { dev: boolean; turnstile: boolean
     "connect-src 'self' https://www.facebook.com https://connect.facebook.net",
     "img-src 'self' data: https://www.facebook.com",
     ...(frames.length > 0 ? [`frame-src ${frames.join(" ")}`] : []),
-    "frame-ancestors 'none'",
+    `frame-ancestors ${opts.frameAncestors && opts.frameAncestors.length > 0 ? opts.frameAncestors.join(" ") : "'none'"}`,
     "base-uri 'none'",
     "form-action 'self'",
     "object-src 'none'",
@@ -44,7 +52,26 @@ export function buyerReferrerPolicy(pathname: string, search: URLSearchParams): 
   return null;
 }
 
-export function proxy(request: NextRequest): NextResponse {
+/**
+ * Origens que podem emoldurar esta página: só com `embed=1` e só para a sessão embutida (`/c/…?s=`) ou o pedido dela
+ * (`/o/<pedido>`); a regra fica na ação `checkout.embedAncestors`. Falha ao consultar: nenhuma (fica `'none'`).
+ */
+export async function embedAncestors(request: NextRequest): Promise<string[]> {
+  const { pathname, searchParams } = request.nextUrl;
+  if (searchParams.get("embed") !== "1") return [];
+  const input = pathname.startsWith("/c/") && searchParams.get("s") ? { sessionId: searchParams.get("s")! } : pathname.startsWith("/o/") ? { publicId: decodeURIComponent(pathname.slice(3).split("/")[0] ?? "") } : null;
+  if (!input) return [];
+  try {
+    const store = await resolveStore(request.headers.get("host") ?? "");
+    if (!store) return [];
+    return await runAction(checkoutEmbedAncestors, { storeId: store.id, actor: { kind: "public" }, origin: "public" }, input);
+  } catch (e) {
+    log.warn("checkout embutido: origens não conferidas; página sem moldura", { error: e });
+    return [];
+  }
+}
+
+export async function proxy(request: NextRequest): Promise<NextResponse> {
   // Painel: só repassa o caminho e a query pedidos (sobrescrevendo qualquer valor vindo de fora) para o layout de /admin,
   // que manda para o host do painel no MODE=multi (`adminHostRedirect`). O redirecionamento não sai daqui: o Next
   // relativiza o Location de um redirecionamento do proxy para o mesmo host em que o servidor escuta. Sem CSP aqui.
@@ -58,6 +85,7 @@ export function proxy(request: NextRequest): NextResponse {
     dev: process.env.NODE_ENV === "development",
     turnstile: Boolean(env.TURNSTILE_SITE_KEY),
     cardOrigin: cardServiceConfigured(env) ? env.CARD_ORIGIN : undefined,
+    frameAncestors: await embedAncestors(request),
   });
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set("content-security-policy", csp);

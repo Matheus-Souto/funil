@@ -7,8 +7,10 @@ import { getPublicOffer } from "@/lib/catalog/offers";
 import { checkoutMethods } from "@/lib/checkout";
 import { clientIpFrom } from "@/lib/client-ip";
 import { cardServiceConfigured, env } from "@/lib/env";
-import { getStoreBrandColor, resolveStore } from "@/lib/stores";
+import { signFrameAncestors } from "@/lib/payments/card-ancestors";
+import { getStoreCheckoutLook, resolveStore } from "@/lib/stores";
 import { parseTouch } from "@/lib/tracking/touch";
+import { EmbedBridge } from "../../(design)/embed-bridge";
 import { BuyerShell } from "../../(design)/shell";
 import { appGate } from "./app-gate";
 import { AppSessionBlocked, CheckoutForm } from "./checkout-form";
@@ -46,17 +48,20 @@ export default async function CheckoutPage({ params, searchParams }: { params: P
     if (e instanceof ActionError && (e.code === "not_found" || e.code === "invalid_input")) notFound();
     throw e;
   }
-  const brandColor = await getStoreBrandColor(store.id);
+  const { brandColor, theme } = await getStoreCheckoutLook(store.id);
   // `?s=` decide a tela antes de qualquer formulário ou analytics (app-gate.ts).
   const app = await appGate(store.id, slug, offer.delivery, firstParam(sp.s));
+  const wantsEmbed = firstParam(sp.embed) === "1";
   if (app && "blocked" in app) {
     return (
-      <BuyerShell storeName={store.name} brandColor={brandColor}>
+      <BuyerShell storeName={store.name} brandColor={brandColor} theme={theme} embed={wantsEmbed}>
         <AppSessionBlocked offerName={offer.name} message={app.blocked} />
       </BuyerShell>
     );
   }
   const appSession = app?.session ?? null;
+  // Checkout embutido: só a sessão criada como embutida (a CSP do proxy já só deixa emoldurar essa).
+  const embedOrigin = wantsEmbed ? (appSession?.embedOrigin ?? null) : null;
   const jar = await cookies();
   // Toque: `ft` (primeiro toque do t.js) + parâmetros desta URL; fbc/fbp dos cookies do Pixel (ou do fbclid).
   const { first, last, ref } = parseTouch(urlOf(slug, sp), { _fbc: jar.get("_fbc")?.value, _fbp: jar.get("_fbp")?.value });
@@ -74,8 +79,12 @@ export default async function CheckoutPage({ params, searchParams }: { params: P
   // não há cupom (o preço é o da oferta).
   const coupon = appSession ? null : await initialCoupon(store.id, slug, sp.cupom, clientIpFrom(h, env.TRUST_PROXY));
 
+  // Embutido: o iframe do cartão também precisa autorizar o app na cadeia de molduras (origens assinadas para o `card`).
+  const ancestors = embedOrigin && cardOrigin ? `?a=${encodeURIComponent(signFrameAncestors(store.id, [embedOrigin], env.CARD_TICKET_KEY!))}` : "";
+
   return (
-    <BuyerShell storeName={store.name} brandColor={brandColor}>
+    <BuyerShell storeName={store.name} brandColor={brandColor} theme={theme} embed={embedOrigin !== null}>
+      {embedOrigin ? <EmbedBridge origin={embedOrigin} /> : null}
       {/* InitiateCheckout do navegador: o valor que a pessoa vai pagar (com o cupom do `?cupom=` já aplicado). Pelo app,
           sem Pixel na página: ele manda a URL inteira ao Meta, e o `?s=` dá acesso ao nome e ao e-mail da sessão. O
           InitiateCheckout sai do servidor quando o pedido é criado. */}
@@ -91,10 +100,11 @@ export default async function CheckoutPage({ params, searchParams }: { params: P
         lead={lead}
         appSession={appSession}
         turnstileSiteKey={env.TURNSTILE_SITE_KEY ?? null}
+        embedOrigin={embedOrigin}
         brandColor={brandColor}
         cardFrame={
           cardOrigin !== null && methods.includes("card")
-            ? { origin: cardOrigin, src: `${cardOrigin}/form/${encodeURIComponent(store.id)}` }
+            ? { origin: cardOrigin, src: `${cardOrigin}/form/${encodeURIComponent(store.id)}${ancestors}` }
             : null
         }
       />

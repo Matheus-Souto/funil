@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { boolean, check, foreignKey, index, integer, jsonb, pgTable, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
-import { appCheckoutSession } from "./apps";
+import { appCheckoutSession, appSubscription } from "./apps";
 import { offer, product } from "./catalog";
 import { coupon } from "./coupons";
 import { store } from "./core";
@@ -56,6 +56,16 @@ export const orders = pgTable(
     discountCents: integer("discount_cents").notNull().default(0),
     appAccount: text("app_account"),
     appSessionId: uuid("app_session_id"),
+    /** Oferta de quantidade: quantos itens (créditos) o pedido compra; o total é quantidade × preço da faixa. */
+    quantity: integer("quantity"),
+    /** Assinatura do app a que o pedido pertence: o 1º pedido (escolheu renovação) ou o de um ciclo (`renewal`). */
+    appSubscriptionId: uuid("app_subscription_id"),
+    /** Cobrança de um ciclo depois do primeiro (nasce do webhook do Asaas, sem sessão). */
+    renewal: boolean("renewal").notNull().default(false),
+    /** Upgrade (troca para um plano maior): o pedido cobra a diferença proporcional, não o preço da oferta. */
+    upgrade: boolean("upgrade").notNull().default(false),
+    /** Upgrade de quem tem renovação automática: a assinatura que muda para a oferta deste pedido na confirmação. */
+    upgradeSubscriptionId: uuid("upgrade_subscription_id"),
     manualAmountCents: integer("manual_amount_cents"),
     hasBump: boolean("has_bump").notNull().default(false),
     expiresAt: timestamp("expires_at", { withTimezone: true }),
@@ -77,7 +87,14 @@ export const orders = pgTable(
     check("orders_method_check", sql`${t.method} in ('pix_manual','pix_asaas','card_asaas')`),
     check("orders_amounts_check", sql`${t.subtotalCents} > 0 and ${t.totalCents} > 0`),
     check("orders_discount_nonneg_check", sql`${t.discountCents} >= 0`),
-    check("orders_app_account_session_check", sql`(${t.appAccount} is null) = (${t.appSessionId} is null)`),
+    // Pedido de app nasce de uma sessão (checkout) ou de uma assinatura (ciclo); pedido sem conta não tem nenhum dos dois.
+    check("orders_app_origin_check", sql`(${t.appAccount} is null) = (${t.appSessionId} is null and ${t.appSubscriptionId} is null)`),
+    check("orders_renewal_check", sql`not ${t.renewal} or (${t.appSubscriptionId} is not null and ${t.appSessionId} is null)`),
+    check("orders_quantity_check", sql`${t.quantity} is null or ${t.quantity} >= 1`),
+    check("orders_upgrade_check", sql`(${t.upgradeSubscriptionId} is null or ${t.upgrade}) and not (${t.upgrade} and ${t.renewal})`),
+    foreignKey({ columns: [t.storeId, t.upgradeSubscriptionId], foreignColumns: [appSubscription.storeId, appSubscription.id], name: "orders_upgrade_subscription_fk" }),
+    foreignKey({ columns: [t.storeId, t.appSubscriptionId], foreignColumns: [appSubscription.storeId, appSubscription.id], name: "orders_app_subscription_fk" }),
+    index("orders_app_subscription_idx").on(t.appSubscriptionId).where(sql`${t.appSubscriptionId} is not null`),
     check("orders_app_account_check", sql`char_length(${t.appAccount}) between 1 and 64`),
     check(
       "orders_discount_check",

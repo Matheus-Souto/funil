@@ -330,6 +330,13 @@
       "when": 1796082792094,
       "tag": "0046_domain_slug_host",
       "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1796156933201,
+      "tag": "0047_apps_recorrencia",
+      "breakpoints": true
     }
   ]
 }

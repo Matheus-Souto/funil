@@ -2,12 +2,13 @@ import { notFound } from "next/navigation";
 import { ActionError, runAction } from "@/lib/actions/core";
 import { hasPermission } from "@/lib/actions/permissions";
 import { getPanelIdentity, requirePanelActor } from "@/lib/auth/session";
-import { getOffer } from "@/lib/catalog/offers";
+import { getOffer, listOffers } from "@/lib/catalog/offers";
 import { listProducts } from "@/lib/catalog/products";
 import { storeBaseUrl } from "@/lib/delivery/links";
 import { cardServiceConfigured, env } from "@/lib/env";
 import { firstParam } from "@/lib/panel-params";
 import type { ProductRef } from "@/lib/catalog/offer-products";
+import { AppBillingCard, type AppBilling, type PairOption } from "./app-billing";
 import { OfferEditor, type OfferData, type ProductOption } from "./editor";
 import s from "../../../panel.module.css";
 
@@ -34,6 +35,7 @@ export default async function OfferPage({
 
   let offer: OfferData | null = null;
   let offerProducts: ProductRef[] = [];
+  let billing: AppBilling | null = null;
   if (!isNew) {
     try {
       const o = await runAction(getOffer, call, { id });
@@ -55,6 +57,19 @@ export default async function OfferPage({
         active: o.active,
       };
       offerProducts = [...o.products, ...(o.bump?.products ?? [])];
+      if (o.delivery === "app") {
+        billing = {
+          id: o.id,
+          cycle: (o.cycle as AppBilling["cycle"]) ?? null,
+          recurrence: o.recurrence === "optional" ? "optional" : "none",
+          quantity:
+            o.priceTiers !== null && o.quantityMin !== null && o.quantityMax !== null
+              ? { min: o.quantityMin, max: o.quantityMax, tiers: o.priceTiers as { min: number; unitCents: number }[] }
+              : null,
+          pairOfferId: o.pairOfferId,
+          hasOrders: o.hasOrders,
+        };
+      }
     } catch (e) {
       if (e instanceof ActionError && e.code === "not_found") notFound();
       throw e;
@@ -67,6 +82,10 @@ export default async function OfferPage({
     ...offerProducts.filter((p) => !live.some((l) => l.id === p.id)).map((p) => ({ id: p.id, name: p.name, deleted: p.deletedAt !== null })),
   ];
   const ident = await getPanelIdentity(panel);
+  // Oferta par: outra oferta de app (com ou sem ciclo ainda; o servidor exige ciclo ao salvar).
+  const pairOptions: PairOption[] = billing
+    ? (await runAction(listOffers, call, {})).filter((o) => o.delivery === "app" && o.id !== billing!.id).map((o) => ({ id: o.id, name: o.name }))
+    : [];
   return (
     <div className={s.editorCol}>
       <OfferEditor
@@ -79,6 +98,7 @@ export default async function OfferPage({
         cardAvailable={cardServiceConfigured(env)}
         created={!isNew && firstParam((await searchParams).criada) === "1"}
       />
+      {billing ? <AppBillingCard initial={billing} pairOptions={pairOptions} canWrite={hasPermission(role, "offers.write")} /> : null}
     </div>
   );
 }

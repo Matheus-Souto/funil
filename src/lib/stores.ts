@@ -316,6 +316,12 @@ export async function getStoreAddr(storeId: string): Promise<StoreAddr | null> {
 }
 
 /** Cor da marca da loja no checkout (`null` = padrão). A tabela `store` não tem RLS. */
+/** Aparência do checkout da loja: a cor da marca e o tema (claro ou escuro). */
+export async function getStoreCheckoutLook(storeId: string): Promise<{ brandColor: string | null; theme: "light" | "dark" }> {
+  const [row] = await db.select({ brandColor: store.brandColor, theme: store.checkoutTheme }).from(store).where(eq(store.id, storeId)).limit(1);
+  return { brandColor: row?.brandColor ?? null, theme: row?.theme === "dark" ? "dark" : "light" };
+}
+
 export async function getStoreBrandColor(storeId: string): Promise<string | null> {
   const [row] = await db.select({ brandColor: store.brandColor }).from(store).where(eq(store.id, storeId)).limit(1);
   return row?.brandColor ?? null;

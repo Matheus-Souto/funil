@@ -4,9 +4,12 @@ import { notFound } from "next/navigation";
 import { getOrderPublic, type OrderPublic } from "@/lib/checkout";
 import { getStoreAddr } from "@/lib/stores";
 import { brl, dateTimeSP, splitUniqueAmount, validUntilSP } from "@/lib/format";
-import { getStoreBrandColor, resolveStore } from "@/lib/stores";
+import { runAction } from "@/lib/actions/core";
+import { checkoutEmbedAncestors } from "@/lib/apps/embed";
+import { getStoreCheckoutLook, resolveStore } from "@/lib/stores";
 import s from "../../(design)/buyer.module.css";
 import { Icon } from "../../(design)/icons";
+import { EmbedBridge, type EmbedEvent } from "../../(design)/embed-bridge";
 import { BuyerShell } from "../../(design)/shell";
 import { APP_ACCESS_TEXT } from "../../c/[slug]/texts";
 import { regeneratePixAction } from "./actions";
@@ -27,7 +30,8 @@ export default async function OrderPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const { publicId } = await params;
-  const pixNotice = (await searchParams).pix;
+  const sp = await searchParams;
+  const pixNotice = sp.pix;
   const store = await resolveStore((await headers()).get("host") ?? "");
   if (!store) notFound();
   const found = await getOrderPublic(store.id, publicId);
@@ -35,11 +39,21 @@ export default async function OrderPage({
   // Com domínio ativado pelo painel, os links que levam a sessão do app (`?s=`) saem pelo host da plataforma, nunca pelo
   // domínio da loja (que pode mudar de dono): ver `novaTentativaOrigemDe`.
   const addr = await getStoreAddr(store.id);
-  const order: PageOrder = { ...found, novaTentativaOrigem: addr ? novaTentativaOrigemDe(addr) : null };
-  const brandColor = await getStoreBrandColor(store.id);
+  // Checkout embutido: só o pedido de uma sessão embutida (a mesma regra da CSP); o `postMessage` vai à origem do retorno.
+  const embedOrigin =
+    sp.embed === "1" && found.app?.returnUrl
+      ? (await runAction(checkoutEmbedAncestors, { storeId: store.id, actor: { kind: "public" }, origin: "public" }, { publicId })).length > 0
+        ? new URL(found.app.returnUrl).origin
+        : null
+      : null;
+  const order: PageOrder = { ...found, novaTentativaOrigem: addr ? novaTentativaOrigemDe(addr) : null, embed: embedOrigin !== null };
+  const { brandColor, theme } = await getStoreCheckoutLook(store.id);
+  const event: EmbedEvent | null =
+    order.status === "paid" ? { tipo: "pago", pedido: publicId } : order.status === "pending" && order.pix ? { tipo: "pix_gerado" } : null;
 
   return (
-    <BuyerShell storeName={store.name} brandColor={brandColor}>
+    <BuyerShell storeName={store.name} brandColor={brandColor} theme={theme} embed={embedOrigin !== null}>
+      {embedOrigin ? <EmbedBridge origin={embedOrigin} event={event} /> : null}
       {order.status === "pending" ? <OrderLive publicId={publicId} status={order.status} sessionClosed={order.app?.sessionClosed ?? null} /> : null}
       <OrderBody order={order} storeName={store.name} publicId={publicId} pixNotice={typeof pixNotice === "string" ? pixNotice : undefined} />
     </BuyerShell>
@@ -319,7 +333,7 @@ function ThankYou({ order, storeName, publicId }: { order: PageOrder; storeName:
               </p>
             </div>
           </div>
-          {order.app?.returnUrl ? (
+          {order.app?.returnUrl && !order.embed ? (
             <a className={`${s.btn} ${s.btnLg} ${s.btnFull} ${s.mt12}`} href={order.app.returnUrl}>
               Voltar ao app
             </a>
@@ -379,7 +393,7 @@ function BackToApp({ order }: { order: PageOrder }) {
     <>
       <p className={`${s.p0} ${s.muted}`}>Para pagar de novo, abra o pagamento outra vez pelo app.</p>
       {order.app?.returnUrl ? (
-        <a className={`${s.btn} ${s.btnLg} ${s.btnFull}`} href={order.app.returnUrl}>
+        <a className={`${s.btn} ${s.btnLg} ${s.btnFull}`} href={order.app.returnUrl} target={order.embed ? "_top" : undefined}>
           Voltar ao app
         </a>
       ) : null}
@@ -409,7 +423,7 @@ function AppSessionClosed({ order, closed }: { order: PageOrder; closed: "paid" 
       </div>
       {order.app?.returnUrl ? (
         <section className={`${s.card} ${s.actions}`}>
-          <a className={`${s.btn} ${s.btnLg} ${s.btnFull}`} href={order.app.returnUrl}>
+          <a className={`${s.btn} ${s.btnLg} ${s.btnFull}`} href={order.app.returnUrl} target={order.embed ? "_top" : undefined}>
             Voltar ao app
           </a>
         </section>

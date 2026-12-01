@@ -63,9 +63,12 @@ export const store = pgTable(
     recoveryPix: boolean("recovery_pix").notNull().default(true),
     recoveryCard: boolean("recovery_card").notNull().default(true),
     acceptCnpj: boolean("accept_cnpj").notNull().default(false),
+    /** Tema do checkout (página do comprador): `light` (padrão) ou `dark`. A cor da marca vale nos dois. */
+    checkoutTheme: text("checkout_theme").notNull().default("light"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
+    check("store_checkout_theme_check", sql`${t.checkoutTheme} in ('light','dark')`),
     check("store_email_provider_check", sql`${t.emailProvider} in ('smtp','resend')`),
     check("store_lead_capture_check", sql`not ${t.leadCapture} or ${t.privacyEmail} is not null`),
     // Pendente e token andam juntos: sem os dois, nenhum dos dois.

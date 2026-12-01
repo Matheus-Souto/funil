@@ -1,6 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import { ActionError, type Ctx } from "@/lib/actions/core";
-import { enqueueAppNotice, enqueueAppPaid } from "@/lib/apps/events";
+import { enqueueAppNotice, enqueueAppPaid, onAppOrderExpired } from "@/lib/apps/events";
 import { orders } from "@/lib/db/schema";
 import { enqueue } from "@/lib/jobs";
 import { log } from "@/lib/log";
@@ -75,6 +75,9 @@ export async function transitionOrder(
     // Pedido de app não tem link para revogar: o app é avisado e decide (tirar créditos, encerrar o plano).
     if (isApp) await enqueueAppNotice(ctx.tx, storeId, orderId, to === "refunded" ? "pagamento.reembolsado" : "pagamento.contestado");
     else await enqueue(ctx.tx, { storeId, type: "revoke_downloads", payload: { orderId } });
+  } else if (to === "expired" && isApp) {
+    // Ciclo de assinatura vencido sem pagamento: a assinatura fica atrasada e o app é avisado.
+    await onAppOrderExpired(ctx.tx, storeId, orderId);
   }
   log.info("pedido mudou de estado", { orderId, from, to, reason });
   return { changed: true };

@@ -27,7 +27,8 @@ import { z } from "zod";
 import { ActionError, defineAction } from "@/lib/actions/core";
 import { alertSeller } from "@/lib/alerts";
 import { withStore, type Tx } from "@/lib/db/client";
-import { appWebhookDelivery, job, offer, orders } from "@/lib/db/schema";
+import { appSubscription, appWebhookDelivery, job, offer, orders } from "@/lib/db/schema";
+import { addCycle, CYCLE_LABEL, isCycle } from "./cycle";
 import { isPublicAddress } from "@/lib/delivery/mailer";
 import { env } from "@/lib/env";
 import { readIntegration } from "@/lib/integrations";
@@ -39,9 +40,12 @@ export {
   APP_WEBHOOK_BACKOFF_SECONDS,
   APP_WEBHOOK_MAX_ATTEMPTS,
   appEventId,
+  appSubscriptionEventId,
   enqueueAppNotice,
+  enqueueSubscriptionNotice,
   type AppEventType,
   type AppPaymentEventType,
+  type AppSubscriptionEventType,
 } from "./events";
 
 /** O app precisa responder 2xx neste prazo (resolução do nome incluída). */
@@ -246,8 +250,9 @@ type Delivery = typeof appWebhookDelivery.$inferSelect;
 const METHOD: Record<string, string> = { pix_asaas: "pix", pix_manual: "pix", card_asaas: "cartao" };
 
 /**
- * Dados do pedido para o corpo: só a conta, o pedido público, o código do app, o valor, o método, quando pagou e a
- * sequência. Não dependem do estado de agora (uma confirmação enviada depois do reembolso é a mesma confirmação).
+ * Dados do pedido para o corpo: a conta, o pedido público, o código do app, o valor, o método, quando pagou, a sequência
+ * e (fase 2, sempre presentes) a quantidade, a assinatura, se é renovação e até quando o pagamento cobre o plano. Não
+ * dependem do estado de agora (uma confirmação enviada depois do reembolso é a mesma confirmação).
  */
 async function orderData(tx: Tx, d: Delivery): Promise<Record<string, unknown> | null> {
   const [row] = await tx
@@ -257,12 +262,23 @@ async function orderData(tx: Tx, d: Delivery): Promise<Record<string, unknown> |
       totalCents: orders.totalCents,
       method: orders.method,
       paidAt: orders.paidAt,
+      quantity: orders.quantity,
+      renewal: orders.renewal,
+      upgrade: orders.upgrade,
+      subscriptionId: orders.appSubscriptionId,
       appCode: offer.appCode,
+      cycle: offer.cycle,
     })
     .from(orders)
     .innerJoin(offer, eq(offer.id, orders.offerId))
     .where(eq(orders.id, d.orderId!));
   if (!row || row.account === null) return null;
+  let assinatura: string | null = null;
+  if (row.subscriptionId) {
+    // O 1º pedido de quem escolheu renovação já leva o id (o `assinatura.criada` vem logo depois, em outra sequência).
+    const [sub] = await tx.select({ publicId: appSubscription.publicId }).from(appSubscription).where(eq(appSubscription.id, row.subscriptionId));
+    assinatura = sub?.publicId ?? null;
+  }
   const dados: Record<string, unknown> = {
     conta: row.account,
     pedido: row.publicId,
@@ -272,10 +288,45 @@ async function orderData(tx: Tx, d: Delivery): Promise<Record<string, unknown> |
     pago_em: row.paidAt ? row.paidAt.toISOString() : null,
     // Ordem do aviso dentro do pedido: o app descarta um aviso com sequência menor que a última que aplicou.
     sequencia: d.sequence,
+    quantidade: row.quantity,
+    assinatura,
+    renovacao: row.renewal,
+    // Troca para um plano maior (diferença proporcional): o app mantém o fim do período que já tinha.
+    upgrade: row.upgrade,
+    // Até quando este pagamento cobre o plano: o ciclo da oferta a partir do `pago_em` (nulo sem ciclo, sem pagamento ou
+    // no upgrade).
+    periodo_fim: row.paidAt && isCycle(row.cycle) && !row.upgrade ? addCycle(row.paidAt, row.cycle).toISOString() : null,
   };
   // Soma devolvida até esta ocorrência, gravada na linha quando ela nasceu: as novas tentativas mandam o mesmo valor.
   if (d.eventType === "pagamento.reembolso_parcial") dados.valor_estornado_centavos = d.refundedCents;
   return dados;
+}
+
+/**
+ * Dados dos avisos `assinatura.*`: a conta, a assinatura pública, o código do app, o método, o ciclo, a próxima cobrança
+ * (gravada no aviso quando ele nasceu) e, no cancelamento, o motivo. `pedido` é sempre nulo; a sequência é a da
+ * assinatura.
+ */
+async function subscriptionData(tx: Tx, d: Delivery): Promise<Record<string, unknown> | null> {
+  // `assinatura.alterada`: o código e o ciclo são os da oferta NOVA (gravada no aviso); os demais, os da assinatura.
+  const [row] = await tx
+    .select({ account: appSubscription.account, publicId: appSubscription.publicId, method: appSubscription.method, cycle: offer.cycle, appCode: offer.appCode })
+    .from(appSubscription)
+    .innerJoin(offer, eq(offer.id, d.offerId ?? appSubscription.offerId))
+    .where(eq(appSubscription.id, d.subscriptionId!));
+  if (!row) return null;
+  return {
+    conta: row.account,
+    pedido: null,
+    assinatura: row.publicId,
+    app_code: row.appCode,
+    metodo: row.method === "card" ? "cartao" : "pix",
+    ciclo: isCycle(row.cycle) ? CYCLE_LABEL[row.cycle] : row.cycle,
+    proxima_cobranca: d.nextChargeAt ? d.nextChargeAt.toISOString() : null,
+    sequencia: d.sequence,
+    ...(d.eventType === "assinatura.cancelada" ? { motivo: d.reason } : {}),
+    ...(d.eventType === "assinatura.alterada" ? { a_partir_de: d.effectiveAt ? d.effectiveAt.toISOString() : null } : {}),
+  };
 }
 
 /** Jobs `notify_app` abertos (da loja) de um aviso. O `job` não tem RLS por loja: o filtro de loja é explícito. */
@@ -293,20 +344,26 @@ const OPEN_JOB = ["queued", "running"];
  * SEM job aberto (o job dele falhou de vez na fila) nunca teria desfecho, e este aviso voltaria à fila para sempre:
  * ele é dado como `failed`, com o alerta ao vendedor (que pode reenviá-lo), e a conferência segue para o próximo.
  */
+/** Os avisos do mesmo "dono" do aviso (o pedido, ou a assinatura nos `assinatura.*`): a ordem vale dentro dele. */
+function sameOwner(d: Delivery) {
+  return d.orderId !== null ? eq(appWebhookDelivery.orderId, d.orderId) : eq(appWebhookDelivery.subscriptionId, d.subscriptionId!);
+}
+
 async function waitForEarlier(tx: Tx, storeId: string, d: Delivery, at: Date): Promise<Date | null> {
-  if (d.orderId === null || d.sequence === null) return null;
+  if ((d.orderId === null && d.subscriptionId === null) || d.sequence === null) return null;
   // Ordem de travas igual à do "Reenviar" (`apps.resendNotice`: pedido FOR UPDATE, depois o aviso): pedido antes de
   // qualquer aviso. Sem isto, este job travaria o aviso anterior (UPDATE) e só depois o pedido (a FK do alerta pede
   // KEY SHARE), enquanto o reenvio segura o pedido e espera o aviso: impasse. KEY SHARE basta para esperar o reenvio
   // (FOR UPDATE) sem bloquear a mudança de estado do pedido pelo webhook.
-  await tx.select({ id: orders.id }).from(orders).where(eq(orders.id, d.orderId)).for("key share");
+  if (d.orderId !== null) await tx.select({ id: orders.id }).from(orders).where(eq(orders.id, d.orderId)).for("key share");
+  else await tx.select({ id: appSubscription.id }).from(appSubscription).where(eq(appSubscription.id, d.subscriptionId!)).for("key share");
   const floor = at.getTime() + APP_WEBHOOK_ORDER_WAIT_SECONDS * 1000;
   // Cada volta resolve um anterior ou termina; o teto é só defesa contra uma corrida que não se desfaz.
   for (let i = 0; i < 100; i++) {
     const [earlier] = await tx
       .select({ id: appWebhookDelivery.id, orderId: appWebhookDelivery.orderId })
       .from(appWebhookDelivery)
-      .where(and(eq(appWebhookDelivery.orderId, d.orderId), lt(appWebhookDelivery.sequence, d.sequence), eq(appWebhookDelivery.status, "pending")))
+      .where(and(sameOwner(d), lt(appWebhookDelivery.sequence, d.sequence), eq(appWebhookDelivery.status, "pending")))
       .orderBy(asc(appWebhookDelivery.sequence))
       .limit(1);
     if (!earlier) return null;
@@ -323,7 +380,7 @@ async function waitForEarlier(tx: Tx, storeId: string, d: Delivery, at: Date): P
       .where(and(eq(appWebhookDelivery.id, earlier.id), eq(appWebhookDelivery.status, "pending"), notExists(tx.select({ one: sql`1` }).from(job).where(open))))
       .returning({ id: appWebhookDelivery.id });
     if (abandoned.length > 0) {
-      await alertSeller(tx, storeId, "app_webhook_falhou", { orderId: d.orderId });
+      await alertSeller(tx, storeId, "app_webhook_falhou", d.orderId ? { orderId: d.orderId } : {});
       log.warn("aviso ao app pendente sem job na fila; dado como falho para não travar os seguintes", { deliveryId: earlier.id, orderId: d.orderId });
     }
   }
@@ -332,11 +389,11 @@ async function waitForEarlier(tx: Tx, storeId: string, d: Delivery, at: Date): P
 
 /** Um aviso teve desfecho (entregue ou falho de vez): os seguintes do pedido que esperavam por ele saem agora. */
 async function wakeLater(tx: Tx, storeId: string, d: Delivery, at: Date): Promise<void> {
-  if (d.orderId === null || d.sequence === null) return;
+  if ((d.orderId === null && d.subscriptionId === null) || d.sequence === null) return;
   const later = await tx
     .select({ id: appWebhookDelivery.id })
     .from(appWebhookDelivery)
-    .where(and(eq(appWebhookDelivery.orderId, d.orderId), gt(appWebhookDelivery.sequence, d.sequence), eq(appWebhookDelivery.status, "pending")));
+    .where(and(sameOwner(d), gt(appWebhookDelivery.sequence, d.sequence), eq(appWebhookDelivery.status, "pending")));
   if (later.length === 0) return;
   await tx
     .update(job)
@@ -411,7 +468,7 @@ export const notifyAppJob: JobHandler = async (j, signal) => {
       await enqueue(tx, { storeId, type: "notify_app", payload: { deliveryId: d.id }, runAt: again });
       return { skip: "aguardando_aviso_anterior" } as const;
     }
-    const dados = d.orderId ? await orderData(tx, d) : {};
+    const dados = d.orderId ? await orderData(tx, d) : d.subscriptionId ? await subscriptionData(tx, d) : {};
     if (dados === null) {
       // O pedido do aviso não é (mais) de app: não há o que mandar. O aviso tem desfecho (`failed`, com alerta) em vez
       // de ficar `pending` sem job, segurando os seguintes do pedido.
@@ -421,7 +478,7 @@ export const notifyAppJob: JobHandler = async (j, signal) => {
         .where(and(eq(appWebhookDelivery.id, d.id), eq(appWebhookDelivery.status, "pending")))
         .returning({ id: appWebhookDelivery.id });
       if (closed.length > 0) {
-        await alertSeller(tx, storeId, "app_webhook_falhou", { orderId: d.orderId! });
+        await alertSeller(tx, storeId, "app_webhook_falhou", d.orderId ? { orderId: d.orderId } : {});
         await wakeLater(tx, storeId, d, clockNow());
       }
       return { skip: "pedido_nao_e_de_app" } as const;

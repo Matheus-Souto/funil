@@ -179,7 +179,7 @@ describe("pedido de app pago", () => {
     expect(await t.ownerDb.select().from(emailLog).where(eq(emailLog.orderId, s.order.id))).toHaveLength(0);
   });
 
-  test("corpo: só id, tipo, criado_em e dados (conta, pedido, app_code, valor, método, pago_em); nada de e-mail, nome, telefone ou documento", async () => {
+  test("corpo: só id, tipo, criado_em e dados (conta, pedido, app_code, valor, método, pago_em e os campos da fase 2); nada de e-mail, nome, telefone ou documento", async () => {
     const s = await paidAppOrder();
     await runNotices();
     const hit = app.hitsOf(s.path)[0]!;
@@ -197,6 +197,12 @@ describe("pedido de app pago", () => {
         metodo: "pix",
         pago_em: o!.paidAt!.toISOString(),
         sequencia: 1,
+        // Fase 2: sempre presentes (nulos/falso fora de quantidade e assinatura; sem ciclo, sem `periodo_fim`).
+        quantidade: null,
+        assinatura: null,
+        renovacao: false,
+        upgrade: false,
+        periodo_fim: null,
       },
     });
     const lower = hit.body.toLowerCase();

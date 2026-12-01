@@ -4,6 +4,7 @@ import { loadOfferProducts, type ProductRef } from "@/lib/catalog/offer-products
 import { couponInvalid } from "@/lib/coupons/apply";
 import { computeDiscount, type CouponRule } from "@/lib/coupons/rules";
 import { randomToken } from "@/lib/crypto";
+import { isQuantityOffer, quantityTotal } from "@/lib/apps/pricing";
 import { coupon, customer, offer, orderItem, orders } from "@/lib/db/schema";
 import { enqueue } from "@/lib/jobs";
 import { convertLeads } from "@/lib/leads/capture";
@@ -40,6 +41,10 @@ export type CreateOrderInput = {
   coupon?: { id: string };
   /** Pedido pela sessão de pagamento do app (`checkout.start` com `sessionId`): grava a conta e a sessão no pedido. */
   app?: { account: string; sessionId: string };
+  /** Oferta de quantidade: a quantidade da sessão do app. O total sai das faixas da oferta relida aqui, sob a trava. */
+  quantity?: number;
+  /** Upgrade: cobra `cents` (a diferença proporcional do app) no lugar do preço; `subscriptionId` muda na confirmação. */
+  upgrade?: { cents: number; subscriptionId: string | null };
 };
 
 /** Bump marcado que não está mais disponível: o checkout mostra a mensagem como veio (ramo `conflict`). */
@@ -100,7 +105,22 @@ export async function createOrder(ctx: Ctx, input: CreateOrderInput): Promise<Or
   if ((o.delivery === "app") !== (input.app !== undefined)) throw new ActionError("conflict", "A oferta mudou. Atualize a página.");
 
   const { main, bump } = await orderParts(ctx.tx, o, input.withBump);
-  const subtotal = o.priceCents + (bump?.priceCents ?? 0);
+  // Oferta de quantidade: o preço do pedido é quantidade × preço da faixa (centavos inteiros), nunca o `price_cents`.
+  let mainCents = o.priceCents;
+  let quantity: number | null = null;
+  if (isQuantityOffer(o)) {
+    if (input.quantity === undefined) throw new ActionError("conflict", "A oferta mudou. Atualize a página.");
+    const q = quantityTotal(o, input.quantity);
+    if ("error" in q) throw new ActionError("conflict", "A oferta mudou. Atualize a página.");
+    mainCents = q.totalCents;
+    quantity = input.quantity;
+  } else if (input.quantity !== undefined) throw new ActionError("conflict", "A oferta mudou. Atualize a página.");
+  if (input.upgrade) {
+    // O teto (preço da oferta) foi conferido na sessão; relido aqui, sob a trava, para o preço que baixou depois.
+    if (o.cycle === null || input.upgrade.cents > o.priceCents) throw new ActionError("conflict", "A oferta mudou. Atualize a página.");
+    mainCents = input.upgrade.cents;
+  }
+  const subtotal = mainCents + (bump?.priceCents ?? 0);
   let discount = { discountCents: 0, mainDiscountCents: 0, bumpDiscountCents: 0 };
   let couponId: string | null = null;
   if (input.coupon) {
@@ -108,7 +128,7 @@ export async function createOrder(ctx: Ctx, input: CreateOrderInput): Promise<Or
     if (!c) throw couponInvalid();
     discount = computeDiscount(
       { kind: c.kind as CouponRule["kind"], percentBp: c.percentBp, amountCents: c.amountCents, appliesTo: c.appliesTo as CouponRule["appliesTo"] },
-      { mainCents: o.priceCents, bumpCents: bump?.priceCents ?? 0 },
+      { mainCents, bumpCents: bump?.priceCents ?? 0 },
     );
     // O banco exige cupom <-> desconto > 0: cupom que não desconta nada é tratado como inválido.
     if (discount.discountCents === 0) throw couponInvalid();
@@ -158,6 +178,9 @@ export async function createOrder(ctx: Ctx, input: CreateOrderInput): Promise<Or
         userAgent: input.userAgent,
         appAccount: input.app?.account ?? null,
         appSessionId: input.app?.sessionId ?? null,
+        quantity,
+        upgrade: input.upgrade !== undefined,
+        upgradeSubscriptionId: input.upgrade?.subscriptionId ?? null,
       })
       .returning();
     return row!;
@@ -190,7 +213,7 @@ export async function createOrder(ctx: Ctx, input: CreateOrderInput): Promise<Or
   };
   // Soma dos grupos = (principal - desconto do principal) + (bump - desconto do bump) = total. Oferta de app: sem itens.
   const rows = [
-    ...items("main", main, o.priceCents - discount.mainDiscountCents),
+    ...items("main", main, mainCents - discount.mainDiscountCents),
     ...(bump ? items("bump", bump.products, bump.priceCents - discount.bumpDiscountCents) : []),
   ];
   if (rows.length === 0 && o.delivery !== "app") throw new ActionError("not_found", "Oferta não encontrada");

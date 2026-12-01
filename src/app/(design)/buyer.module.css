@@ -1173,3 +1173,31 @@ select.input {
   font-size: 16px;
   overflow-wrap: anywhere;
 }
+
+/* Tema escuro do checkout (configuração da loja). Só redefine os tokens; a cor da loja vem por cima (brandVarsFor). */
+.page[data-theme="dark"] {
+  --color-bg: #0c0e0d;
+  --color-surface: #141716;
+  --color-surface-2: #1b1f1d;
+  --color-border: #262b28;
+  --color-border-strong: #3a413d;
+  --color-text: #f2f4f1;
+  --color-text-muted: #a3ada7;
+  --color-success: #4ade80;
+  --color-success-soft: #14301f;
+  --color-warning: #fbbf24;
+  --color-warning-soft: #33280f;
+  --color-danger: #f87171;
+  --color-danger-soft: #3a1715;
+  --color-info: #7cb3f0;
+  --color-info-soft: #13243a;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.55);
+  color-scheme: dark;
+}
+
+/* Checkout embutido (iframe no app): altura do conteúdo, sem cabeçalho nem rodapé. */
+.page[data-embed="true"] {
+  min-height: 0;
+}

@@ -7,6 +7,7 @@ import { hasPermission } from "@/lib/actions/permissions";
 import { CHANGE_PASSWORD_PATH, getPanelActor, getPanelIdentity } from "@/lib/auth/session";
 import { errorFields, log } from "@/lib/log";
 import { pendingApprovalsCount } from "@/lib/mcp/approvals";
+import { listSubscriptions } from "@/lib/apps/subscriptions";
 import { orderCounts } from "@/lib/orders/panel";
 import { ROLE_LABEL } from "@/lib/orders/labels";
 import { isPanelHost, needsSetup } from "@/lib/stores";
@@ -40,12 +41,21 @@ export default async function PanelLayout({ children }: { children: ReactNode })
       )
     : 0;
 
+  // Assinaturas (renovação automática dos apps): o item só aparece na loja que já tem alguma.
+  const hasSubscriptions = can("orders.read")
+    ? await runAction(listSubscriptions, { ...panel, origin: "panel" }, { limit: 1 }).then(
+        (r) => r.length > 0,
+        () => false,
+      )
+    : false;
+
   const jar = await cookies();
   const theme = jar.get("funil-theme")?.value;
 
   const items: NavEntry[] = [
     ...(can("metrics.read") ? [{ href: "/admin", label: "Dashboard", icon: "layout-dashboard" as const }] : []),
     ...(can("orders.read") ? [{ href: "/admin/orders", label: "Pedidos", icon: "receipt" as const, badge: pending }] : []),
+    ...(hasSubscriptions ? [{ href: "/admin/assinaturas", label: "Assinaturas", icon: "repeat" as const }] : []),
     ...(can("offers.read") ? [{ href: "/admin/offers", label: "Ofertas", icon: "tag" as const }] : []),
     ...(can("products.read") ? [{ href: "/admin/products", label: "Produtos", icon: "package" as const }] : []),
     // Depois de Produtos: no celular as 3 primeiras abas (Visão geral, Pedidos, Ofertas) não mudam; Contatos fica em "Mais".

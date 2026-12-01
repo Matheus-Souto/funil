@@ -13,7 +13,8 @@ import { changePassword, revokeMemberSessions } from "@/lib/auth/account";
 import { PASSWORD_REFUSALS } from "@/lib/auth/confirm";
 import { assertTabStore, authStartedAt, currentSessionToken, destroySession, renewSessionCookie, requirePanelActor, type PanelActor } from "@/lib/auth/session";
 import { archiveCoupon, createCoupon, updateCoupon } from "@/lib/coupons/actions";
-import { createOffer, setOfferPixel, setOfferProducts, setOfferSlug, updateOffer, updateOfferPrice } from "@/lib/catalog/offers";
+import { createOffer, setOfferAppBilling, setOfferPixel, setOfferProducts, setOfferSlug, updateOffer, updateOfferPrice } from "@/lib/catalog/offers";
+import { panelCancelSubscription } from "@/lib/apps/subscriptions";
 import { saveSmtp, testSmtp } from "@/lib/delivery/mailer";
 import { removeStoreDomain, requestStoreDomain, verifyStoreDomain } from "@/lib/domain/actions";
 import { deleteLead, forgetLeadEmail, markLeadContacted } from "@/lib/leads/panel";
@@ -268,6 +269,16 @@ export async function createOfferAction(input: unknown) {
 export async function updateOfferAction(input: unknown) {
   const panel = await requirePanelActor();
   return call(panel, updateOffer, input, () => "Oferta salva.");
+}
+
+export async function setOfferAppBillingAction(input: unknown) {
+  const panel = await requirePanelActor();
+  return call(panel, setOfferAppBilling, input, () => "Cobrança salva.");
+}
+
+export async function cancelSubscriptionAction(id: string) {
+  const panel = await requirePanelActor();
+  return call(panel, panelCancelSubscription, { id }, (o) => (o.changed ? "Renovação cancelada. O app foi avisado." : "Esta assinatura já estava cancelada."));
 }
 
 export async function updateOfferPriceAction(input: unknown) {

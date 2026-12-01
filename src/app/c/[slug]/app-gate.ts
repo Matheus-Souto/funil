@@ -1,7 +1,7 @@
 // Qual tela o checkout mostra diante do `?s=` (sessão de pagamento do app), decidido antes de qualquer formulário ou
 // analytics. Só chama `runAction` (a regra fica em `checkout.appSession`, src/lib/apps/sessions.ts).
 import { ActionError, runAction } from "@/lib/actions/core";
-import { SESSION_INVALID_MESSAGE, checkoutAppSession } from "@/lib/apps/sessions";
+import { SESSION_INVALID_MESSAGE, checkoutAppSession, type AppSessionInfo } from "@/lib/apps/sessions";
 import { APP_SESSION_REQUIRED_MESSAGE } from "@/lib/checkout";
 
 /** Dados travados da sessão que o formulário mostra (o mesmo formato de `AppSession` em checkout-form.tsx). */
@@ -10,6 +10,14 @@ export interface AppSessionView {
   name: string;
   email: string;
   hasPhone: boolean;
+  /** Oferta de quantidade: a quantidade da sessão, o unitário da faixa e o total. */
+  quantity: AppSessionInfo["quantity"];
+  /** Ciclo, renovação opcional e a oferta par (seletor Mensal/Anual). */
+  plan: AppSessionInfo["plan"];
+  /** Sessão embutida: a origem do app (destino do `postMessage`). */
+  embedOrigin: string | null;
+  /** Upgrade: a diferença proporcional cobrada agora. */
+  upgrade: AppSessionInfo["upgrade"];
 }
 
 /**
@@ -31,7 +39,9 @@ export async function appGate(
   try {
     const call = { storeId, actor: { kind: "public" } as const, origin: "public" as const, ...(now ? { server: { now } } : {}) };
     const r = await runAction(checkoutAppSession, call, { slug, sessionId: s });
-    return { session: { sessionId: s, name: r.buyerName, email: r.buyerEmail, hasPhone: r.hasPhone } };
+    return {
+      session: { sessionId: s, name: r.buyerName, email: r.buyerEmail, hasPhone: r.hasPhone, quantity: r.quantity, plan: r.plan, embedOrigin: r.embedOrigin, upgrade: r.upgrade },
+    };
   } catch (e) {
     if (e instanceof ActionError && (e.code === "conflict" || e.code === "invalid_input")) return { blocked: SESSION_INVALID_MESSAGE };
     throw e;

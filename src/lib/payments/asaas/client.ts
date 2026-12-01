@@ -29,6 +29,32 @@ export interface CreatePaymentBody {
   [k: string]: unknown;
 }
 
+/** Assinatura do Asaas (`/v3/subscriptions`). */
+export interface AsaasSubscription {
+  id: string;
+  status?: string;
+  /** Em reais (decimal). */
+  value?: number;
+  cycle?: string;
+  billingType?: string;
+  nextDueDate?: string;
+  externalReference?: string | null;
+  deleted?: boolean;
+  [k: string]: unknown;
+}
+
+export interface CreateSubscriptionBody {
+  customer: string;
+  billingType: "PIX" | "CREDIT_CARD";
+  value: number;
+  /** Data do 1º vencimento (YYYY-MM-DD). No cartão, hoje: o Asaas cobra na criação. */
+  nextDueDate: string;
+  cycle: "MONTHLY" | "YEARLY";
+  externalReference: string;
+  description?: string;
+  [k: string]: unknown;
+}
+
 export const BASE_URLS: Record<AsaasEnv, string> = {
   sandbox: "https://api-sandbox.asaas.com/v3",
   production: "https://api.asaas.com/v3",
@@ -83,7 +109,7 @@ export function createAsaasClient(opts: { apiKey: string; env: AsaasEnv; fetch?:
 
   /** `opaque`: nunca usa o texto de erro do Asaas na mensagem (cobranças com cartão: o texto pode ecoar dados do cartão). */
   async function call<T>(
-    method: "GET" | "POST" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "DELETE",
     path: string,
     body?: unknown,
     timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -152,6 +178,30 @@ export function createAsaasClient(opts: { apiKey: string; env: AsaasEnv; fetch?:
       call<{ id: string; value: number; installmentCount: number }>("GET", `/installments/${encodeURIComponent(id)}`),
     refundInstallment: (id: string) => call<{ id: string }>("POST", `/installments/${encodeURIComponent(id)}/refund`, {}),
     getBalance: () => call<{ balance: number }>("GET", "/finance/balance"),
+    /** Assinatura nova. Com CREDIT_CARD o corpo leva o cartão: mensagem de erro opaca (como na cobrança de cartão). */
+    createSubscription: (body: CreateSubscriptionBody, o: { timeoutMs?: number } = {}) =>
+      call<AsaasSubscription>("POST", "/subscriptions", body, o.timeoutMs, body.billingType === "CREDIT_CARD"),
+    getSubscription: (id: string) => call<AsaasSubscription>("GET", `/subscriptions/${encodeURIComponent(id)}`),
+    /**
+     * PUT /subscriptions/{id}: troca de plano (valor, e ciclo e próximo vencimento quando mudam). `updatePendingPayments`:
+     * a cobrança já gerada e ainda pendente passa a ter o valor novo.
+     */
+    updateSubscription: (id: string, body: { value: number; updatePendingPayments: boolean; cycle?: "MONTHLY" | "YEARLY"; nextDueDate?: string }) =>
+      call<AsaasSubscription>("PUT", `/subscriptions/${encodeURIComponent(id)}`, body),
+    /** DELETE /subscriptions/{id}: encerra a assinatura e remove as cobranças pendentes dela. */
+    deleteSubscription: (id: string) => call<{ deleted: boolean }>("DELETE", `/subscriptions/${encodeURIComponent(id)}`),
+    /** Cobranças da assinatura (até 100; a 1ª é a do mais antigo vencimento). */
+    listSubscriptionPayments: async (id: string): Promise<AsaasPayment[]> => {
+      const r = await call<{ data?: unknown }>("GET", `/subscriptions/${encodeURIComponent(id)}/payments?limit=100`);
+      if (!Array.isArray(r.data)) throw providerError("Resposta inválida do Asaas", { status: 200, errorCodes: [] } satisfies AsaasErrorDetails);
+      return r.data as AsaasPayment[];
+    },
+    /** GET /subscriptions?externalReference=… : assinaturas com a referência (a do funil é o id da assinatura). */
+    listSubscriptionsByExternalReference: async (ref: string): Promise<AsaasSubscription[]> => {
+      const r = await call<{ data?: unknown }>("GET", `/subscriptions?externalReference=${encodeURIComponent(ref)}&limit=100`);
+      if (!Array.isArray(r.data)) throw providerError("Resposta inválida do Asaas", { status: 200, errorCodes: [] } satisfies AsaasErrorDetails);
+      return r.data as AsaasSubscription[];
+    },
     /** GET /wallets/: carteira(s) da conta autenticada (`walletId` identifica a conta). */
     getWallets: async (): Promise<{ id?: string; walletId?: string }[]> => {
       const r = await call<{ data?: unknown }>("GET", "/wallets/");

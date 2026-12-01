@@ -14,7 +14,7 @@ const HEX = /^#[0-9a-f]{6}$/i;
 export const getStoreSettings = defineAction({
   name: "store.getSettings",
   description:
-    "Dados da loja para o painel: nome, e-mail de aviso de venda, cor do checkout, CPF ou CNPJ no checkout (acceptCnpj), captura de contato (liga/desliga e e-mail de privacidade), recuperação de vendas por e-mail (liga/desliga e os três casos), endereço do checkout e trecho do t.js.",
+    "Dados da loja para o painel: nome, e-mail de aviso de venda, cor do checkout, CPF ou CNPJ no checkout (acceptCnpj), tema do checkout (checkoutTheme), captura de contato (liga/desliga e e-mail de privacidade), recuperação de vendas por e-mail (liga/desliga e os três casos), endereço do checkout e trecho do t.js.",
   input: z.object({}),
   permission: "connections.read",
   audit: false,
@@ -31,6 +31,7 @@ export const getStoreSettings = defineAction({
       privacyEmail: s.privacyEmail,
       recovery: { on: s.recoveryOn, lead: s.recoveryLead, pix: s.recoveryPix, card: s.recoveryCard },
       acceptCnpj: s.acceptCnpj,
+      checkoutTheme: s.checkoutTheme === "dark" ? ("dark" as const) : ("light" as const),
       checkoutBaseUrl: base,
       trackingSnippet: trackingSnippet(storeSecretBaseUrl(s), base),
     };
@@ -40,7 +41,7 @@ export const getStoreSettings = defineAction({
 export const updateStoreSettings = defineAction({
   name: "store.updateSettings",
   description:
-    "Altera o nome da loja, o e-mail que recebe o aviso de venda, a cor do checkout (#RRGGBB ou null = padrão) e a captura de contato de quem não finaliza a compra (só liga com o e-mail público de privacidade preenchido) e a recuperação de vendas por e-mail (liga/desliga e os casos lead, pix e cartão; só liga com o e-mail da loja conectado em Conexões). acceptCnpj: o checkout aceita CPF ou CNPJ (Pix do Asaas e titular do cartão); desligado, só CPF.",
+    "Altera o nome da loja, o e-mail que recebe o aviso de venda, a cor do checkout (#RRGGBB ou null = padrão) e a captura de contato de quem não finaliza a compra (só liga com o e-mail público de privacidade preenchido) e a recuperação de vendas por e-mail (liga/desliga e os casos lead, pix e cartão; só liga com o e-mail da loja conectado em Conexões). acceptCnpj: o checkout aceita CPF ou CNPJ (Pix do Asaas e titular do cartão); desligado, só CPF. checkoutTheme: tema do checkout (light ou dark).",
   input: z.object({
     name: z.string().trim().min(1, "Informe o nome da loja").max(100),
     notifyEmail: z.string().trim().toLowerCase().max(254).pipe(z.email("E-mail inválido")).nullable(),
@@ -54,6 +55,8 @@ export const updateStoreSettings = defineAction({
     recovery: z.object({ on: z.boolean(), lead: z.boolean(), pix: z.boolean(), card: z.boolean() }).optional(),
     /** Omitida: mantém. Ligada, o checkout aceita CPF ou CNPJ (Pix do Asaas e titular do cartão). */
     acceptCnpj: z.boolean().optional(),
+    /** Omitido: mantém. Tema da página do comprador (checkout e pedido): claro ou escuro; a cor da loja vale nos dois. */
+    checkoutTheme: z.enum(["light", "dark"]).optional(),
   }),
   permission: "connections.write",
   // O e-mail de aviso recebe nome e e-mail dos compradores: MCP/IA precisam de aprovação.
@@ -82,6 +85,7 @@ export const updateStoreSettings = defineAction({
         ? { recoveryOn: input.recovery.on, recoveryLead: input.recovery.lead, recoveryPix: input.recovery.pix, recoveryCard: input.recovery.card }
         : {}),
       ...(input.acceptCnpj !== undefined ? { acceptCnpj: input.acceptCnpj } : {}),
+      ...(input.checkoutTheme !== undefined ? { checkoutTheme: input.checkoutTheme } : {}),
       ...(input.brandColor !== undefined ? { brandColor: input.brandColor === null ? null : input.brandColor.toUpperCase() } : {}),
     };
     const [row] = await ctx.tx

@@ -541,7 +541,7 @@ describe("store.updateSettings / store.getSettings", () => {
     const s = await seedPanelStore();
     const form: SettingsForm = {
       name: " Loja ", notifyEmail: "", color: "", leadCapture: false, privacyEmail: "",
-      recovery: { on: false, lead: true, pix: true, card: true }, acceptCnpj: true,
+      recovery: { on: false, lead: true, pix: true, card: true }, acceptCnpj: true, checkoutTheme: "light",
     };
     // Outra aba liga a opção pelo interruptor (a página tinha carregado desligada).
     const toggled = settingsPayload(form, { acceptCnpj: false });
@@ -1136,15 +1136,21 @@ async function ownerLoggedIn() {
   return { storeId, userId: u!.id };
 }
 
-test("a página da oferta informa ao editor se já há pedidos", async () => {
+test("a página da oferta informa ao editor (e ao cartão da cobrança no app) se já há pedidos", async () => {
   const { default: OfferPage } = await import("@/app/admin/(panel)/offers/[id]/page");
   const { OfferEditor } = await import("@/app/admin/(panel)/offers/[id]/editor");
+  const { AppBillingCard } = await import("@/app/admin/(panel)/offers/[id]/app-billing");
   const { storeId } = await ownerLoggedIn();
   try {
     const { id } = await seedAppOffer(storeId);
     const page = () => OfferPage({ params: Promise.resolve({ id }), searchParams: Promise.resolve({}) });
     const editor = (hasOrders: boolean) => ({
-      props: { children: { type: OfferEditor, props: { offer: { id, hasOrders } } } },
+      props: {
+        children: [
+          { type: OfferEditor, props: { offer: { id, hasOrders } } },
+          { type: AppBillingCard, props: { initial: { id, hasOrders, cycle: null, recurrence: "none", quantity: null, pairOfferId: null } } },
+        ],
+      },
     });
 
     expect(await page()).toMatchObject(editor(false));

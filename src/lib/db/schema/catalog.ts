@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, foreignKey, integer, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
+import { boolean, check, foreignKey, integer, jsonb, pgTable, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
 import { store } from "./core";
 
 // Com RLS (enable_store_rls na migration).
@@ -39,6 +39,16 @@ export const offer = pgTable(
     maxInstallments: integer("max_installments").notNull().default(1),
     delivery: text("delivery").notNull().default("download"),
     appCode: text("app_code"),
+    /** Oferta de app: período que um pagamento cobre (`monthly` | `yearly`); nulo = sem período (pacote, plano avulso). */
+    cycle: text("cycle"),
+    /** `optional`: o comprador escolhe no checkout entre renovação automática (assinatura no Asaas) e pagar só o período. */
+    recurrence: text("recurrence").notNull().default("none"),
+    /** Oferta de quantidade (créditos): limites da `quantidade` da sessão e faixas `[{min, unitCents}]` (maior `min` ≤ quantidade vence). */
+    quantityMin: integer("quantity_min"),
+    quantityMax: integer("quantity_max"),
+    priceTiers: jsonb("price_tiers"),
+    /** Oferta par (Mensal ⇄ Anual do mesmo plano): o checkout mostra o seletor e a sessão vale para as duas. */
+    pairOfferId: uuid("pair_offer_id"),
     bumpPriceCents: integer("bump_price_cents"),
     bumpLabel: text("bump_label"),
     thankYouText: text("thank_you_text"),
@@ -58,6 +68,14 @@ export const offer = pgTable(
     check("offer_delivery_check", sql`${t.delivery} in ('download','app')`),
     check("offer_app_code_check", sql`${t.appCode} ~ '^[a-z0-9_]{1,40}$'`),
     check("offer_app_code_required_check", sql`(${t.delivery} = 'app') = (${t.appCode} is not null)`),
+    check("offer_cycle_check", sql`${t.cycle} is null or (${t.cycle} in ('monthly','yearly') and ${t.delivery} = 'app')`),
+    check("offer_recurrence_check", sql`${t.recurrence} = 'none' or (${t.recurrence} = 'optional' and ${t.delivery} = 'app' and ${t.cycle} is not null)`),
+    check(
+      "offer_quantity_check",
+      sql`(${t.priceTiers} is null) = (${t.quantityMin} is null) and (${t.priceTiers} is null) = (${t.quantityMax} is null) and (${t.priceTiers} is null or (${t.delivery} = 'app' and ${t.recurrence} = 'none' and ${t.cycle} is null and jsonb_typeof(${t.priceTiers}) = 'array' and ${t.quantityMin} >= 1 and ${t.quantityMax} >= ${t.quantityMin} and ${t.quantityMax} <= 100000))`,
+    ),
+    check("offer_pair_check", sql`${t.pairOfferId} is null or (${t.pairOfferId} <> ${t.id} and ${t.cycle} is not null)`),
+    foreignKey({ columns: [t.storeId, t.pairOfferId], foreignColumns: [t.storeId, t.id], name: "offer_pair_fk" }),
     check(
       "offer_app_checkout_check",
       sql`${t.delivery} <> 'app' or (${t.maxInstallments} = 1 and ${t.pixMode} = 'asaas' and ${t.bumpPriceCents} is null)`,
