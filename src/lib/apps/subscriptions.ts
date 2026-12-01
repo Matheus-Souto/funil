@@ -35,6 +35,7 @@ import { asaasDateToDate } from "./subscription-charges";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const SUBSCRIPTION_NOT_FOUND_MESSAGE = "Assinatura não encontrada";
 export const PLAN_OFFER_NOT_FOUND_MESSAGE = "Oferta de plano não encontrada";
+export const DOWNGRADE_PRICE_MESSAGE = "A oferta da troca agendada precisa ter preço menor que o plano atual";
 
 type Sub = typeof appSubscription.$inferSelect;
 
@@ -319,6 +320,7 @@ export const apiChangeSubscription = defineAction({
       }
       return { status: "desfeita", a_partir_de: null };
     }
+    if (o.priceCents >= sub.valueCents) throw new ActionError("invalid_input", DOWNGRADE_PRICE_MESSAGE);
     if (sub.pendingOfferId !== o.id) {
       await ctx.tx.update(appSubscription).set({ pendingOfferId: o.id }).where(eq(appSubscription.id, sub.id));
       await enqueue(ctx.tx, { storeId: ctx.storeId, type: "app_subscription_change", payload: { subscriptionId: sub.id, offerId: o.id, mode: "downgrade" } });

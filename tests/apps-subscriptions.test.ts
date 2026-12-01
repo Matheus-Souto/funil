@@ -12,7 +12,7 @@ import { addCycle } from "@/lib/apps/cycle";
 import { quantityTotal, totalFor, unitFor, type PriceTier } from "@/lib/apps/pricing";
 import { createPayment, checkoutAppSession, EMBED_RETURN_MESSAGE, QUANTITY_FORBIDDEN_MESSAGE, QUANTITY_REQUIRED_MESSAGE } from "@/lib/apps/sessions";
 import { checkoutEmbedAncestors } from "@/lib/apps/embed";
-import { apiCancelSubscription, apiChangeSubscription, listSubscriptions, panelCancelSubscription } from "@/lib/apps/subscriptions";
+import { DOWNGRADE_PRICE_MESSAGE, apiCancelSubscription, apiChangeSubscription, listSubscriptions, panelCancelSubscription } from "@/lib/apps/subscriptions";
 import { setAppWebhookForTests } from "@/lib/apps/webhook";
 import { BILLING_LOCKED_MESSAGE, createOffer, setOfferAppBilling } from "@/lib/catalog/offers";
 import { RENEW_UNAVAILABLE_MESSAGE, checkoutStart, startCheckout } from "@/lib/checkout";
@@ -463,6 +463,7 @@ describe("troca de plano (§7 do contrato)", () => {
     const s = await seedShop();
     const { firma } = await withBigPlans(s);
     const { sub } = await cardSubscription(s);
+    expect([sub.valueCents, firma.priceCents]).toEqual([23_700, 59_700]);
     await expect(runAction(createPayment, api(s.storeId), pay({ oferta: "creditos", quantidade: 1, upgrade: { valor_centavos: 100, assinatura: null } }))).rejects.toThrow(
       "Upgrade só vale em oferta de plano",
     );
@@ -515,8 +516,10 @@ describe("troca de plano (§7 do contrato)", () => {
     const s = await seedShop();
     const { firma } = await withBigPlans(s);
     const { sub } = await cardSubscription(s);
+    await expect(runAction(apiChangeSubscription, api(s.storeId), { conta: "escritorio-9", assinatura: sub.publicId, oferta: "firma-mensal" })).rejects.toThrow(DOWNGRADE_PRICE_MESSAGE);
     // Começa no plano maior (upgrade já aplicado) para descer depois.
     await withStore(s.storeId, (tx) => tx.update(appSubscription).set({ offerId: firma.id, valueCents: 59_700 }).where(eq(appSubscription.id, sub.id)));
+    s.fake.subscriptions.get(sub.asaasSubscriptionId!)!.value = 597;
     const change = (oferta: string) => runAction(apiChangeSubscription, api(s.storeId), { conta: "escritorio-9", assinatura: sub.publicId, oferta });
     await expect(runAction(apiChangeSubscription, api(s.storeId), { conta: "outra", assinatura: sub.publicId, oferta: "plus-mensal" })).rejects.toMatchObject({ code: "not_found" });
     await expect(change("creditos")).rejects.toMatchObject({ code: "not_found" });
@@ -540,17 +543,20 @@ describe("troca de plano (§7 do contrato)", () => {
 
   test("desfazer a troca agendada volta o valor no Asaas e avisa o app", async () => {
     const s = await seedShop();
-    await withBigPlans(s);
+    const { firma } = await withBigPlans(s);
     const { sub } = await cardSubscription(s);
+    // O estado inicial representa um upgrade já concluído para a oferta maior.
+    await withStore(s.storeId, (tx) => tx.update(appSubscription).set({ offerId: firma.id, valueCents: 59_700 }).where(eq(appSubscription.id, sub.id)));
+    s.fake.subscriptions.get(sub.asaasSubscriptionId!)!.value = 597;
     const change = (oferta: string) => runAction(apiChangeSubscription, api(s.storeId), { conta: "escritorio-9", assinatura: sub.publicId, oferta });
-    await change("firma-mensal");
-    await runAll();
-    expect(s.fake.subscriptions.get(sub.asaasSubscriptionId!)!.value).toBe(597);
-    expect(await change("plus-mensal")).toEqual({ status: "desfeita", a_partir_de: null });
+    await change("plus-mensal");
     await runAll();
     expect(s.fake.subscriptions.get(sub.asaasSubscriptionId!)!.value).toBe(237);
+    expect(await change("firma-mensal")).toEqual({ status: "desfeita", a_partir_de: null });
+    await runAll();
+    expect(s.fake.subscriptions.get(sub.asaasSubscriptionId!)!.value).toBe(597);
     const [now] = await subsOf(s.storeId);
     expect(now!.pendingOfferId).toBeNull();
-    expect(bodies(s).filter((m) => m.tipo === "assinatura.alterada").map((m) => m.dados.app_code)).toEqual(["firma_mensal", "plus_mensal"]);
+    expect(bodies(s).filter((m) => m.tipo === "assinatura.alterada").map((m) => m.dados.app_code)).toEqual(["plus_mensal", "firma_mensal"]);
   });
 });
