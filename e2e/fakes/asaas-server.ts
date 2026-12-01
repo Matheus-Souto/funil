@@ -53,6 +53,16 @@ const server = Bun.serve({
       return Response.json({ webhookStatus: res.status });
     }
     if (url.pathname === "/__control/key") return Response.json({ apiKey: fake.apiKey });
+    if (url.pathname === "/__control/subscriptions") {
+      return Response.json({
+        subscriptions: [...fake.subscriptions.values()].map((subscription) => ({
+          ...subscription,
+          payments: [...fake.payments.values()]
+            .filter((payment) => payment.subscription === subscription.id && !payment.deleted)
+            .map(({ id, status, value, dueDate }) => ({ id, status, value, dueDate })),
+        })),
+      });
+    }
     if (url.pathname === "/__control/meta") return Response.json({ token: meta.token, events: meta.events });
     if (url.pathname.startsWith("/meta/")) return meta.fetch(req);
     if (url.pathname === "/__control/resend") return Response.json({ mails: resendMails });
