@@ -132,10 +132,7 @@ test.describe("planos recorrentes, quantidade e checkout embutido (docs/integrac
     const asaas = await seedAction<{ webhookUrl: string; webhookToken: string }>(owner, "connections.saveAsaas", { env: "sandbox", apiKey: asaasKey });
     asaasWebhook = { url: asaas.webhookUrl, token: asaas.webhookToken };
     for (const o of [PLAN, ANNUAL, CREDITS]) {
-      const createdOffer = await seedAction<{ id: string }>(owner, "offers.create", { slug: o.slug, name: o.name, delivery: "app", appCode: o.appCode, priceCents: o.priceCents, methods: ["pix", "card"], pixMode: "asaas" });
-      if (o.slug === ANNUAL.slug) {
-        await seedAction(owner, "offers.setAppBilling", { id: createdOffer.id, cycle: "yearly", recurrence: "optional", quantity: null, pairOfferId: null });
-      }
+      await seedAction(owner, "offers.create", { slug: o.slug, name: o.name, delivery: "app", appCode: o.appCode, priceCents: o.priceCents, methods: ["pix", "card"], pixMode: "asaas" });
     }
     // Conexões → App (integração): webhook, Hosts de retorno e chave, como o dono faz.
     await owner.goto(`${multi.panelOrigin}/admin/connections`);
@@ -175,6 +172,13 @@ test.describe("planos recorrentes, quantidade e checkout embutido (docs/integrac
     let card = await billingCard(PLAN.name);
     await card.getByRole("combobox", { name: "Ciclo" }).click();
     await owner.getByRole("option", { name: "Mensal" }).click();
+    await card.getByRole("switch", { name: "Renovação automática" }).click();
+    await card.getByRole("button", { name: "Salvar cobrança" }).click();
+    await expect(card.getByText("Cobrança salva.")).toBeVisible();
+
+    card = await billingCard(ANNUAL.name);
+    await card.getByRole("combobox", { name: "Ciclo" }).click();
+    await owner.getByRole("option", { name: "Anual" }).click();
     await card.getByRole("switch", { name: "Renovação automática" }).click();
     await card.getByRole("button", { name: "Salvar cobrança" }).click();
     await expect(card.getByText("Cobrança salva.")).toBeVisible();
