@@ -22,6 +22,16 @@ export interface Notice {
     pago_em?: string | null;
     sequencia?: number;
     valor_estornado_centavos?: number;
+    /** Fase 2 (seção 11 da integração). */
+    quantidade?: number | null;
+    assinatura?: string | null;
+    renovacao?: boolean;
+    upgrade?: boolean;
+    periodo_fim?: string | null;
+    ciclo?: string;
+    motivo?: string;
+    proxima_cobranca?: string | null;
+    a_partir_de?: string;
   };
 }
 
@@ -128,6 +138,11 @@ export class FakeApp {
       return { status: 200 };
     }
     this.seen.add(notice.id);
+    // Avisos de assinatura (`assinatura.*`): sem pedido; o app guarda e responde 200 (o teste confere pelo `tipo`).
+    if (notice.tipo.startsWith("assinatura.")) {
+      this.deliveries.push({ headers, raw, authentic, outcome: "aplicado", notice });
+      return { status: 200 };
+    }
     const d = notice.dados;
     const pedido = d.pedido!;
     const current = this.orders.get(pedido) ?? { conta: d.conta!, appCode: d.app_code!, ultimaSequencia: 0, estado: "nada" as const, liberacoes: 0 };
