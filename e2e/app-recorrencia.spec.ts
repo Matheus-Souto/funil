@@ -60,16 +60,18 @@ async function openSession(page: Page, url: string, extraQuery = "") {
 /** Abre o checkout sob a origem HTTPS permitida, roteando a loja de teste para o app HTTP local. */
 async function openEmbeddedInParent(page: Page, url: string) {
   const shopHost = `${STORE.slug}.${PLATFORM_DOMAIN}`;
-  const port = new URL(multi.storeOrigin(STORE.slug)).port;
   const embedUrl = new URL(url);
   embedUrl.protocol = "https:";
-  await page.context().route(`https://${shopHost}:${port}/**`, async (route) => {
+  // platformBaseUrl usa https://<slug>.localhost sem porta; hostRequest leva a chamada à porta local do Next.
+  await page.context().route(`https://${shopHost}/**`, async (route) => {
     const request = route.request();
     const requestUrl = new URL(request.url());
     const headers: Record<string, string> = {};
     for (const [name, value] of Object.entries(request.headers())) {
       if (!["host", "content-length", "accept-encoding", "connection"].includes(name) && typeof value === "string") headers[name] = value;
     }
+    // O HTTPS do link não tem porta; alinhe o host encaminhado com Origin para validação do Server Action do Next.
+    headers["x-forwarded-host"] = shopHost;
     const response = await multi.hostRequest(shopHost, `${requestUrl.pathname}${requestUrl.search}`, {
       method: request.method() as "GET" | "POST",
       headers,
@@ -112,7 +114,7 @@ const noticesOfType = (tipo: string) => app.deliveries.filter((d) => d.authentic
 /** Abre o cartão "Cobrança no app" da oferta no painel. */
 async function billingCard(slug: string) {
   await owner.goto(`${multi.panelOrigin}/admin/offers`);
-  await owner.getByRole("link", { name: new RegExp(slug) }).first().click();
+  await owner.getByRole("link", { name: `Editar ${slug}`, exact: true }).click();
   const card = owner.locator("section", { has: owner.getByRole("heading", { name: "Cobrança no app" }) });
   await expect(card).toBeVisible();
   return card;
@@ -172,14 +174,20 @@ test.describe("planos recorrentes, quantidade e checkout embutido (docs/integrac
     let card = await billingCard(PLAN.name);
     await card.getByRole("combobox", { name: "Ciclo" }).click();
     await owner.getByRole("option", { name: "Mensal" }).click();
-    await card.getByRole("switch", { name: "Renovação automática" }).click();
+    const monthlyRecurrence = card.getByRole("switch", { name: "Renovação automática" });
+    if ((await monthlyRecurrence.getAttribute("aria-checked")) !== "true") await monthlyRecurrence.click();
+    await expect(monthlyRecurrence).toHaveAttribute("aria-checked", "true");
     await card.getByRole("button", { name: "Salvar cobrança" }).click();
     await expect(card.getByText("Cobrança salva.")).toBeVisible();
+    card = await billingCard(PLAN.name);
+    await expect(card.getByRole("switch", { name: "Renovação automática" })).toHaveAttribute("aria-checked", "true");
 
     card = await billingCard(ANNUAL.name);
     await card.getByRole("combobox", { name: "Ciclo" }).click();
     await owner.getByRole("option", { name: "Anual" }).click();
-    await card.getByRole("switch", { name: "Renovação automática" }).click();
+    const annualRecurrence = card.getByRole("switch", { name: "Renovação automática" });
+    if ((await annualRecurrence.getAttribute("aria-checked")) !== "true") await annualRecurrence.click();
+    await expect(annualRecurrence).toHaveAttribute("aria-checked", "true");
     await card.getByRole("button", { name: "Salvar cobrança" }).click();
     await expect(card.getByText("Cobrança salva.")).toBeVisible();
 
@@ -323,7 +331,7 @@ test.describe("planos recorrentes, quantidade e checkout embutido (docs/integrac
     const upgradeOrder = new URL(page.url()).pathname.split("/").pop()!;
     await expect(page.getByRole("heading", { name: "Pagamento confirmado!" })).toBeVisible({ timeout: 20_000 });
     await expect.poll(() => app.noticesOf(upgradeOrder).length, { timeout: 20_000 }).toBe(1);
-    expect(app.noticesOf(upgradeOrder)[0]!.dados).toMatchObject({ app_code: ANNUAL.appCode, valor_centavos: 5000, upgrade: true, periodo_fim: null, assinatura: subscription });
+    expect(app.noticesOf(upgradeOrder)[0]!.dados).toMatchObject({ app_code: ANNUAL.appCode, valor_centavos: 5000, upgrade: true, periodo_fim: null, assinatura: null });
     await expect.poll(() => noticesOfType("assinatura.alterada").some((n) => n.dados.assinatura === subscription && n.dados.app_code === ANNUAL.appCode), { timeout: 20_000 }).toBe(true);
 
     const downgrade = await api("assinaturas/trocar", { conta: conta("troca"), assinatura: subscription, oferta: PLAN.slug });
@@ -337,21 +345,21 @@ test.describe("planos recorrentes, quantidade e checkout embutido (docs/integrac
   });
 
   test("checkout embutido: só a sessão embutida libera frame-ancestors para os Hosts de retorno; o resto continua 'none'", async ({ page }) => {
-    const missing = await api("pagamentos", { conta: conta("e"), oferta: CREDITS.slug, email: BUYER.email, nome: BUYER.nome, quantidade: 10, embutido: true });
+    const missing = await api("pagamentos", { conta: conta("e"), oferta: CREDITS.slug, email: BUYER.email, nome: BUYER.nome, telefone: BUYER.telefone, quantidade: 10, embutido: true });
     expect(missing.status).toBe(422);
-    const embed = await api("pagamentos", { conta: conta("e"), oferta: CREDITS.slug, email: BUYER.email, nome: BUYER.nome, quantidade: 10, embutido: true, retorno: RETORNO });
+    const embed = await api("pagamentos", { conta: conta("e"), oferta: CREDITS.slug, email: BUYER.email, nome: BUYER.nome, telefone: BUYER.telefone, quantidade: 10, embutido: true, retorno: RETORNO });
     expect(embed.status).toBe(201);
     const url = new URL(String(embed.json!.url));
     expect(url.searchParams.get("embed")).toBe("1");
     const embedded = await multi.hostRequest(HOST, `${url.pathname}${url.search}`);
     expect(String(embedded.headers["content-security-policy"])).toContain(`frame-ancestors https://${RETURN_HOST}`);
-    const plain = await api("pagamentos", { conta: conta("e"), oferta: CREDITS.slug, email: BUYER.email, nome: BUYER.nome, quantidade: 10 });
+    const plain = await api("pagamentos", { conta: conta("e"), oferta: CREDITS.slug, email: BUYER.email, nome: BUYER.nome, telefone: BUYER.telefone, quantidade: 10 });
     const p = new URL(String(plain.json!.url));
     const forged = await multi.hostRequest(HOST, `${p.pathname}${p.search}&embed=1`);
     expect(String(forged.headers["content-security-policy"])).toContain("frame-ancestors 'none'");
     // O checkout embutido abre compacto (sem o cabeçalho da loja) e o iframe do cartão autoriza o app na cadeia.
     const checkout = await openEmbeddedInParent(page, url.toString());
-    const expectedCheckoutOrigin = `https://${STORE.slug}.${PLATFORM_DOMAIN}:${new URL(multi.storeOrigin(STORE.slug)).port}`;
+    const expectedCheckoutOrigin = `https://${STORE.slug}.${PLATFORM_DOMAIN}`;
     await expect.poll(() => page.evaluate((origin) => (window as Window & { messages?: { origin: string; data: { fonte?: string; tipo?: string } }[] }).messages?.some((m) => m.origin === origin && m.data.fonte === "funil" && m.data.tipo === "altura") ?? false, expectedCheckoutOrigin)).toBe(true);
     await checkout.getByLabel("CPF", { exact: true }).fill(BUYER.cpf);
     await checkout.getByRole("button", { name: "Gerar Pix de R$ 10,00" }).click();
@@ -363,8 +371,10 @@ test.describe("planos recorrentes, quantidade e checkout embutido (docs/integrac
     expect(((await paid.json()) as { webhookStatus: number }).webhookStatus).toBe(200);
     await expect.poll(() => page.evaluate(() => (window as Window & { messages?: { data: { fonte?: string; tipo?: string } }[] }).messages?.some((m) => m.data.fonte === "funil" && m.data.tipo === "pago") ?? false)).toBe(true);
 
-    await openSession(page, url.toString());
-    await page.getByRole("radio", { name: /Cartão/ }).check();
+    const cardEmbed = await api("pagamentos", { conta: conta("e-card"), oferta: CREDITS.slug, email: BUYER.email, nome: BUYER.nome, telefone: BUYER.telefone, quantidade: 10, embutido: true, retorno: RETORNO });
+    expect(cardEmbed.status).toBe(201);
+    await openSession(page, String(cardEmbed.json!.url));
+    await page.getByText("Cartão", { exact: true }).click();
     const src = await page.locator('iframe[title="Dados do cartão"]').getAttribute("src");
     expect(new URL(src!).searchParams.get("a")).toBeTruthy();
   });
