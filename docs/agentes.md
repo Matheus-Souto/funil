@@ -3,27 +3,28 @@
 Regras de produto e de teste continuam em `CLAUDE.md` e `REVIEW.md` e valem para todo agente, de qualquer fornecedor. Este documento define **como o trabalho anda**: um maestro divide, a frota executa, outra família revisa, o agente mergeia. O Matheus pede, direciona e fecha threads; ele não aprova cada passo.
 
 ## Maestro
-Claude Opus 5.5, effort `high`, na thread aberta pelo Matheus. Planeja, divide em fatias, delega, confere e mergeia. Só escreve código quando a fatia é pequena demais para delegar. Não há etapa de aprovação de spec ou plano: o plano vai no relatório e a execução começa em seguida.
+Claude Opus 5.5, effort `medium`, na thread aberta pelo Matheus. Planeja, divide em fatias, delega, confere e mergeia. Só escreve código quando a fatia é pequena demais para delegar. Não há etapa de aprovação de spec ou plano: o plano vai no relatório e a execução começa em seguida.
 
 ## Roteamento (`delegate_task`, assíncrono, alvo explícito)
 | Trabalho | Modelo |
 |---|---|
-| Fatias paralelas da mesma feature | Opus 5.5 `high` (cópias) |
-| Spec clara, migração, script, código repetitivo | GPT-6.2 Sol (Codex) |
+| Fatias paralelas da mesma feature | Opus 5.5 `medium` (cópias) |
+| Spec clara, migração, script, código repetitivo | GPT-6.2 Sol `medium` (Codex) |
 | Problema longo e difícil (~20 min: cartão, RLS, máquina de estados) | Fable 5.2 `high`; devolve a execução ao maestro |
-| Revisão do trabalho do Claude | GPT-6.2 Astra (`xhigh`) |
-| Revisão do trabalho do Sol | Opus 5.5 (Claude); Astra só como revisão adicional, porque Sol e Astra são da mesma família |
-| Consulta rápida, tarefa pequena | Haiku 5.5 ou GPT-6 Luna |
+| Segunda opinião | Gemini 4 Neon `high` (Antigravity) |
+| Revisão do trabalho do Claude | GPT-6 Luna `max` (Codex) |
+| Revisão do trabalho do Sol | Opus 5.5 `medium` (Claude) |
+| Consulta rápida, tarefa pequena | GPT-6 Luna `max` ou Claude Haiku 5.5 `high` |
 
-Toda fatia é revisada por um modelo de **outra família** antes do merge (Claude revisa Codex e vice-versa). Toque em pagamento, cartão ou dado pessoal: revisão de segurança com Astra `ultra`.
+Toda fatia é revisada por um modelo de **outra família** antes do merge (Claude revisa Codex e vice-versa). Toque em pagamento, cartão ou dado pessoal: revisão de segurança com GPT-6 Luna `max`.
 
 ## Effort
-`high` para todos (Fable fica em `high`, nunca `max`). `xhigh`/`max` só no bug difícil ou na checagem final. Astra pode usar `ultra` em revisão.
+Use o effort indicado na tabela para cada modelo. Fable fica em `high`.
 
 ## Frota
 - **VPS** (`vps.moradah.app`): todo o trabalho. Repo de dev em `~/projetos/funil`.
 - **Windows:** só tarefas específicas de SO.
-- Celular: o Matheus só acompanha e direciona.
+- Celular: o Matheus acompanha e direciona pelo T3 Code. O Hermes Agent pode encaminhar pedidos do Telegram ao maestro no T3 Code e acompanhar as threads que abrir.
 
 ## Isolamento (é ele que segura o risco do acesso total)
 - Toda thread nova em **worktree própria** a partir de `origin/main`, com porta própria e banco próprio (`funil_<branch>` no Postgres :5433; o `/verify` já cria banco e portas descartáveis por rodada). Nunca o banco `funil` compartilhado.
