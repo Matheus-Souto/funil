@@ -5386,12 +5386,12 @@
           "notNull": true,
           "default": 0
         },
-        "asaas_dirty": {
-          "name": "asaas_dirty",
-          "type": "boolean",
+        "asaas_dirty_seq": {
+          "name": "asaas_dirty_seq",
+          "type": "integer",
           "primaryKey": false,
           "notNull": true,
-          "default": false
+          "default": 0
         },
         "restore_due_date": {
           "name": "restore_due_date",
@@ -5570,7 +5570,7 @@
         },
         "app_subscription_change_version_check": {
           "name": "app_subscription_change_version_check",
-          "value": "\"app_subscription\".\"change_version\" >= 0 and \"app_subscription\".\"synced_change_version\" >= 0 and \"app_subscription\".\"synced_change_version\" <= \"app_subscription\".\"change_version\""
+          "value": "\"app_subscription\".\"change_version\" >= 0 and \"app_subscription\".\"synced_change_version\" >= 0 and \"app_subscription\".\"synced_change_version\" <= \"app_subscription\".\"change_version\" and \"app_subscription\".\"asaas_dirty_seq\" >= 0"
         }
       },
       "isRLSEnabled": false

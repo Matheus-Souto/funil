@@ -22,7 +22,7 @@ CREATE TABLE "app_subscription" (
 	"pending_offer_id" uuid,
 	"change_version" integer DEFAULT 0 NOT NULL,
 	"synced_change_version" integer DEFAULT 0 NOT NULL,
-	"asaas_dirty" boolean DEFAULT false NOT NULL,
+	"asaas_dirty_seq" integer DEFAULT 0 NOT NULL,
 	"restore_due_date" boolean DEFAULT false NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "app_subscription_public_id_unique" UNIQUE("public_id"),
@@ -35,7 +35,7 @@ CREATE TABLE "app_subscription" (
 	CONSTRAINT "app_subscription_status_check" CHECK ("app_subscription"."status" in ('pending','active','overdue','cancelled')),
 	CONSTRAINT "app_subscription_cancel_check" CHECK (("app_subscription"."status" = 'cancelled') = ("app_subscription"."cancelled_at" is not null) and ("app_subscription"."cancelled_at" is null) = ("app_subscription"."cancel_reason" is null)),
 	CONSTRAINT "app_subscription_reason_check" CHECK ("app_subscription"."cancel_reason" is null or "app_subscription"."cancel_reason" in ('comprador','app','vendedor','inadimplencia')),
-	CONSTRAINT "app_subscription_change_version_check" CHECK ("app_subscription"."change_version" >= 0 and "app_subscription"."synced_change_version" >= 0 and "app_subscription"."synced_change_version" <= "app_subscription"."change_version")
+	CONSTRAINT "app_subscription_change_version_check" CHECK ("app_subscription"."change_version" >= 0 and "app_subscription"."synced_change_version" >= 0 and "app_subscription"."synced_change_version" <= "app_subscription"."change_version" and "app_subscription"."asaas_dirty_seq" >= 0)
 );
 --> statement-breakpoint
 ALTER TABLE "orders" DROP CONSTRAINT "orders_app_account_session_check";--> statement-breakpoint

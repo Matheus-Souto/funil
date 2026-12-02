@@ -575,9 +575,11 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
     if (mode === "upgrade") {
       const [order] = orderId ? await tx.select({ status: orders.status, paidAt: orders.paidAt }).from(orders).where(eq(orders.id, orderId)) : [];
       // Pedido de upgrade reembolsado ou contestado antes da aplicação não atualiza o Asaas.
-      // Se um PUT anterior abortado/superado deixou `asaasDirty` ou `restoreDueDate`, agenda resincronização do estado vigente.
+      // Se um PUT anterior deixou `asaasDirtySeq > 0`/`restoreDueDate` ou havia mudança anterior não sincronizada,
+      // agenda resincronização do estado vigente; senão avança `syncedChangeVersion` para detectar eventual PUT zumbi.
       if (!order || order.status !== "paid" || !order.paidAt) {
-        if (sub.asaasDirty || sub.restoreDueDate) {
+        const hasUnsyncedPrior = changeVersion === null || sub.syncedChangeVersion < sub.changeVersion - 1;
+        if (sub.asaasDirtySeq > 0 || sub.restoreDueDate || hasUnsyncedPrior) {
           const resyncVersion = sub.changeVersion + 1;
           const targetOfferId = sub.pendingOfferId ?? sub.offerId;
           const resyncMode = sub.pendingOfferId ? "downgrade" : "revert";
@@ -587,6 +589,8 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
             type: "app_subscription_change",
             payload: { subscriptionId: sub.id, offerId: targetOfferId, mode: resyncMode, changeVersion: resyncVersion },
           });
+        } else {
+          await tx.update(appSubscription).set({ syncedChangeVersion: sub.changeVersion }).where(eq(appSubscription.id, sub.id));
         }
         return null;
       }
@@ -601,7 +605,7 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
       offer: { ...o, cycle: o.cycle },
       paidAt,
       client: conn.client,
-      wasDirty: sub.asaasDirty,
+      dirtySeq: sub.asaasDirtySeq,
       needsRestoreDue: sub.restoreDueDate,
     };
   });
@@ -633,31 +637,40 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
     if (!now || now.status === "cancelled") return { refreshQr: [] as { paymentRowId: string; providerId: string }[] };
     const sentDue = safeDue !== null;
     /**
-     * Marca na própria linha travada de `app_subscription` que o Asaas pode estar divergente (`asaasDirty` e, se
-     * este PUT enviou vencimento, `restoreDueDate`). Só enfileira novo job de resync quando não há versão mais nova
-     * pendente (`syncedChangeVersion < changeVersion`); se houver (mesmo já `running` em outro worker), ela lerá os
-     * flags frescos sob `FOR UPDATE` no `pre` e garantirá a convergência sem corrida.
+     * Incrementa `asaasDirtySeq` (evitando ABA) e marca `restoreDueDate` se este PUT enviou vencimento na própria
+     * linha travada de `app_subscription`. Só enfileira resync quando não há versão mais nova pendente
+     * (`syncedChangeVersion < changeVersion`); quando `preserveCurrentUpgrade` é verdadeiro (guarda de zumbi durante
+     * upgrade já confirmado), re-enfileira o próprio upgrade em vez de reverter para o plano anterior.
      */
-    const markDirtyAndMaybeResync = async () => {
+    const markDirtyAndMaybeResync = async (preserveCurrentUpgrade = false) => {
+      const nextDirtySeq = now.asaasDirtySeq + 1;
       const nextRestoreDue = now.restoreDueDate || sentDue;
       const needsEnqueue = now.syncedChangeVersion >= now.changeVersion || changeVersion === null || now.changeVersion === changeVersion;
       if (needsEnqueue) {
         const resyncVersion = now.changeVersion + 1;
-        const targetOfferId = now.pendingOfferId ?? now.offerId;
-        const resyncMode = now.pendingOfferId ? "downgrade" : "revert";
         await tx
           .update(appSubscription)
-          .set({ changeVersion: resyncVersion, asaasDirty: true, restoreDueDate: nextRestoreDue })
+          .set({ changeVersion: resyncVersion, asaasDirtySeq: nextDirtySeq, restoreDueDate: nextRestoreDue })
           .where(eq(appSubscription.id, now.id));
-        await enqueue(tx, {
-          storeId,
-          type: "app_subscription_change",
-          payload: { subscriptionId: now.id, offerId: targetOfferId, mode: resyncMode, changeVersion: resyncVersion },
-        });
+        if (preserveCurrentUpgrade && mode === "upgrade" && orderId) {
+          await enqueue(tx, {
+            storeId,
+            type: "app_subscription_change",
+            payload: { subscriptionId: now.id, offerId: next.id, orderId, mode: "upgrade", changeVersion: resyncVersion },
+          });
+        } else {
+          const targetOfferId = now.pendingOfferId ?? now.offerId;
+          const resyncMode = now.pendingOfferId ? "downgrade" : "revert";
+          await enqueue(tx, {
+            storeId,
+            type: "app_subscription_change",
+            payload: { subscriptionId: now.id, offerId: targetOfferId, mode: resyncMode, changeVersion: resyncVersion },
+          });
+        }
       } else {
         await tx
           .update(appSubscription)
-          .set({ asaasDirty: true, restoreDueDate: nextRestoreDue })
+          .set({ asaasDirtySeq: nextDirtySeq, restoreDueDate: nextRestoreDue })
           .where(eq(appSubscription.id, now.id));
       }
     };
@@ -684,13 +697,14 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
       });
       return { refreshQr: [] as { paymentRowId: string; providerId: string }[] };
     }
-    // Se um PUT zumbi de versão anterior marcou `asaasDirty` ou `restoreDueDate` durante o nosso HTTP, não damos por
-    // sincronizado: enfileira resincronização para garantir que o Asaas reflita o estado vigente.
-    if ((now.restoreDueDate && now.nextDueAt !== null && !sentDue) || (now.asaasDirty && !pre.wasDirty)) {
-      await markDirtyAndMaybeResync();
+    // Se um PUT zumbi de versão anterior avançou `asaasDirtySeq` ou marcou `restoreDueDate` durante o nosso HTTP, não
+    // damos por sincronizado: re-enfileira (preservando o próprio upgrade se `mode === "upgrade"`).
+    if ((now.restoreDueDate && now.nextDueAt !== null && !sentDue) || now.asaasDirtySeq !== pre.dirtySeq) {
+      await markDirtyAndMaybeResync(mode === "upgrade");
       log.warn("app_subscription_change: estado sujado durante o PUT; resincronização agendada", {
         subscriptionId: sub.id,
         changeVersion,
+        mode,
       });
       return { refreshQr: [] as { paymentRowId: string; providerId: string }[] };
     }
@@ -708,7 +722,7 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
           valueCents: next.priceCents,
           pendingOfferId: null,
           syncedChangeVersion: synced,
-          asaasDirty: false,
+          asaasDirtySeq: 0,
           restoreDueDate: false,
           ...(upgradeDueAt ? { nextDueAt: upgradeDueAt } : {}),
         })
@@ -723,7 +737,7 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
     if (mode === "revert") {
       await tx
         .update(appSubscription)
-        .set({ syncedChangeVersion: synced, asaasDirty: false, restoreDueDate: false })
+        .set({ syncedChangeVersion: synced, asaasDirtySeq: 0, restoreDueDate: false })
         .where(eq(appSubscription.id, sub.id));
       const repriced = await repricePendingCycles(tx, sub.id, next.id, next.priceCents);
       return { refreshQr: repriced.refreshQr };
@@ -740,14 +754,14 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
           valueCents: next.priceCents,
           pendingOfferId: null,
           syncedChangeVersion: synced,
-          asaasDirty: false,
+          asaasDirtySeq: 0,
           restoreDueDate: false,
         })
         .where(eq(appSubscription.id, sub.id));
     } else {
       await tx
         .update(appSubscription)
-        .set({ syncedChangeVersion: synced, asaasDirty: false, restoreDueDate: false })
+        .set({ syncedChangeVersion: synced, asaasDirtySeq: 0, restoreDueDate: false })
         .where(eq(appSubscription.id, sub.id));
     }
     return { refreshQr: repriced.refreshQr };

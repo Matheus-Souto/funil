@@ -118,8 +118,8 @@ export const appSubscription = pgTable(
     changeVersion: integer("change_version").notNull().default(0),
     /** Última `change_version` confirmada/sincronizada no Asaas (PUT concluído). */
     syncedChangeVersion: integer("synced_change_version").notNull().default(0),
-    /** Um PUT anterior no Asaas foi abortado/superado no banco: o próximo job/reconciliação precisa convergir valor/ciclo. */
-    asaasDirty: boolean("asaas_dirty").notNull().default(false),
+    /** Contador monotônico de PUTs abortados/superados no Asaas (0 = limpo; > 0 = precisa convergir; evita ABA). */
+    asaasDirtySeq: integer("asaas_dirty_seq").notNull().default(0),
     /** Um PUT anterior abortado/superado enviou `nextDueDate`: o próximo PUT precisa restaurar o vencimento no Asaas. */
     restoreDueDate: boolean("restore_due_date").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -139,7 +139,7 @@ export const appSubscription = pgTable(
     check("app_subscription_status_check", sql`${t.status} in ('pending','active','overdue','cancelled')`),
     check("app_subscription_cancel_check", sql`(${t.status} = 'cancelled') = (${t.cancelledAt} is not null) and (${t.cancelledAt} is null) = (${t.cancelReason} is null)`),
     check("app_subscription_reason_check", sql`${t.cancelReason} is null or ${t.cancelReason} in ('comprador','app','vendedor','inadimplencia')`),
-    check("app_subscription_change_version_check", sql`${t.changeVersion} >= 0 and ${t.syncedChangeVersion} >= 0 and ${t.syncedChangeVersion} <= ${t.changeVersion}`),
+    check("app_subscription_change_version_check", sql`${t.changeVersion} >= 0 and ${t.syncedChangeVersion} >= 0 and ${t.syncedChangeVersion} <= ${t.changeVersion} and ${t.asaasDirtySeq} >= 0`),
   ],
 );
 
