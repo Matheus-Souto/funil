@@ -59,6 +59,9 @@ test("checkout embutido: frame-ancestors com as origens dadas; sem elas, 'none' 
 test("proxy: embed=1 sem sessão embutida conhecida (sem loja no host) continua com frame-ancestors 'none'", async () => {
   const r = await proxy(new NextRequest("http://127.0.0.1:3000/c/oferta?s=00000000-0000-4000-8000-000000000000&embed=1"));
   expect(r.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+  // Percent-encoding malformado no caminho com embed=1 nunca pode lançar URIError (500): cai em frame-ancestors 'none'.
+  const malformed = await proxy(new NextRequest("http://127.0.0.1:3000/o/%E0%A4%A?embed=1"));
+  expect(malformed.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
 });
 
 test("matcher: /c, /o e o painel (só para o redirecionamento do MODE=multi); API, download, t.js e o upload do PDF (corpo grande, sem buffer do proxy) ficam de fora", () => {

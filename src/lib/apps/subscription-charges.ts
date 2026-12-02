@@ -95,8 +95,10 @@ export async function routeSubscriptionCharge(ctx: Ctx, p: SubscriptionChargeInp
   }
 
   if (!OPENS_CYCLE.has(p.status)) return { skip: "cobranca_de_assinatura_ignorada" };
-  // Assinatura encerrada: só um pagamento de fato (dinheiro que entrou) ainda vira pedido, para não sumir.
+  // Assinatura encerrada ou ainda pendente (fora da janela do 1º pedido): só um pagamento de fato (dinheiro que entrou)
+  // ainda vira pedido, para não perder pagamento real nem criar ciclo pendente/vencido para assinatura inativa.
   if (sub.status === "cancelled" && !["CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH"].includes(p.status)) return { skip: "assinatura_cancelada" };
+  if (sub.status === "pending" && !["CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH"].includes(p.status)) return { skip: "assinatura_pendente" };
   if (!Number.isInteger(p.valueCents) || p.valueCents <= 0) return { skip: "valor_invalido" };
 
   // Valor contratado esperado (nunca copiar `p.valueCents` para `orders.totalCents`, para o webhook detectar valor menor).

@@ -13,13 +13,13 @@
 //   (painel e MCP).
 //
 // Nenhum HTTP dentro de transação. Nada de dado pessoal no log (só ids).
-import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { ActionError, defineAction, runAction, type Ctx } from "@/lib/actions/core";
 import { alertSeller } from "@/lib/alerts";
 import { sha256 } from "@/lib/crypto";
 import { db, withStore, type Tx } from "@/lib/db/client";
-import { appSubscription, customer, offer, orders, payment, store, storeAlert } from "@/lib/db/schema";
+import { appSubscription, customer, job, offer, orders, payment, store, storeAlert } from "@/lib/db/schema";
 import { storeAddrCols, storeSecretBaseUrl } from "@/lib/delivery/links";
 import { sendMail } from "@/lib/delivery/mailer";
 import { cyclePixEmail } from "@/lib/delivery/templates";
@@ -384,34 +384,45 @@ export async function reconcileStorePixSubscriptions(storeId: string, signal?: A
   if (!prep) return { checked: 0, routed: 0 };
   let checked = 0;
   let routed = 0;
+  let failedSubs = 0;
   for (const sub of prep.subs) {
     throwIfAborted(signal);
     if (sub.asaasAccountKey !== null && sub.asaasAccountKey !== prep.accountKey) continue;
     checked++;
-    const payments = await prep.client.listSubscriptionPayments(sub.asaasSubscriptionId!);
-    for (const p of payments) {
-      if (p.deleted === true || p.status !== "PENDING") continue;
-      const valueCents = reaisToCents(Number(p.value));
-      if (!Number.isInteger(valueCents) || valueCents <= 0) continue;
-      await runAction(
-        applyAsaasPayment,
-        { storeId, actor: { kind: "system" }, origin: "system" },
-        {
-          paymentId: p.id,
-          status: "PENDING",
-          valueCents,
-          chargeCents: valueCents,
-          externalReference: typeof p.externalReference === "string" ? p.externalReference : null,
-          installment: null,
-          refunds: [],
-          subscription: sub.asaasSubscriptionId!,
-          subscriptionRef: sub.id,
-          dueDate: typeof p.dueDate === "string" ? p.dueDate.slice(0, 20) : null,
-        },
-      );
-      routed++;
+    try {
+      const payments = await prep.client.listSubscriptionPayments(sub.asaasSubscriptionId!);
+      for (const p of payments) {
+        if (p.deleted === true || p.status !== "PENDING") continue;
+        const valueCents = reaisToCents(Number(p.value));
+        if (!Number.isInteger(valueCents) || valueCents <= 0) continue;
+        await runAction(
+          applyAsaasPayment,
+          { storeId, actor: { kind: "system" }, origin: "system" },
+          {
+            paymentId: p.id,
+            status: "PENDING",
+            valueCents,
+            chargeCents: valueCents,
+            externalReference: typeof p.externalReference === "string" ? p.externalReference : null,
+            installment: null,
+            refunds: [],
+            subscription: sub.asaasSubscriptionId!,
+            subscriptionRef: sub.id,
+            dueDate: typeof p.dueDate === "string" ? p.dueDate.slice(0, 20) : null,
+          },
+        );
+        routed++;
+      }
+    } catch (e) {
+      if (notFoundAtAsaas(e)) {
+        log.warn("app_subscription_reconcile_pix: assinatura ausente no Asaas (404); pulada", { storeId, subscriptionId: sub.id });
+        continue;
+      }
+      failedSubs++;
+      log.warn("app_subscription_reconcile_pix: falha ao reconciliar assinatura Pix", { storeId, subscriptionId: sub.id, error: e });
     }
   }
+  if (failedSubs > 0) throw new Error(`falha ao reconciliar ${failedSubs} assinatura(s) Pix`);
   return { checked, routed };
 }
 
@@ -496,42 +507,71 @@ export const apiChangeSubscription = defineAction({
 });
 
 /** Pedidos de ciclo ainda pendentes da assinatura passam a cobrar a oferta e o valor novos (a cobrança do Asaas também). */
-async function repricePendingCycles(tx: Tx, subscriptionId: string, offerId: string, valueCents: number): Promise<number> {
+async function repricePendingCycles(
+  tx: Tx,
+  subscriptionId: string,
+  offerId: string,
+  valueCents: number,
+): Promise<{ count: number; refreshQr: { paymentRowId: string; providerId: string }[] }> {
   const open = await tx
     .select({ id: orders.id })
     .from(orders)
     .where(and(eq(orders.appSubscriptionId, subscriptionId), eq(orders.renewal, true), eq(orders.status, "pending")))
     .for("update");
+  const refreshQr: { paymentRowId: string; providerId: string }[] = [];
   for (const o of open) {
     await tx.update(orders).set({ offerId, subtotalCents: valueCents, totalCents: valueCents }).where(eq(orders.id, o.id));
-    await tx.update(payment).set({ amountCents: valueCents }).where(and(eq(payment.orderId, o.id), eq(payment.provider, "asaas"), eq(payment.status, "PENDING")));
+    // Limpa o QR/copia-e-cola em cache do valor antigo para não exibir código defasado em `/o/[publicId]`.
+    const rows = await tx
+      .update(payment)
+      .set({ amountCents: valueCents, pixCopyPaste: null, pixQrImage: null })
+      .where(and(eq(payment.orderId, o.id), eq(payment.provider, "asaas"), eq(payment.status, "PENDING")))
+      .returning({ id: payment.id, providerId: payment.providerId });
+    for (const r of rows) {
+      if (r.providerId) refreshQr.push({ paymentRowId: r.id, providerId: r.providerId });
+    }
   }
-  return open.length;
+  return { count: open.length, refreshQr };
 }
 
 /** Job `app_subscription_change`: troca de plano na assinatura do Asaas (upgrade na hora; downgrade e desfazer agendados). */
 export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
   const storeId = j.storeId;
   const subscriptionId = idOf(j.payload, "subscriptionId");
-  const p = (j.payload ?? {}) as { offerId?: unknown; orderId?: unknown; mode?: unknown; changeVersion?: unknown };
+  const p = (j.payload ?? {}) as { offerId?: unknown; orderId?: unknown; mode?: unknown; changeVersion?: unknown; restoreDueDate?: unknown };
   const offerId = typeof p.offerId === "string" && UUID.test(p.offerId) ? p.offerId : null;
+  const orderId = typeof p.orderId === "string" && UUID.test(p.orderId) ? p.orderId : null;
   const mode = p.mode === "upgrade" || p.mode === "downgrade" || p.mode === "revert" ? p.mode : null;
   const changeVersion = typeof p.changeVersion === "number" && Number.isInteger(p.changeVersion) && p.changeVersion >= 0 ? p.changeVersion : null;
+  const restoreDueDate = p.restoreDueDate === true;
   if (!storeId || !subscriptionId || !offerId || !mode) {
     log.error("app_subscription_change: payload inválido; job descartado", { id: j.id });
     return;
   }
   const pre = await withStore(storeId, async (tx) => {
-    const [sub] = await tx.select().from(appSubscription).where(eq(appSubscription.id, subscriptionId));
+    const [sub] = await tx.select().from(appSubscription).where(eq(appSubscription.id, subscriptionId)).for("update");
     const [o] = await tx.select({ id: offer.id, priceCents: offer.priceCents, cycle: offer.cycle }).from(offer).where(eq(offer.id, offerId));
     if (!sub || !o || !isCycle(o.cycle) || !sub.asaasSubscriptionId || sub.status === "cancelled" || sub.status === "pending") return null;
     // Job obsoleto (já substituído por outra troca ou já sincronizado): perde efeito sem sobrescrever o provedor.
     if (changeVersion !== null && (sub.changeVersion !== changeVersion || sub.syncedChangeVersion >= changeVersion)) return null;
     if (mode === "downgrade" && sub.pendingOfferId !== offerId) return null;
     if (mode === "revert" && (sub.pendingOfferId !== null || sub.offerId !== offerId)) return null;
+    // Serializa trocas de plano concorrentes da mesma assinatura entre múltiplas réplicas do worker.
+    const [otherRunning] = await tx
+      .select({ id: job.id })
+      .from(job)
+      .where(
+        and(
+          eq(job.type, "app_subscription_change"),
+          eq(job.status, "running"),
+          sql`${job.payload}->>'subscriptionId' = ${subscriptionId}`,
+          ...(UUID.test(j.id) ? [ne(job.id, j.id)] : []),
+        ),
+      )
+      .limit(1);
+    if (otherRunning) throw new Error("outra troca de plano em andamento para esta assinatura");
     let paidAt: Date | null = null;
     if (mode === "upgrade") {
-      const orderId = typeof p.orderId === "string" && UUID.test(p.orderId) ? p.orderId : null;
       const [order] = orderId ? await tx.select({ status: orders.status, paidAt: orders.paidAt }).from(orders).where(eq(orders.id, orderId)) : [];
       // Pedido de upgrade reembolsado ou contestado antes da aplicação não atualiza o Asaas.
       if (!order || order.status !== "paid" || !order.paidAt) return null;
@@ -548,7 +588,8 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
   const { sub, offer: next, paidAt } = pre;
   const cycleChanges = next.cycle !== sub.cycle;
   // Upgrade com troca de ciclo (mensal → anual): o ciclo novo começa agora (próximo vencimento um ciclo depois do pagamento).
-  const nextDueAt = mode === "upgrade" && cycleChanges ? addCycle(paidAt!, next.cycle) : null;
+  // Reversão/resincronização de compensação também restaura `nextDueDate` da assinatura vigente.
+  const nextDueAt = mode === "upgrade" && cycleChanges ? addCycle(paidAt!, next.cycle) : restoreDueDate && sub.nextDueAt ? sub.nextDueAt : null;
   // Sempre envia o estado alvo completo (valor + ciclo), inclusive ao desfazer uma troca de ciclo pendente.
   await pre.client.updateSubscription(sub.asaasSubscriptionId!, {
     value: centsToReais(next.priceCents),
@@ -556,13 +597,54 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
     updatePendingPayments: true,
     ...(nextDueAt ? { nextDueDate: asaasDueDate(nextDueAt) } : {}),
   });
-  await withStore(storeId, async (tx) => {
+  const post = await withStore(storeId, async (tx) => {
     const [now] = await tx.select().from(appSubscription).where(eq(appSubscription.id, sub.id)).for("update");
-    if (!now || now.status === "cancelled") return;
-    if (changeVersion !== null && now.changeVersion !== changeVersion) return;
+    if (!now || now.status === "cancelled") return { refreshQr: [] as { paymentRowId: string; providerId: string }[] };
+    const enqueueResync = async () => {
+      const resyncVersion = now.changeVersion + 1;
+      const targetOfferId = now.pendingOfferId ?? now.offerId;
+      const resyncMode = now.pendingOfferId ? "downgrade" : "revert";
+      await tx.update(appSubscription).set({ changeVersion: resyncVersion }).where(eq(appSubscription.id, now.id));
+      await enqueue(tx, {
+        storeId,
+        type: "app_subscription_change",
+        payload: { subscriptionId: now.id, offerId: targetOfferId, mode: resyncMode, changeVersion: resyncVersion, restoreDueDate: true },
+      });
+    };
+    if (mode === "upgrade") {
+      // Re-lê o pedido dentro da transação pós-PUT: se houve estorno/contestação durante o HTTP, não promove e reverte no Asaas.
+      const [orderNow] = orderId
+        ? await tx.select({ status: orders.status }).from(orders).where(eq(orders.id, orderId)).for("share")
+        : [];
+      if (!orderNow || orderNow.status !== "paid") {
+        if (now.syncedChangeVersion >= now.changeVersion || changeVersion === null || now.changeVersion === changeVersion) {
+          await enqueueResync();
+        }
+        log.warn("app_subscription_change: pedido de upgrade deixou de estar pago durante o PUT; reversão agendada", {
+          subscriptionId: sub.id,
+          orderId,
+        });
+        return { refreshQr: [] as { paymentRowId: string; providerId: string }[] };
+      }
+    }
+    if (changeVersion !== null && now.changeVersion !== changeVersion) {
+      // Se uma versão mais nova já estava marcada como sincronizada, este PUT atrasado pode tê-la sobrescrito no Asaas:
+      // força resincronização do estado vigente para o provedor convergir.
+      if (now.syncedChangeVersion >= now.changeVersion) {
+        await enqueueResync();
+        log.warn("app_subscription_change: PUT atrasado sobre versão já sincronizada; resincronização agendada", {
+          subscriptionId: sub.id,
+          changeVersion,
+          currentVersion: now.changeVersion,
+        });
+      }
+      return { refreshQr: [] as { paymentRowId: string; providerId: string }[] };
+    }
     const synced = changeVersion ?? now.changeVersion;
     if (mode === "upgrade") {
-      if (now.offerId === next.id && now.syncedChangeVersion >= synced) return; // já aplicada (job repetido)
+      if (now.offerId === next.id && now.syncedChangeVersion >= synced) {
+        return { refreshQr: [] as { paymentRowId: string; providerId: string }[] }; // já aplicada (job repetido)
+      }
       await tx
         .update(appSubscription)
         .set({
@@ -574,21 +656,22 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
           ...(nextDueAt ? { nextDueAt } : {}),
         })
         .where(eq(appSubscription.id, sub.id));
-      await repricePendingCycles(tx, sub.id, next.id, next.priceCents);
+      const repriced = await repricePendingCycles(tx, sub.id, next.id, next.priceCents);
       await enqueueSubscriptionNotice(tx, storeId, sub.id, "assinatura.alterada", {
         nextChargeAt: nextDueAt ?? now.nextDueAt,
         change: { offerId: next.id, cycle: next.cycle, effectiveAt: paidAt! },
       });
-      return;
+      return { refreshQr: repriced.refreshQr };
     }
     if (mode === "revert") {
       await tx.update(appSubscription).set({ syncedChangeVersion: synced }).where(eq(appSubscription.id, sub.id));
-      await repricePendingCycles(tx, sub.id, next.id, next.priceCents);
-      return;
+      const repriced = await repricePendingCycles(tx, sub.id, next.id, next.priceCents);
+      return { refreshQr: repriced.refreshQr };
     }
-    if (now.pendingOfferId !== next.id) return;
+    if (now.pendingOfferId !== next.id) return { refreshQr: [] as { paymentRowId: string; providerId: string }[] };
     // Downgrade: se a cobrança do próximo ciclo já existe (pendente), a troca vale nela agora; senão marca sincronizado.
-    if ((await repricePendingCycles(tx, sub.id, next.id, next.priceCents)) > 0) {
+    const repriced = await repricePendingCycles(tx, sub.id, next.id, next.priceCents);
+    if (repriced.count > 0) {
       await tx
         .update(appSubscription)
         .set({ offerId: next.id, cycle: next.cycle, valueCents: next.priceCents, pendingOfferId: null, syncedChangeVersion: synced })
@@ -596,6 +679,25 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
     } else {
       await tx.update(appSubscription).set({ syncedChangeVersion: synced }).where(eq(appSubscription.id, sub.id));
     }
+    return { refreshQr: repriced.refreshQr };
   });
+  for (const item of post.refreshQr) {
+    if (signal?.aborted) break;
+    try {
+      const qr = await pre.client.getPixQrCode(item.providerId);
+      await withStore(storeId, (tx) =>
+        tx
+          .update(payment)
+          .set({ pixCopyPaste: qr.payload, pixQrImage: qr.encodedImage })
+          .where(and(eq(payment.id, item.paymentRowId), eq(payment.status, "PENDING"), eq(payment.amountCents, next.priceCents))),
+      );
+    } catch (e) {
+      log.warn("app_subscription_change: falha ao atualizar QR Pix do ciclo reprecificado", {
+        subscriptionId: sub.id,
+        paymentRowId: item.paymentRowId,
+        error: e,
+      });
+    }
+  }
   log.info("troca de plano aplicada no Asaas", { subscriptionId: sub.id, mode });
 };

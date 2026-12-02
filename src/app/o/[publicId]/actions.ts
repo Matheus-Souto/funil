@@ -14,6 +14,7 @@ export async function regeneratePixAction(publicId: string, embed = false): Prom
   const store = await resolveStore((await headers()).get("host") ?? "");
   if (!store) redirect(regeneratePixRedirectPath(publicId, { embed }));
   const isEmbed =
+    embed &&
     (await runAction(checkoutEmbedAncestors, { storeId: store.id, actor: { kind: "public" }, origin: "public" }, { publicId }).catch(() => [])).length > 0;
   let pix: "limite" | "erro" | undefined;
   try {

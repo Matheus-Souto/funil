@@ -304,7 +304,24 @@ async function activateOnConfirmed(tx: Tx, storeId: string, orderId: string): Pr
   if (!o?.subscriptionId) return;
   const [sub] = await tx.select().from(appSubscription).where(eq(appSubscription.id, o.subscriptionId)).for("update");
   if (o.renewal) {
-    if (!sub || sub.status === "pending" || !isCycle(sub.cycle)) return;
+    if (!sub || !isCycle(sub.cycle)) return;
+    if (sub.status === "pending") {
+      // 1ª cobrança nunca confirmou, mas entrou pagamento efetivo de uma cobrança da assinatura: ativa e anuncia.
+      const asaasId = sub.asaasSubscriptionId ?? (await asaasSubscriptionOf(tx, orderId));
+      const accountKey = sub.asaasAccountKey ?? (asaasId ? await currentAsaasAccountKey(tx, storeId) : null);
+      const nextDueAt = addCycle(o.cycleDueAt ?? o.paidAt ?? new Date(), sub.cycle);
+      await tx
+        .update(appSubscription)
+        .set({
+          status: "active",
+          ...(asaasId && !sub.asaasSubscriptionId ? { asaasSubscriptionId: asaasId } : {}),
+          ...(accountKey && !sub.asaasAccountKey ? { asaasAccountKey: accountKey } : {}),
+          nextDueAt,
+        })
+        .where(eq(appSubscription.id, sub.id));
+      await enqueueSubscriptionNotice(tx, storeId, sub.id, "assinatura.criada", { nextChargeAt: nextDueAt });
+      return;
+    }
     if (sub.status === "cancelled") {
       if (sub.asaasSubscriptionId && sub.asaasCancelledAt === null) await ensureSubscriptionCancelEnqueued(tx, storeId, sub.id);
       return;
@@ -319,10 +336,13 @@ async function activateOnConfirmed(tx: Tx, storeId: string, orderId: string): Pr
     const hasLaterExpired = later.some((r) => r.status === "expired");
     const nextStatus = hasLaterExpired ? sub.status : "active";
     const oldRelativeToNextDue = o.cycleDueAt !== null && sub.nextDueAt !== null && o.cycleDueAt.getTime() < sub.nextDueAt.getTime() - 2 * 86_400_000;
-    const nextDueAt =
-      later.length > 0 || oldRelativeToNextDue
-        ? sub.nextDueAt
-        : addCycle(sub.nextDueAt ?? o.cycleDueAt ?? o.paidAt ?? new Date(), sub.cycle);
+    const baseDue =
+      sub.nextDueAt && o.cycleDueAt
+        ? o.cycleDueAt.getTime() > sub.nextDueAt.getTime()
+          ? o.cycleDueAt
+          : sub.nextDueAt
+        : (o.cycleDueAt ?? sub.nextDueAt ?? o.paidAt ?? new Date());
+    const nextDueAt = later.length > 0 || oldRelativeToNextDue ? sub.nextDueAt : addCycle(baseDue, sub.cycle);
     await tx.update(appSubscription).set({ status: nextStatus, nextDueAt }).where(eq(appSubscription.id, sub.id));
     return;
   }
