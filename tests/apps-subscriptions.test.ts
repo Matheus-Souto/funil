@@ -1290,4 +1290,121 @@ describe("revisão de segurança: cartão, assinaturas, troca de conta e ciclos"
     expect(updatedPay!.pixCopyPaste).not.toBe("qr-antigo-2370");
     expect(updatedPay!.pixCopyPaste).toBeTruthy();
   });
+
+  test("r3 bloqueio 1: reversão/resync em assinatura overdue com nextDueAt no passado limita nextDueDate a hoje e converge no Asaas", async () => {
+    const s = await seedShop();
+    const { sub } = await cardSubscription(s);
+    // Coloca assinatura em `overdue` com `nextDueAt` no passado (Asaas v3 rejeita nextDueDate < hoje com 400).
+    await withStore(s.storeId, (tx) =>
+      tx
+        .update(appSubscription)
+        .set({ status: "overdue", nextDueAt: new Date("2025-01-10T12:00:00Z") })
+        .where(eq(appSubscription.id, sub.id)),
+    );
+    const up = await runAction(createPayment, api(s.storeId), pay({ oferta: "plus-anual", upgrade: { valor_centavos: 5_000, assinatura: sub.publicId } }));
+    const upStarted = await startCheckout(
+      { storeId: s.storeId },
+      startInput("plus-anual", sessionOf(up.url), { method: "pix", expectedTotalCents: 5_000 }),
+    );
+    const upPix = [...s.fake.payments.values()].find((p) => p.billingType === "PIX" && p.value === 50)!;
+    s.fake.setStatus(upPix.id, "RECEIVED");
+    expect((await webhook(s, upPix.id)).status).toBe(200);
+    const [changeJob] = await t.ownerDb.select().from(job).where(and(eq(job.type, "app_subscription_change"), eq(job.storeId, s.storeId)));
+
+    // Estorno durante o PUT de upgrade com troca de ciclo (mensal → anual).
+    const baseFetch = s.fake.fetch;
+    let simulated = false;
+    setAsaasFetchForTests((async (input: string | URL | Request, init?: RequestInit) => {
+      const res = await baseFetch(input, init);
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!simulated && (init?.method ?? "GET") === "PUT" && url.includes("/subscriptions/")) {
+        simulated = true;
+        await withStore(s.storeId, (tx) => tx.update(orders).set({ status: "refunded" }).where(eq(orders.publicId, upStarted.publicId)));
+      }
+      return res;
+    }) as typeof fetch);
+    try {
+      await appSubscriptionChangeJob(changeJob!, new AbortController().signal);
+    } finally {
+      setAsaasFetchForTests(baseFetch);
+    }
+    await t.ownerDb.update(job).set({ status: "done" }).where(eq(job.id, changeJob!.id));
+    // Reversão deve passar no Asaas falso (que agora valida nextDueDate >= hoje) usando o piso de hoje.
+    await runAll();
+    const remote = s.fake.subscriptions.get(sub.asaasSubscriptionId!)!;
+    expect([remote.value, remote.cycle, remote.nextDueDate]).toEqual([237, "MONTHLY", asaasDueDate()]);
+    const [finalSub] = await subsOf(s.storeId);
+    expect(finalSub!.syncedChangeVersion).toBe(finalSub!.changeVersion);
+  });
+
+  test("r3 importante 2: upgrade com troca de ciclo superado por downgrade ainda não sincronizado restaura nextDueDate no Asaas", async () => {
+    const s = await seedShop();
+    // Começa no plano anual (237000) com nextDueAt conhecido e agenda downgrade para mensal (23700) durante um PUT de upgrade mensal→anual.
+    const { sub } = await cardSubscription(s);
+    const origDue = asaasDueDate(sub.nextDueAt!);
+    // Cria oferta mais barata para testar downgrade durante o PUT do upgrade.
+    const basico = await runAction(createOffer, panel(s.storeId), {
+      slug: "basico-mensal",
+      name: "Plano básico mensal",
+      delivery: "app",
+      appCode: "basico_mensal",
+      productIds: [],
+      priceCents: 9_900,
+      methods: ["pix", "card"],
+      pixMode: "asaas",
+    });
+    await runAction(setOfferAppBilling, panel(s.storeId), { id: basico.id, cycle: "monthly", recurrence: "optional", quantity: null, pairOfferId: null });
+
+    const up = await runAction(createPayment, api(s.storeId), pay({ oferta: "plus-anual", upgrade: { valor_centavos: 5_000, assinatura: sub.publicId } }));
+    await startCheckout({ storeId: s.storeId }, startInput("plus-anual", sessionOf(up.url), { method: "pix", expectedTotalCents: 5_000 }));
+    const upPix = [...s.fake.payments.values()].find((p) => p.billingType === "PIX" && p.value === 50)!;
+    s.fake.setStatus(upPix.id, "RECEIVED");
+    expect((await webhook(s, upPix.id)).status).toBe(200);
+    const [v1Upgrade] = await t.ownerDb.select().from(job).where(and(eq(job.type, "app_subscription_change"), eq(job.storeId, s.storeId)));
+
+    // Durante o PUT de v1 (que joga nextDueDate para +1 ano), entra um downgrade v2 ainda não sincronizado.
+    const baseFetch = s.fake.fetch;
+    let injected = false;
+    setAsaasFetchForTests((async (input: string | URL | Request, init?: RequestInit) => {
+      const res = await baseFetch(input, init);
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!injected && (init?.method ?? "GET") === "PUT" && url.includes("/subscriptions/")) {
+        injected = true;
+        await runAction(apiChangeSubscription, api(s.storeId), { conta: "escritorio-9", assinatura: sub.publicId, oferta: "basico-mensal" });
+      }
+      return res;
+    }) as typeof fetch);
+    try {
+      await appSubscriptionChangeJob(v1Upgrade!, new AbortController().signal);
+    } finally {
+      setAsaasFetchForTests(baseFetch);
+    }
+    await t.ownerDb.update(job).set({ status: "done" }).where(eq(job.id, v1Upgrade!.id));
+    await runAll();
+    const remote = s.fake.subscriptions.get(sub.asaasSubscriptionId!)!;
+    // Deve ter convergido para o básico mensal (99, MONTHLY) E restaurado nextDueDate para origDue (não +1 ano!).
+    expect([remote.value, remote.cycle, remote.nextDueDate]).toEqual([99, "MONTHLY", origDue]);
+  });
+
+  test("r3 nit 3: repricePendingCycles em assinatura de cartão não chama getPixQrCode", async () => {
+    const s = await seedShop();
+    const r = await runAction(createPayment, api(s.storeId), pay({ oferta: "plus-anual" }));
+    const started = await startCheckout(
+      { storeId: s.storeId },
+      startInput("plus-anual", sessionOf(r.url), { renew: true, expectedTotalCents: 237_000 }),
+      { cardTicketKey: TICKET_KEY },
+    );
+    const ticket = verifyCardTicket(started.cardTicket!, TICKET_KEY)!;
+    expect((await payWithCard({ storeId: s.storeId, subscription: ticket.subscription }, cardInput(started.publicId))).status).toBe("approved");
+    await runAll();
+    const [sub] = await subsOf(s.storeId);
+    // Gera um ciclo PENDING de cartão e dispara downgrade para acionar repricePendingCycles.
+    const pendingCardCycle = s.fake.chargeCycle(sub!.asaasSubscriptionId!, "PENDING", "2027-12-01");
+    expect((await webhook(s, pendingCardCycle.id)).status).toBe(200);
+    const qrCallsBefore = s.fake.calls.filter((c) => c.path.endsWith("/pixQrCode")).length;
+    await runAction(apiChangeSubscription, api(s.storeId), { conta: "escritorio-9", assinatura: sub!.publicId, oferta: "plus-mensal" });
+    await runAll();
+    const qrCallsAfter = s.fake.calls.filter((c) => c.path.endsWith("/pixQrCode")).length;
+    expect(qrCallsAfter).toBe(qrCallsBefore);
+  });
 });

@@ -238,9 +238,13 @@ export function createFakeAsaas(opts: { apiKey?: string; walletId?: string | nul
       if (sm[1] === "GET" && !sm[3]) return json(200, { object: "subscription", ...sub });
       if (sm[1] === "PUT" && !sm[3]) {
         if (sub.deleted) return err(400, "Assinatura removida");
+        if (typeof body?.nextDueDate === "string") {
+          const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
+          if (body.nextDueDate < today) return err(400, "nextDueDate não pode estar no passado", "invalid_nextDueDate");
+          sub.nextDueDate = body.nextDueDate;
+        }
         if (typeof body?.value === "number") sub.value = body.value;
         if (body?.cycle === "MONTHLY" || body?.cycle === "YEARLY") sub.cycle = body.cycle;
-        if (typeof body?.nextDueDate === "string") sub.nextDueDate = body.nextDueDate;
         if (body?.updatePendingPayments === true) for (const p of payments.values()) if (p.subscription === sub.id && p.status === "PENDING") p.value = sub.value;
         return json(200, { object: "subscription", ...sub });
       }
