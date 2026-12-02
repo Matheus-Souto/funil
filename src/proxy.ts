@@ -59,7 +59,14 @@ export function buyerReferrerPolicy(pathname: string, search: URLSearchParams): 
 export async function embedAncestors(request: NextRequest): Promise<string[]> {
   const { pathname, searchParams } = request.nextUrl;
   if (searchParams.get("embed") !== "1") return [];
-  const input = pathname.startsWith("/c/") && searchParams.get("s") ? { sessionId: searchParams.get("s")! } : pathname.startsWith("/o/") ? { publicId: decodeURIComponent(pathname.slice(3).split("/")[0] ?? "") } : null;
+  let input: { sessionId: string; slug: string } | { publicId: string } | null = null;
+  if (pathname.startsWith("/c/") && searchParams.get("s")) {
+    const slug = decodeURIComponent(pathname.slice(3).split("/")[0] ?? "");
+    if (slug) input = { sessionId: searchParams.get("s")!, slug };
+  } else if (pathname.startsWith("/o/")) {
+    const publicId = decodeURIComponent(pathname.slice(3).split("/")[0] ?? "");
+    if (publicId) input = { publicId };
+  }
   if (!input) return [];
   try {
     const store = await resolveStore(request.headers.get("host") ?? "");

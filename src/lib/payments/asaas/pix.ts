@@ -1,9 +1,9 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
 import { z } from "zod";
 import { ActionError, defineAction } from "@/lib/actions/core";
 import { randomToken } from "@/lib/crypto";
 import { withStore } from "@/lib/db/client";
-import { customer, orders, payment } from "@/lib/db/schema";
+import { appSubscription, customer, orders, payment } from "@/lib/db/schema";
 import { env as appEnv } from "@/lib/env";
 import { readIntegration, saveIntegration } from "@/lib/integrations";
 import { log } from "@/lib/log";
@@ -37,14 +37,17 @@ export const buyerOf = (o: { buyerName: string | null; buyerPhone: string | null
 });
 
 export const INVALID_PHONE_MESSAGE = "Confira o número de WhatsApp";
+export const CUSTOMER_PROVIDER_ERROR_MESSAGE = "Não foi possível processar o cadastro no provedor de pagamento";
+export const ASAAS_ACCOUNT_SWITCH_SUBSCRIPTIONS_MESSAGE =
+  "Não é possível trocar a conta Asaas enquanto houver assinaturas abertas ou aguardando cancelamento na conta anterior. Cancele-as e aguarde o encerramento antes de trocar.";
 
-/** Celular recusado pelo Asaas no cadastro do cliente -> erro do comprador (invalid_input), não erro de integração. */
+/** Celular recusado pelo Asaas no cadastro do cliente -> erro do comprador (invalid_input); demais erros saem opacos (nunca ecoam PII). */
 function customerError(e: unknown): unknown {
   if (!(e instanceof ActionError) || e.code !== "provider_error") return e;
   const d = e.details as Partial<AsaasErrorDetails> | undefined;
   const phone = (d?.errorCodes ?? []).some((c) => /phone/i.test(c)) || /celular|telefone|phone/i.test(e.message);
   if (d?.status === 400 && phone) return new ActionError("invalid_input", INVALID_PHONE_MESSAGE, [{ path: ["customer", "phone"] }]);
-  return e;
+  return new ActionError("provider_error", CUSTOMER_PROVIDER_ERROR_MESSAGE, d);
 }
 
 /**
@@ -228,6 +231,27 @@ export const saveAsaas = defineAction({
     const accountChanged = current !== null && cfg?.accountKey !== accountKey;
     let supersededCharges: string[] = [];
     if (accountChanged) {
+      const openSubs = await ctx.tx
+        .select({ id: appSubscription.id })
+        .from(appSubscription)
+        .where(
+          and(
+            eq(appSubscription.storeId, ctx.storeId),
+            or(isNull(appSubscription.asaasAccountKey), ne(appSubscription.asaasAccountKey, accountKey)),
+            or(
+              inArray(appSubscription.status, ["pending", "active", "overdue"]),
+              and(
+                eq(appSubscription.status, "cancelled"),
+                isNotNull(appSubscription.asaasSubscriptionId),
+                isNull(appSubscription.asaasCancelledAt),
+              ),
+            ),
+          ),
+        )
+        .limit(1);
+      if (openSubs.length > 0) {
+        throw new ActionError("conflict", ASAAS_ACCOUNT_SWITCH_SUBSCRIPTIONS_MESSAGE);
+      }
       const rows = await ctx.tx
         .update(payment)
         .set({ status: SUPERSEDED })

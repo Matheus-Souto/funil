@@ -30,7 +30,8 @@ export type JobType =
   | "app_subscription_start"
   | "app_subscription_pix"
   | "app_subscription_cancel"
-  | "app_subscription_change";
+  | "app_subscription_change"
+  | "app_subscription_reconcile_pix";
 export type Job = typeof job.$inferSelect;
 /** `signal` é abortado quando o tempo-limite estoura: o handler deve repassá-lo ao HTTP/SMTP que fizer. */
 export type JobHandler = (job: Job, signal: AbortSignal) => Promise<void>;

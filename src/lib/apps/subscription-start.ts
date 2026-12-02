@@ -1,9 +1,9 @@
 // Assinatura pendente criada no checkout (o comprador escolheu "Renovação automática"). Módulo leve, só banco: o
 // `checkout.start` o importa. Ela vira `active` quando o 1º pedido é confirmado (`events.ts`, `activateOnConfirmed`).
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { Ctx } from "@/lib/actions/core";
 import { randomToken } from "@/lib/crypto";
-import { appSubscription, orders, type offer } from "@/lib/db/schema";
+import { appSubscription, integration, orders, type offer } from "@/lib/db/schema";
 
 type OfferRow = typeof offer.$inferSelect;
 type OrderRow = typeof orders.$inferSelect;
@@ -18,6 +18,12 @@ export async function createPendingSubscription(
   p: { order: OrderRow; offer: OfferRow; account: string; method: "pix" | "card" },
 ): Promise<{ id: string; cycle: "monthly" | "yearly" }> {
   const cycle = p.offer.cycle === "yearly" ? "yearly" : "monthly";
+  const [conn] = await tx
+    .select({ config: integration.config })
+    .from(integration)
+    .where(and(eq(integration.storeId, storeId), eq(integration.kind, "asaas")));
+  const rawKey = (conn?.config as { accountKey?: unknown } | undefined)?.accountKey;
+  const asaasAccountKey = typeof rawKey === "string" && rawKey ? rawKey : null;
   const [row] = await tx
     .insert(appSubscription)
     .values({
@@ -31,6 +37,7 @@ export async function createPendingSubscription(
       cycle,
       valueCents: p.order.totalCents,
       status: "pending",
+      asaasAccountKey,
     })
     .returning({ id: appSubscription.id });
   await tx.update(orders).set({ appSubscriptionId: row!.id }).where(eq(orders.id, p.order.id));

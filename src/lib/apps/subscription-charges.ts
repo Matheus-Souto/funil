@@ -8,6 +8,7 @@ import { randomToken } from "@/lib/crypto";
 import { appSubscription, offer, orders, payment } from "@/lib/db/schema";
 import { enqueue } from "@/lib/jobs";
 import { log } from "@/lib/log";
+import { currentAsaasAccountKey, ensureSubscriptionCancelEnqueued } from "./events";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -59,34 +60,59 @@ export async function routeSubscriptionCharge(ctx: Ctx, p: SubscriptionChargeInp
       .where(and(eq(appSubscription.storeId, storeId), eq(appSubscription.id, p.subscriptionRef)))
       .for("update");
     if (byRef && (byRef.asaasSubscriptionId === null || byRef.asaasSubscriptionId === p.subscription)) {
+      const accountKey = byRef.asaasAccountKey ?? (await currentAsaasAccountKey(tx, storeId));
       if (byRef.asaasSubscriptionId === null) {
-        await tx.update(appSubscription).set({ asaasSubscriptionId: p.subscription }).where(eq(appSubscription.id, byRef.id));
+        await tx
+          .update(appSubscription)
+          .set({ asaasSubscriptionId: p.subscription, ...(accountKey ? { asaasAccountKey: accountKey } : {}) })
+          .where(eq(appSubscription.id, byRef.id));
       }
-      sub = { ...byRef, asaasSubscriptionId: p.subscription };
+      sub = { ...byRef, asaasSubscriptionId: p.subscription, asaasAccountKey: accountKey };
     }
   }
-  if (!sub) return { skip: "assinatura_desconhecida" };
+  // Assinatura já cancelada com id remoto ainda não removido no Asaas: garante o agendamento do DELETE na mesma transação.
+  if (sub && sub.status === "cancelled" && sub.asaasSubscriptionId && sub.asaasCancelledAt === null) {
+    await ensureSubscriptionCancelEnqueued(tx, storeId, sub.id);
+  }
 
+  // Pagamento já conhecido localmente: sempre aplica nele (inclusive estorno/chargeback após cancelamento/404 da assinatura).
   const [known] = await tx.select({ orderId: payment.orderId }).from(payment).where(and(eq(payment.provider, "asaas"), eq(payment.providerId, p.paymentId)));
   if (known) return { orderId: known.orderId };
+  if (!sub) return { skip: "assinatura_desconhecida" };
 
   const [first] = await tx.select().from(orders).where(eq(orders.id, sub.firstOrderId));
   if (!first) return { skip: "assinatura_sem_pedido" };
-  if (first.paidAt === null) return { orderId: first.id };
+  const due = asaasDateToDate(p.dueDate);
+  // 1ª cobrança do cartão pode chegar antes do `card` gravar o `payment`: só casa com o 1º pedido quando o método é
+  // cartão, o 1º pedido segue sem pagamento e o vencimento é compatível com a janela do 1º pedido (não outro ciclo).
+  if (first.paidAt === null && sub.method === "card") {
+    const compatibleDue =
+      due !== null
+        ? due.getTime() >= first.createdAt.getTime() - 2 * 86_400_000 &&
+          due.getTime() <= (first.expiresAt?.getTime() ?? first.createdAt.getTime() + 86_400_000) + 2 * 86_400_000
+        : Math.abs(Date.now() - first.createdAt.getTime()) <= 3 * 86_400_000;
+    if (compatibleDue) return { orderId: first.id };
+  }
 
   if (!OPENS_CYCLE.has(p.status)) return { skip: "cobranca_de_assinatura_ignorada" };
   // Assinatura encerrada: só um pagamento de fato (dinheiro que entrou) ainda vira pedido, para não sumir.
   if (sub.status === "cancelled" && !["CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH"].includes(p.status)) return { skip: "assinatura_cancelada" };
   if (!Number.isInteger(p.valueCents) || p.valueCents <= 0) return { skip: "valor_invalido" };
 
-  // Downgrade agendado (`POST /assinaturas/trocar`): a partir desta cobrança vale a oferta nova.
-  if (sub.pendingOfferId) {
-    const [next] = await tx.select({ cycle: offer.cycle }).from(offer).where(eq(offer.id, sub.pendingOfferId));
-    await tx
-      .update(appSubscription)
-      .set({ offerId: sub.pendingOfferId, pendingOfferId: null, valueCents: p.valueCents, ...(next?.cycle ? { cycle: next.cycle } : {}) })
-      .where(eq(appSubscription.id, sub.id));
-    sub = { ...sub, offerId: sub.pendingOfferId, pendingOfferId: null };
+  // Valor contratado esperado (nunca copiar `p.valueCents` para `orders.totalCents`, para o webhook detectar valor menor).
+  // Downgrade agendado só é consumido quando já foi sincronizado no Asaas e a cobrança corresponde à vigência e valor novos.
+  let expectedCents = sub.valueCents;
+  if (sub.pendingOfferId && sub.syncedChangeVersion === sub.changeVersion) {
+    const [next] = await tx.select({ priceCents: offer.priceCents, cycle: offer.cycle }).from(offer).where(eq(offer.id, sub.pendingOfferId));
+    const dueOk = !due || !sub.nextDueAt || due.getTime() >= sub.nextDueAt.getTime() - 2 * 86_400_000;
+    if (next && dueOk && p.valueCents === next.priceCents) {
+      await tx
+        .update(appSubscription)
+        .set({ offerId: sub.pendingOfferId, pendingOfferId: null, valueCents: next.priceCents, ...(next.cycle ? { cycle: next.cycle } : {}) })
+        .where(eq(appSubscription.id, sub.id));
+      sub = { ...sub, offerId: sub.pendingOfferId, pendingOfferId: null, valueCents: next.priceCents, ...(next.cycle ? { cycle: next.cycle } : {}) };
+      expectedCents = next.priceCents;
+    }
   }
   const method = sub.method === "card" ? "card_asaas" : "pix_asaas";
   const [cycleOrder] = await tx
@@ -101,10 +127,11 @@ export async function routeSubscriptionCharge(ctx: Ctx, p: SubscriptionChargeInp
       buyerCpf: first.buyerCpf,
       status: "pending",
       method,
-      subtotalCents: p.valueCents,
-      totalCents: p.valueCents,
+      subtotalCents: expectedCents,
+      totalCents: expectedCents,
       // Ciclo não expira pelo relógio do funil: quem diz que venceu é o Asaas (OVERDUE).
       expiresAt: null,
+      cycleDueAt: due,
       // A origem do ciclo é a da compra original (campanha que trouxe o cliente).
       firstTouch: first.firstTouch,
       lastTouch: first.lastTouch,
@@ -124,7 +151,6 @@ export async function routeSubscriptionCharge(ctx: Ctx, p: SubscriptionChargeInp
     .onConflictDoNothing();
   if (method === "pix_asaas" && p.status === "PENDING") {
     // O e-mail com o Pix sai alguns dias antes do vencimento (ou já, se o vencimento estiver perto).
-    const due = asaasDateToDate(p.dueDate);
     const runAt = due ? new Date(Math.max(Date.now(), due.getTime() - CYCLE_PIX_NOTICE_DAYS * 86_400_000)) : undefined;
     await enqueue(tx, { storeId, type: "app_subscription_pix", payload: { orderId: cycleOrder!.id, dueDate: p.dueDate ?? null }, runAt });
   }

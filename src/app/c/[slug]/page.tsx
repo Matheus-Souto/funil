@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { cookies, headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { ActionError, runAction } from "@/lib/actions/core";
+import { checkoutEmbedAncestors } from "@/lib/apps/embed";
 import { checkoutOffer } from "@/lib/catalog/checkout-offer";
 import { getPublicOffer } from "@/lib/catalog/offers";
 import { checkoutMethods } from "@/lib/checkout";
@@ -59,9 +60,14 @@ export default async function CheckoutPage({ params, searchParams }: { params: P
       </BuyerShell>
     );
   }
-  const appSession = app?.session ?? null;
-  // Checkout embutido: só a sessão criada como embutida (a CSP do proxy já só deixa emoldurar essa).
-  const embedOrigin = wantsEmbed ? (appSession?.embedOrigin ?? null) : null;
+  const rawSession = app?.session ?? null;
+  // Checkout embutido: confere contra a lista ATUAL de Hosts de retorno da loja antes de habilitar a ponte ou assinar `?a=`.
+  const rawEmbedOrigin = wantsEmbed ? (rawSession?.embedOrigin ?? null) : null;
+  const allowedEmbedOrigins =
+    rawEmbedOrigin && rawSession
+      ? await runAction(checkoutEmbedAncestors, { storeId: store.id, actor: { kind: "public" }, origin: "public" }, { sessionId: rawSession.sessionId, slug })
+      : [];
+  const embedOrigin = rawEmbedOrigin && allowedEmbedOrigins.includes(rawEmbedOrigin) ? rawEmbedOrigin : null;
   const jar = await cookies();
   // Toque: `ft` (primeiro toque do t.js) + parâmetros desta URL; fbc/fbp dos cookies do Pixel (ou do fbclid).
   const { first, last, ref } = parseTouch(urlOf(slug, sp), { _fbc: jar.get("_fbc")?.value, _fbp: jar.get("_fbp")?.value });
@@ -69,17 +75,31 @@ export default async function CheckoutPage({ params, searchParams }: { params: P
   const eventId = randomUUID();
   // Chave do contato desta visita (só com a captura ligada): é ela que dá direito de alterar ou apagar a linha.
   // Pelo app não há captura: o comprador já é conhecido pela sessão.
-  const lead = offer.leadCapture && !appSession ? { key: randomUUID(), privacyEmail: offer.leadCapture.privacyEmail } : null;
+  const lead = offer.leadCapture && !rawSession ? { key: randomUUID(), privacyEmail: offer.leadCapture.privacyEmail } : null;
   // Sem o serviço de cartão configurado, só Pix (oferta só de cartão: o checkout mostra o cartão indisponível).
   const cardOrigin = cardServiceConfigured(env) ? env.CARD_ORIGIN : null;
   const methods = checkoutMethods(offer.methods, cardOrigin !== null);
   if (methods.length === 0) notFound();
+  const appSession = rawSession
+    ? {
+        ...rawSession,
+        embedOrigin,
+        plan: {
+          ...rawSession.plan,
+          pair: rawSession.plan.pair
+            ? { ...rawSession.plan.pair, methods: checkoutMethods(rawSession.plan.pair.methods, cardOrigin !== null) }
+            : null,
+        },
+      }
+    : null;
+  const anyCard = methods.includes("card") || Boolean(appSession?.plan.pair?.methods.includes("card"));
   const wantsCard = sp.metodo === "cartao" && methods.includes("card");
   // `?cupom=`: prévia no servidor (uma vez por carregamento); cupom ruim só abre o campo com a mensagem neutra. Pelo app
   // não há cupom (o preço é o da oferta).
   const coupon = appSession ? null : await initialCoupon(store.id, slug, sp.cupom, clientIpFrom(h, env.TRUST_PROXY));
 
-  // Embutido: o iframe do cartão também precisa autorizar o app na cadeia de molduras (origens assinadas para o `card`).
+  // Embutido: o iframe do cartão também precisa autorizar o app na cadeia de molduras (origens assinadas para o `card`,
+  // só após confirmar acima que `embedOrigin` continua nos Hosts de retorno da loja).
   const ancestors = embedOrigin && cardOrigin ? `?a=${encodeURIComponent(signFrameAncestors(store.id, [embedOrigin], env.CARD_TICKET_KEY!))}` : "";
 
   return (
@@ -103,7 +123,7 @@ export default async function CheckoutPage({ params, searchParams }: { params: P
         embedOrigin={embedOrigin}
         brandColor={brandColor}
         cardFrame={
-          cardOrigin !== null && methods.includes("card")
+          cardOrigin !== null && anyCard
             ? { origin: cardOrigin, src: `${cardOrigin}/form/${encodeURIComponent(store.id)}${ancestors}` }
             : null
         }

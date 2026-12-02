@@ -105,6 +105,8 @@ export const appSubscription = pgTable(
     valueCents: integer("value_cents").notNull(),
     status: text("status").notNull().default("pending"),
     asaasSubscriptionId: text("asaas_subscription_id"),
+    /** Conta Asaas (accountKey da conexão: ambiente + conta) em que `asaas_subscription_id` existe. */
+    asaasAccountKey: text("asaas_account_key"),
     nextDueAt: timestamp("next_due_at", { withTimezone: true }),
     cancelReason: text("cancel_reason"),
     cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
@@ -112,6 +114,10 @@ export const appSubscription = pgTable(
     asaasCancelledAt: timestamp("asaas_cancelled_at", { withTimezone: true }),
     /** Downgrade agendado (`POST /assinaturas/trocar`): a oferta que vale a partir da próxima cobrança. */
     pendingOfferId: uuid("pending_offer_id"),
+    /** Versão monotônica das trocas de plano (upgrade/downgrade/desfazer); jobs antigos perdem efeito. */
+    changeVersion: integer("change_version").notNull().default(0),
+    /** Última `change_version` confirmada/sincronizada no Asaas (PUT concluído). */
+    syncedChangeVersion: integer("synced_change_version").notNull().default(0),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t): PgTableExtraConfigValue[] => [
@@ -120,7 +126,7 @@ export const appSubscription = pgTable(
     foreignKey({ columns: [t.storeId, t.offerId], foreignColumns: [offer.storeId, offer.id], name: "app_subscription_offer_fk" }),
     foreignKey({ columns: [t.storeId, t.pendingOfferId], foreignColumns: [offer.storeId, offer.id], name: "app_subscription_pending_offer_fk" }),
     foreignKey({ columns: [t.storeId, t.firstOrderId], foreignColumns: [orders.storeId, orders.id], name: "app_subscription_first_order_fk" }),
-    foreignKey({ columns: [t.customerId], foreignColumns: [customer.id], name: "app_subscription_customer_fk" }),
+    foreignKey({ columns: [t.storeId, t.customerId], foreignColumns: [customer.storeId, customer.id], name: "app_subscription_customer_fk" }),
     index("app_subscription_store_status_idx").on(t.storeId, t.status, t.createdAt),
     check("app_subscription_account_check", sql`char_length(${t.account}) between 1 and 64`),
     check("app_subscription_method_check", sql`${t.method} in ('pix','card')`),
@@ -129,6 +135,7 @@ export const appSubscription = pgTable(
     check("app_subscription_status_check", sql`${t.status} in ('pending','active','overdue','cancelled')`),
     check("app_subscription_cancel_check", sql`(${t.status} = 'cancelled') = (${t.cancelledAt} is not null) and (${t.cancelledAt} is null) = (${t.cancelReason} is null)`),
     check("app_subscription_reason_check", sql`${t.cancelReason} is null or ${t.cancelReason} in ('comprador','app','vendedor','inadimplencia')`),
+    check("app_subscription_change_version_check", sql`${t.changeVersion} >= 0 and ${t.syncedChangeVersion} >= 0 and ${t.syncedChangeVersion} <= ${t.changeVersion}`),
   ],
 );
 
@@ -148,8 +155,9 @@ export const appWebhookDelivery = pgTable(
     reason: text("reason"),
     /** `assinatura.*`: a próxima cobrança no momento do aviso (as retentativas mandam o mesmo valor). */
     nextChargeAt: timestamp("next_charge_at", { withTimezone: true }),
-    /** `assinatura.alterada`: a oferta nova (o `app_code` sai dela) e desde quando vale (`a_partir_de`). */
+    /** `assinatura.*`: oferta e ciclo fixados na criação do aviso (as retentativas mandam os mesmos); em `assinatura.alterada`, a oferta nova e `a_partir_de`. */
     offerId: uuid("offer_id"),
+    cycle: text("cycle"),
     effectiveAt: timestamp("effective_at", { withTimezone: true }),
     status: text("status").notNull(),
     attempts: integer("attempts").notNull().default(0),
@@ -189,7 +197,11 @@ export const appWebhookDelivery = pgTable(
       sql`(${t.eventType} like 'pagamento.%') = (${t.orderId} is not null) and (${t.eventType} like 'assinatura.%') = (${t.subscriptionId} is not null)`,
     ),
     check("app_webhook_delivery_reason_check", sql`(${t.eventType} = 'assinatura.cancelada') = (${t.reason} is not null)`),
-    check("app_webhook_delivery_change_check", sql`(${t.eventType} = 'assinatura.alterada') = (${t.offerId} is not null and ${t.effectiveAt} is not null)`),
+    check(
+      "app_webhook_delivery_change_check",
+      sql`(${t.eventType} = 'assinatura.alterada') = (${t.effectiveAt} is not null) and (${t.eventType} like 'assinatura.%') = (${t.offerId} is not null and ${t.cycle} is not null)`,
+    ),
+    check("app_webhook_delivery_cycle_check", sql`${t.cycle} is null or ${t.cycle} in ('monthly','yearly')`),
     foreignKey({ columns: [t.storeId, t.offerId], foreignColumns: [offer.storeId, offer.id], name: "app_webhook_delivery_offer_fk" }),
   ],
 );

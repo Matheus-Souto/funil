@@ -1105,7 +1105,7 @@ Com `embutido: true` (e `retorno` num Host de retorno), a `url` vem com `&embed=
 | `{ fonte: "funil", tipo: "altura", px }` | A altura do conteúdo mudou: ajuste o iframe. |
 | `{ fonte: "funil", tipo: "pix_gerado" }` | O QR Code do Pix está na tela. |
 | `{ fonte: "funil", tipo: "pago", pedido }` | O pedido ficou pago. Só para a interface: quem libera é o aviso assinado. |
-| `{ fonte: "funil", tipo: "erro", mensagem }` | Uma mensagem de erro apareceu para o comprador. |
+| `{ fonte: "funil", tipo: "erro", codigo, mensagem }` | Uma mensagem de erro segura apareceu para o comprador (`codigo` e `mensagem` próprios do funil, sem texto livre de provedor). |
 
 No app, confira a origem antes de usar a mensagem:
 
@@ -1117,7 +1117,7 @@ window.addEventListener("message", (ev) => {
 });
 ```
 
-A página do pedido dentro do iframe não mostra o botão **Voltar ao app** (o app fecha o iframe ao receber `pago`).
+A página do pedido dentro do iframe não mostra o botão **Voltar ao app** (nem na tela de pagamento confirmado nem na de sessão encerrada: o app controla e fecha o iframe).
 
 ### 11.6 Diferenças em relação ao contrato combinado
 

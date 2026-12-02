@@ -21,7 +21,10 @@ export const customer = pgTable(
     /** Conta Asaas (accountKey da conexão: ambiente + conta) em que `asaas_customer_id` foi criado. */
     asaasAccountKey: text("asaas_account_key"),
   },
-  (t) => [unique("customer_store_email_unique").on(t.storeId, t.email)],
+  (t) => [
+    unique("customer_store_email_unique").on(t.storeId, t.email),
+    unique("customer_store_id_id_unique").on(t.storeId, t.id),
+  ],
 );
 
 // Nome SQL `orders` (order é palavra reservada).
@@ -62,6 +65,10 @@ export const orders = pgTable(
     appSubscriptionId: uuid("app_subscription_id"),
     /** Cobrança de um ciclo depois do primeiro (nasce do webhook do Asaas, sem sessão). */
     renewal: boolean("renewal").notNull().default(false),
+    /** Vencimento do ciclo da assinatura (gravado na criação do pedido de renovação; usado para ordenar ciclos). */
+    cycleDueAt: timestamp("cycle_due_at", { withTimezone: true }),
+    /** Marca de envio do e-mail do Pix do ciclo (`app_subscription_pix`), para evitar reenvios duplicados no SMTP. */
+    renewalEmailSentAt: timestamp("renewal_email_sent_at", { withTimezone: true }),
     /** Upgrade (troca para um plano maior): o pedido cobra a diferença proporcional, não o preço da oferta. */
     upgrade: boolean("upgrade").notNull().default(false),
     /** Upgrade de quem tem renovação automática: a assinatura que muda para a oferta deste pedido na confirmação. */

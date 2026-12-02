@@ -460,10 +460,18 @@ export async function asaasPaymentInput(client: AsaasClient, fresh: AsaasPayment
     }
   }
   // Cobrança de assinatura: reconsulta a assinatura para ler o `externalReference` dela (o id da assinatura do funil).
+  // Se a assinatura já não existe lá (4xx permanente, ex.: 404 após cancelamento), não descarta a cobrança: estorno e
+  // chargeback de pagamento já conhecido localmente continuam sendo aplicados; cobrança desconhecida segue ignorada.
   let subscription: { subscription: string; subscriptionRef: string | null } | null = null;
   if (typeof fresh.subscription === "string" && fresh.subscription) {
-    const s = await client.getSubscription(fresh.subscription);
-    subscription = { subscription: fresh.subscription, subscriptionRef: typeof s.externalReference === "string" ? s.externalReference : null };
+    let ref: string | null = null;
+    try {
+      const s = await client.getSubscription(fresh.subscription);
+      ref = typeof s.externalReference === "string" ? s.externalReference : null;
+    } catch (e) {
+      if (permanentAsaasError(e) === null) throw e;
+    }
+    subscription = { subscription: fresh.subscription, subscriptionRef: ref };
   }
   return {
     ...(subscription ? { ...subscription, dueDate: typeof fresh.dueDate === "string" ? fresh.dueDate.slice(0, 20) : null } : {}),

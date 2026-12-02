@@ -398,7 +398,16 @@ export function sessionCoversOffer(s: { offerId: string; upgradeCents?: number |
 async function activePair(tx: Ctx["tx"], o: { id: string; pairOfferId: string | null }) {
   if (!o.pairOfferId) return null;
   const [p] = await tx
-    .select({ id: offer.id, slug: offer.slug, name: offer.name, priceCents: offer.priceCents, cycle: offer.cycle, recurrence: offer.recurrence, pairOfferId: offer.pairOfferId })
+    .select({
+      id: offer.id,
+      slug: offer.slug,
+      name: offer.name,
+      priceCents: offer.priceCents,
+      cycle: offer.cycle,
+      recurrence: offer.recurrence,
+      methods: offer.methods,
+      pairOfferId: offer.pairOfferId,
+    })
     .from(offer)
     .where(and(eq(offer.id, o.pairOfferId), eq(offer.active, true), eq(offer.delivery, "app")));
   return p && p.pairOfferId === o.id ? p : null;
@@ -410,7 +419,7 @@ export interface AppSessionInfo {
   hasPhone: boolean;
   /** Oferta de quantidade: a quantidade da sessão, o preço unitário da faixa e o total (centavos). */
   quantity: { count: number; unitCents: number; totalCents: number } | null;
-  /** Sessão embutida: a origem do `retorno` (o único destino do `postMessage`). */
+  /** Sessão embutida: a origem do `retorno` (o único destino do `postMessage`), só se ainda estiver nos Hosts de retorno. */
   embedOrigin: string | null;
   /** Upgrade: a diferença proporcional cobrada agora (sem escolha de renovação nem seletor de período). */
   upgrade: { totalCents: number } | null;
@@ -418,7 +427,14 @@ export interface AppSessionInfo {
   plan: {
     cycle: "monthly" | "yearly" | null;
     recurrence: "none" | "optional";
-    pair: { slug: string; name: string; priceCents: number; cycle: "monthly" | "yearly"; recurrence: "none" | "optional" } | null;
+    pair: {
+      slug: string;
+      name: string;
+      priceCents: number;
+      cycle: "monthly" | "yearly";
+      recurrence: "none" | "optional";
+      methods: ("pix" | "card")[];
+    } | null;
   };
 }
 
@@ -445,20 +461,33 @@ export const checkoutAppSession = defineAction({
     }
     const upgrade = s.upgradeCents !== null ? { totalCents: s.upgradeCents } : null;
     const pair = upgrade ? null : await activePair(ctx.tx, o!);
+    let embedOrigin: string | null = null;
+    if (s.embed && s.returnUrl) {
+      const u = new URL(s.returnUrl);
+      const hosts = new Set((await readAppWebhookConfig(ctx.tx, ctx.storeId))?.returnHosts ?? []);
+      if (hosts.has(u.host.toLowerCase())) embedOrigin = u.origin;
+    }
     return {
       upgrade,
       buyerName: s.buyerName,
       buyerEmail: s.buyerEmail,
       hasPhone: s.buyerPhone !== null,
       quantity,
-      embedOrigin: s.embed && s.returnUrl ? new URL(s.returnUrl).origin : null,
+      embedOrigin,
       plan: {
         cycle: (o!.cycle as "monthly" | "yearly" | null) ?? null,
         // No upgrade, a renovação é a da assinatura que já existe (ou nenhuma): não há escolha no checkout.
         recurrence: !upgrade && o!.recurrence === "optional" ? "optional" : "none",
         pair:
           pair && pair.cycle
-            ? { slug: pair.slug, name: pair.name, priceCents: pair.priceCents, cycle: pair.cycle as "monthly" | "yearly", recurrence: pair.recurrence === "optional" ? "optional" : "none" }
+            ? {
+                slug: pair.slug,
+                name: pair.name,
+                priceCents: pair.priceCents,
+                cycle: pair.cycle as "monthly" | "yearly",
+                recurrence: pair.recurrence === "optional" ? "optional" : "none",
+                methods: pair.methods.filter((m): m is "pix" | "card" => m === "pix" || m === "card"),
+              }
             : null,
       },
     };

@@ -1,5 +1,5 @@
 {
-  "id": "8e3d08fc-c731-4c35-b6ba-6dddb7f2ac71",
+  "id": "6b33ddec-ae3f-488a-a732-4ca201249102",
   "prevId": "acbfcb49-461e-4ddd-8d90-17933eeca2ac",
   "version": "7",
   "dialect": "postgresql",
@@ -1536,6 +1536,14 @@
             "store_id",
             "email"
           ]
+        },
+        "customer_store_id_id_unique": {
+          "name": "customer_store_id_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "store_id",
+            "id"
+          ]
         }
       },
       "policies": {},
@@ -1781,6 +1789,18 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "cycle_due_at": {
+          "name": "cycle_due_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "renewal_email_sent_at": {
+          "name": "renewal_email_sent_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
         },
         "upgrade": {
           "name": "upgrade",
@@ -2560,6 +2580,12 @@
         },
         "asaas_payment_id": {
           "name": "asaas_payment_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "asaas_subscription_id": {
+          "name": "asaas_subscription_id",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -5310,6 +5336,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "asaas_account_key": {
+          "name": "asaas_account_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "next_due_at": {
           "name": "next_due_at",
           "type": "timestamp with time zone",
@@ -5339,6 +5371,20 @@
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
+        },
+        "change_version": {
+          "name": "change_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "synced_change_version": {
+          "name": "synced_change_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
         },
         "created_at": {
           "name": "created_at",
@@ -5441,9 +5487,11 @@
           "tableFrom": "app_subscription",
           "tableTo": "customer",
           "columnsFrom": [
+            "store_id",
             "customer_id"
           ],
           "columnsTo": [
+            "store_id",
             "id"
           ],
           "onDelete": "no action",
@@ -5505,6 +5553,10 @@
         "app_subscription_reason_check": {
           "name": "app_subscription_reason_check",
           "value": "\"app_subscription\".\"cancel_reason\" is null or \"app_subscription\".\"cancel_reason\" in ('comprador','app','vendedor','inadimplencia')"
+        },
+        "app_subscription_change_version_check": {
+          "name": "app_subscription_change_version_check",
+          "value": "\"app_subscription\".\"change_version\" >= 0 and \"app_subscription\".\"synced_change_version\" >= 0 and \"app_subscription\".\"synced_change_version\" <= \"app_subscription\".\"change_version\""
         }
       },
       "isRLSEnabled": false
@@ -5700,6 +5752,12 @@
         "offer_id": {
           "name": "offer_id",
           "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cycle": {
+          "name": "cycle",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
@@ -5902,7 +5960,11 @@
         },
         "app_webhook_delivery_change_check": {
           "name": "app_webhook_delivery_change_check",
-          "value": "(\"app_webhook_delivery\".\"event_type\" = 'assinatura.alterada') = (\"app_webhook_delivery\".\"offer_id\" is not null and \"app_webhook_delivery\".\"effective_at\" is not null)"
+          "value": "(\"app_webhook_delivery\".\"event_type\" = 'assinatura.alterada') = (\"app_webhook_delivery\".\"effective_at\" is not null) and (\"app_webhook_delivery\".\"event_type\" like 'assinatura.%') = (\"app_webhook_delivery\".\"offer_id\" is not null and \"app_webhook_delivery\".\"cycle\" is not null)"
+        },
+        "app_webhook_delivery_cycle_check": {
+          "name": "app_webhook_delivery_cycle_check",
+          "value": "\"app_webhook_delivery\".\"cycle\" is null or \"app_webhook_delivery\".\"cycle\" in ('monthly','yearly')"
         }
       },
       "isRLSEnabled": false

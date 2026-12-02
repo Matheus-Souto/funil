@@ -886,6 +886,20 @@ describe("recovery_send", () => {
       expect(m.text).not.toContain(`https://${domain}/sair/`);
       expect(m.html).not.toContain(`${domain}/sair/`);
     });
+    test("domínio do painel com a prova OK (lembrete Pix): link /o/<publicId> sai pelo host da plataforma (storeSecretBaseUrl)", async () => {
+      outbox.length = 0;
+      const s = await mailShop();
+      const domain = `rec-pix-${s.storeId.slice(0, 8)}.loja.example.com`;
+      await t.ownerDb.update(store).set({ domain, ...panelOk, domainProofOkAt: new Date() }).where(eq(store.id, s.storeId));
+      const o = await pixOrder(s, ago(31 * MIN));
+      const { job: j } = await queued(s.storeId);
+      await send(j);
+      expect(outbox).toHaveLength(1);
+      const m = outbox[0]!;
+      expect(m.text).toContain(`http://localhost:3000/o/${o.publicId}`);
+      expect(m.text).not.toContain(domain);
+      expect(m.html).not.toContain(domain);
+    });
     test("domínio da CLI (sem prova): inalterado, tudo pelo próprio domínio", async () => {
       const { m, domain } = await sentWith({});
       expect(m.text).toContain(`https://${domain}/c/`);

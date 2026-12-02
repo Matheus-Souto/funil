@@ -390,6 +390,9 @@ export const setOfferAppBilling = defineAction({
       if (!pair || pair.delivery !== "app" || pair.cycle === null) {
         throwProblems([{ path: ["pairOfferId"], message: "A oferta par precisa ser outra oferta de app com ciclo" }]);
       }
+      if (pair!.cycle === input.cycle) {
+        throwProblems([{ path: ["pairOfferId"], message: "A oferta par precisa ter o ciclo complementar (mensal ⇄ anual)" }]);
+      }
       if (pair!.pairOfferId !== null && pair!.pairOfferId !== input.id) {
         throwProblems([{ path: ["pairOfferId"], message: "Essa oferta já é par de outra" }]);
       }

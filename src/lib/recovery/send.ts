@@ -174,10 +174,11 @@ async function prepare(tx: Tx, storeId: string, jobId: string, recoveryId: strin
   if (c.order && (await hasNewerOrder(tx, { ...c.order, offerId: r.offerId }))) return { skip: "pedido_mais_novo" };
 
   const base = storeBaseUrl(s);
-  // D10: nunca e-mail nem nome na URL.
+  // D10: nunca e-mail nem nome na URL. Links de pagamento enviados por e-mail (/o/ do Pix) usam o endereço seguro
+  // (`storeSecretBaseUrl`: domínio ativado pelo painel nunca recebe links enviados por e-mail).
   const actionUrl =
     kind === "pix"
-      ? `${base}/o/${encodeURIComponent(c.order!.publicId)}`
+      ? `${storeSecretBaseUrl(s)}/o/${encodeURIComponent(c.order!.publicId)}`
       : `${base}/c/${encodeURIComponent(of.slug)}?${UTM}${kind === "lead" ? "contato" : "cartao"}`;
   return {
     to,

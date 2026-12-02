@@ -4,9 +4,9 @@ import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { alertSeller } from "@/lib/alerts";
 import { sha256 } from "@/lib/crypto";
 import type { Tx } from "@/lib/db/client";
-import { appCheckoutSession, appSubscription, appWebhookDelivery, orders, payment, storeAlert } from "@/lib/db/schema";
+import { appCheckoutSession, appSubscription, appWebhookDelivery, integration, job, offer, orders, payment, storeAlert } from "@/lib/db/schema";
 import { log } from "@/lib/log";
-import { addCycle, isCycle } from "./cycle";
+import { addCycle, isCycle, type Cycle } from "./cycle";
 import { enqueue } from "@/lib/jobs";
 
 export type AppPaymentEventType =
@@ -172,19 +172,51 @@ export async function enqueueAppPaid(tx: Tx, storeId: string, orderId: string): 
 
 // ---- assinaturas ---------------------------------------------------------------------------------------------------
 
+/** `accountKey` atual da conexão Asaas da loja (`null` se não houver ou em conexão antiga). */
+export async function currentAsaasAccountKey(tx: Tx, storeId: string): Promise<string | null> {
+  const [conn] = await tx
+    .select({ config: integration.config })
+    .from(integration)
+    .where(and(eq(integration.storeId, storeId), eq(integration.kind, "asaas")));
+  const key = (conn?.config as { accountKey?: unknown } | undefined)?.accountKey;
+  return typeof key === "string" && key ? key : null;
+}
+
+/** Enfileira `app_subscription_cancel` para `subscriptionId` se ainda não houver um aberto na fila. */
+export async function ensureSubscriptionCancelEnqueued(tx: Tx, storeId: string, subscriptionId: string): Promise<void> {
+  const [open] = await tx
+    .select({ id: job.id })
+    .from(job)
+    .where(
+      and(
+        eq(job.storeId, storeId),
+        eq(job.type, "app_subscription_cancel"),
+        inArray(job.status, ["queued", "running"]),
+        sql`${job.payload}->>'subscriptionId' = ${subscriptionId}`,
+      ),
+    )
+    .limit(1);
+  if (!open) await enqueue(tx, { storeId, type: "app_subscription_cancel", payload: { subscriptionId } });
+}
+
 /**
  * Registra um aviso `assinatura.*` (sem pedido) e enfileira o `notify_app`, na transação `tx`. A sequência é por
- * assinatura (trava a linha dela). `nextChargeAt` e `reason` ficam gravados na linha (as retentativas mandam os mesmos).
- * `atrasada` sai no máximo uma vez por ciclo: quem chama decide (ver `applyCycleCharge`).
+ * assinatura (trava a linha dela). `nextChargeAt`, `reason`, `offerId` e `cycle` ficam fixados na linha (as
+ * retentativas mandam os mesmos, sem reconstruir a partir da oferta atual da assinatura).
  */
 export async function enqueueSubscriptionNotice(
   tx: Tx,
   storeId: string,
   subscriptionId: string,
   type: AppSubscriptionEventType,
-  opts: { reason?: SubscriptionCancelReason; nextChargeAt?: Date | null; change?: { offerId: string; effectiveAt: Date } } = {},
+  opts: { reason?: SubscriptionCancelReason; nextChargeAt?: Date | null; change?: { offerId: string; cycle?: Cycle; effectiveAt: Date } } = {},
 ): Promise<boolean> {
-  await tx.select({ id: appSubscription.id }).from(appSubscription).where(eq(appSubscription.id, subscriptionId)).for("update");
+  const [sub] = await tx
+    .select({ id: appSubscription.id, offerId: appSubscription.offerId, cycle: appSubscription.cycle })
+    .from(appSubscription)
+    .where(eq(appSubscription.id, subscriptionId))
+    .for("update");
+  if (!sub) return false;
   const rows = await tx
     .select({ eventType: appWebhookDelivery.eventType, sequence: appWebhookDelivery.sequence })
     .from(appWebhookDelivery)
@@ -193,6 +225,17 @@ export async function enqueueSubscriptionNotice(
   if ((type === "assinatura.criada" || type === "assinatura.cancelada") && rows.some((r) => r.eventType === type)) return false;
   const occurrence = rows.filter((r) => r.eventType === type).length;
   const sequence = Math.max(0, ...rows.map((r) => r.sequence ?? 0)) + 1;
+  let snapshotOfferId = sub.offerId;
+  let snapshotCycle = sub.cycle;
+  if (type === "assinatura.alterada") {
+    snapshotOfferId = opts.change!.offerId;
+    if (opts.change!.cycle) {
+      snapshotCycle = opts.change!.cycle;
+    } else {
+      const [o] = await tx.select({ cycle: offer.cycle }).from(offer).where(eq(offer.id, snapshotOfferId));
+      if (o?.cycle && isCycle(o.cycle)) snapshotCycle = o.cycle;
+    }
+  }
   const [created] = await tx
     .insert(appWebhookDelivery)
     .values({
@@ -204,7 +247,8 @@ export async function enqueueSubscriptionNotice(
       sequence,
       reason: type === "assinatura.cancelada" ? (opts.reason ?? "vendedor") : null,
       nextChargeAt: type === "assinatura.cancelada" ? null : (opts.nextChargeAt ?? null),
-      offerId: type === "assinatura.alterada" ? opts.change!.offerId : null,
+      offerId: snapshotOfferId,
+      cycle: snapshotCycle,
       effectiveAt: type === "assinatura.alterada" ? opts.change!.effectiveAt : null,
     })
     .returning({ id: appWebhookDelivery.id });
@@ -222,38 +266,79 @@ async function asaasSubscriptionOf(tx: Tx, orderId: string): Promise<string | nu
   return null;
 }
 
+const cycleOrderTime = (o: { cycleDueAt: Date | null; createdAt: Date }) => (o.cycleDueAt ?? o.createdAt).getTime();
+
 /**
  * O 1º pedido de uma assinatura acabou de ser confirmado. Cartão: a assinatura do Asaas já existe (o `card` a criou e
  * gravou o id na cobrança): vira `active`, com a próxima cobrança um ciclo depois do pagamento, e sai
  * `assinatura.criada`. Pix: o job `app_subscription_start` cria a assinatura PIX no Asaas (HTTP, fora daqui) e faz o
- * mesmo. Assinatura já cancelada (o app cancelou antes de o pagamento confirmar) fica como está.
+ * mesmo. Assinatura já cancelada (antes ou durante a 1ª cobrança): vincula o id remoto e agenda o cancelamento lá.
  */
 async function activateOnConfirmed(tx: Tx, storeId: string, orderId: string): Promise<void> {
   const [o] = await tx
-    .select({ subscriptionId: orders.appSubscriptionId, renewal: orders.renewal, paidAt: orders.paidAt, upgradeOf: orders.upgradeSubscriptionId, offerId: orders.offerId })
+    .select({
+      subscriptionId: orders.appSubscriptionId,
+      renewal: orders.renewal,
+      paidAt: orders.paidAt,
+      createdAt: orders.createdAt,
+      cycleDueAt: orders.cycleDueAt,
+      upgradeOf: orders.upgradeSubscriptionId,
+      offerId: orders.offerId,
+    })
     .from(orders)
     .where(eq(orders.id, orderId));
-  // Upgrade de quem tem renovação automática: a assinatura do Asaas muda para a oferta nova (HTTP no job).
+  // Upgrade de quem tem renovação automática: versiona e agenda a troca na assinatura do Asaas (HTTP no job).
   if (o?.upgradeOf) {
-    await enqueue(tx, { storeId, type: "app_subscription_change", payload: { subscriptionId: o.upgradeOf, offerId: o.offerId, orderId, mode: "upgrade" } });
+    const [upSub] = await tx.select().from(appSubscription).where(eq(appSubscription.id, o.upgradeOf)).for("update");
+    if (upSub && upSub.status !== "cancelled" && upSub.status !== "pending") {
+      const nextVersion = upSub.changeVersion + 1;
+      await tx.update(appSubscription).set({ changeVersion: nextVersion }).where(eq(appSubscription.id, upSub.id));
+      await enqueue(tx, {
+        storeId,
+        type: "app_subscription_change",
+        payload: { subscriptionId: upSub.id, offerId: o.offerId, orderId, mode: "upgrade", changeVersion: nextVersion },
+      });
+    }
     return;
   }
   if (!o?.subscriptionId) return;
   const [sub] = await tx.select().from(appSubscription).where(eq(appSubscription.id, o.subscriptionId)).for("update");
   if (o.renewal) {
-    // Ciclo pago (mesmo depois de vencido): a assinatura volta a `active` e a próxima cobrança anda um ciclo.
-    if (!sub || sub.status === "cancelled" || sub.status === "pending" || !isCycle(sub.cycle)) return;
-    const nextDueAt = addCycle(sub.nextDueAt ?? o.paidAt ?? new Date(), sub.cycle);
-    await tx.update(appSubscription).set({ status: "active", nextDueAt }).where(eq(appSubscription.id, sub.id));
+    if (!sub || sub.status === "pending" || !isCycle(sub.cycle)) return;
+    if (sub.status === "cancelled") {
+      if (sub.asaasSubscriptionId && sub.asaasCancelledAt === null) await ensureSubscriptionCancelEnqueued(tx, storeId, sub.id);
+      return;
+    }
+    // Pagar um ciclo antigo não marca `active` se houver ciclo posterior vencido/overdue, nem empurra `nextDueAt`.
+    const renewals = await tx
+      .select({ id: orders.id, status: orders.status, cycleDueAt: orders.cycleDueAt, createdAt: orders.createdAt })
+      .from(orders)
+      .where(and(eq(orders.appSubscriptionId, sub.id), eq(orders.renewal, true)));
+    const thisDue = cycleOrderTime(o);
+    const later = renewals.filter((r) => r.id !== orderId && cycleOrderTime(r) > thisDue);
+    const hasLaterExpired = later.some((r) => r.status === "expired");
+    const nextStatus = hasLaterExpired ? sub.status : "active";
+    const oldRelativeToNextDue = o.cycleDueAt !== null && sub.nextDueAt !== null && o.cycleDueAt.getTime() < sub.nextDueAt.getTime() - 2 * 86_400_000;
+    const nextDueAt =
+      later.length > 0 || oldRelativeToNextDue
+        ? sub.nextDueAt
+        : addCycle(sub.nextDueAt ?? o.cycleDueAt ?? o.paidAt ?? new Date(), sub.cycle);
+    await tx.update(appSubscription).set({ status: nextStatus, nextDueAt }).where(eq(appSubscription.id, sub.id));
     return;
   }
   if (!sub || sub.firstOrderId !== orderId) return;
-  if (sub.status === "cancelled" && sub.method === "card" && !sub.asaasSubscriptionId) {
-    // Cancelada antes de o cartão confirmar (o `card` já criou a assinatura no Asaas): ela também sai de lá.
-    const asaasId = await asaasSubscriptionOf(tx, orderId);
-    if (asaasId) {
-      await tx.update(appSubscription).set({ asaasSubscriptionId: asaasId }).where(eq(appSubscription.id, sub.id));
-      await enqueue(tx, { storeId, type: "app_subscription_cancel", payload: { subscriptionId: sub.id } });
+  if (sub.status === "cancelled") {
+    // Cancelada antes/durante a 1ª cobrança: garante vínculo do id remoto e cancelamento no Asaas.
+    const asaasId = sub.asaasSubscriptionId ?? (await asaasSubscriptionOf(tx, orderId));
+    if (asaasId && !sub.asaasSubscriptionId) {
+      const accountKey = sub.asaasAccountKey ?? (await currentAsaasAccountKey(tx, storeId));
+      await tx
+        .update(appSubscription)
+        .set({ asaasSubscriptionId: asaasId, ...(accountKey ? { asaasAccountKey: accountKey } : {}) })
+        .where(eq(appSubscription.id, sub.id));
+    }
+    if (asaasId && sub.asaasCancelledAt === null) {
+      await ensureSubscriptionCancelEnqueued(tx, storeId, sub.id);
     }
     return;
   }
@@ -262,15 +347,19 @@ async function activateOnConfirmed(tx: Tx, storeId: string, orderId: string): Pr
     await enqueue(tx, { storeId, type: "app_subscription_start", payload: { subscriptionId: sub.id } });
     return;
   }
-  const asaasId = await asaasSubscriptionOf(tx, orderId);
+  const asaasId = sub.asaasSubscriptionId ?? (await asaasSubscriptionOf(tx, orderId));
   if (!asaasId || !isCycle(sub.cycle)) {
     // Não deveria acontecer (o `card` sempre grava o id): o vendedor confere no Asaas.
     log.error("assinatura de cartão sem o id do Asaas na cobrança; não ativada", { subscriptionId: sub.id, orderId });
     await alertSeller(tx, storeId, "app_webhook_falhou", { orderId });
     return;
   }
+  const accountKey = sub.asaasAccountKey ?? (await currentAsaasAccountKey(tx, storeId));
   const nextDueAt = addCycle(o.paidAt ?? new Date(), sub.cycle);
-  await tx.update(appSubscription).set({ status: "active", asaasSubscriptionId: asaasId, nextDueAt }).where(eq(appSubscription.id, sub.id));
+  await tx
+    .update(appSubscription)
+    .set({ status: "active", asaasSubscriptionId: asaasId, ...(accountKey ? { asaasAccountKey: accountKey } : {}), nextDueAt })
+    .where(eq(appSubscription.id, sub.id));
   await enqueueSubscriptionNotice(tx, storeId, sub.id, "assinatura.criada", { nextChargeAt: nextDueAt });
 }
 
@@ -281,25 +370,51 @@ async function activateOnConfirmed(tx: Tx, storeId: string, orderId: string): Pr
 async function dropDuplicateSubscription(tx: Tx, storeId: string, orderId: string): Promise<void> {
   const [o] = await tx.select({ subscriptionId: orders.appSubscriptionId }).from(orders).where(eq(orders.id, orderId));
   if (!o?.subscriptionId) return;
-  const asaasId = await asaasSubscriptionOf(tx, orderId);
-  const done = await tx
-    .update(appSubscription)
-    .set({ status: "cancelled", cancelReason: "vendedor", cancelledAt: new Date(), ...(asaasId ? { asaasSubscriptionId: asaasId } : {}) })
-    .where(and(eq(appSubscription.id, o.subscriptionId), sql`${appSubscription.status} <> 'cancelled'`))
-    .returning({ id: appSubscription.id });
-  if (done.length > 0 && asaasId) await enqueue(tx, { storeId, type: "app_subscription_cancel", payload: { subscriptionId: o.subscriptionId } });
+  const [sub] = await tx.select().from(appSubscription).where(eq(appSubscription.id, o.subscriptionId)).for("update");
+  if (!sub) return;
+  const asaasId = sub.asaasSubscriptionId ?? (await asaasSubscriptionOf(tx, orderId));
+  const accountKey = sub.asaasAccountKey ?? (asaasId ? await currentAsaasAccountKey(tx, storeId) : null);
+  if (sub.status !== "cancelled") {
+    await tx
+      .update(appSubscription)
+      .set({
+        status: "cancelled",
+        cancelReason: "vendedor",
+        cancelledAt: new Date(),
+        ...(asaasId ? { asaasSubscriptionId: asaasId } : {}),
+        ...(accountKey ? { asaasAccountKey: accountKey } : {}),
+      })
+      .where(eq(appSubscription.id, sub.id));
+  } else if (asaasId && !sub.asaasSubscriptionId) {
+    await tx
+      .update(appSubscription)
+      .set({ asaasSubscriptionId: asaasId, ...(accountKey ? { asaasAccountKey: accountKey } : {}) })
+      .where(eq(appSubscription.id, sub.id));
+  }
+  if (asaasId && sub.asaasCancelledAt === null) await ensureSubscriptionCancelEnqueued(tx, storeId, sub.id);
 }
 
 /**
  * Pedido de app expirou. Se é o pedido de um ciclo (o Asaas marcou a cobrança como vencida, OVERDUE), a assinatura fica
  * `overdue` e o app recebe `assinatura.atrasada` (uma vez por pedido: a transição só acontece uma vez). Assinatura
- * cancelada não avisa atraso (o cancelamento expira o ciclo pendente de propósito).
+ * cancelada não avisa atraso (o cancelamento expira o ciclo pendente de propósito). Se um ciclo posterior já foi pago,
+ * evento atrasado de ciclo antigo não regride o status para `overdue`.
  */
 export async function onAppOrderExpired(tx: Tx, storeId: string, orderId: string): Promise<void> {
-  const [o] = await tx.select({ subscriptionId: orders.appSubscriptionId, renewal: orders.renewal }).from(orders).where(eq(orders.id, orderId));
+  const [o] = await tx
+    .select({ subscriptionId: orders.appSubscriptionId, renewal: orders.renewal, cycleDueAt: orders.cycleDueAt, createdAt: orders.createdAt })
+    .from(orders)
+    .where(eq(orders.id, orderId));
   if (!o?.subscriptionId || !o.renewal) return;
   const [sub] = await tx.select().from(appSubscription).where(eq(appSubscription.id, o.subscriptionId)).for("update");
   if (!sub || sub.status === "cancelled" || sub.status === "pending") return;
+  const renewals = await tx
+    .select({ id: orders.id, status: orders.status, cycleDueAt: orders.cycleDueAt, createdAt: orders.createdAt })
+    .from(orders)
+    .where(and(eq(orders.appSubscriptionId, sub.id), eq(orders.renewal, true)));
+  const thisDue = cycleOrderTime(o);
+  const hasLaterPaid = renewals.some((r) => r.id !== orderId && r.status === "paid" && cycleOrderTime(r) > thisDue);
+  if (hasLaterPaid) return;
   if (sub.status === "active") await tx.update(appSubscription).set({ status: "overdue" }).where(eq(appSubscription.id, sub.id));
   await enqueueSubscriptionNotice(tx, storeId, sub.id, "assinatura.atrasada", { nextChargeAt: sub.nextDueAt });
 }

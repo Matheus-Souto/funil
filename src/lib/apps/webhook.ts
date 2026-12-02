@@ -308,20 +308,21 @@ async function orderData(tx: Tx, d: Delivery): Promise<Record<string, unknown> |
  * assinatura.
  */
 async function subscriptionData(tx: Tx, d: Delivery): Promise<Record<string, unknown> | null> {
-  // `assinatura.alterada`: o código e o ciclo são os da oferta NOVA (gravada no aviso); os demais, os da assinatura.
+  // Oferta e ciclo são fixados na linha do aviso quando ele nasce (retentativas não mudam com trocas posteriores).
   const [row] = await tx
     .select({ account: appSubscription.account, publicId: appSubscription.publicId, method: appSubscription.method, cycle: offer.cycle, appCode: offer.appCode })
     .from(appSubscription)
     .innerJoin(offer, eq(offer.id, d.offerId ?? appSubscription.offerId))
     .where(eq(appSubscription.id, d.subscriptionId!));
   if (!row) return null;
+  const cycle = d.cycle ?? row.cycle;
   return {
     conta: row.account,
     pedido: null,
     assinatura: row.publicId,
     app_code: row.appCode,
     metodo: row.method === "card" ? "cartao" : "pix",
-    ciclo: isCycle(row.cycle) ? CYCLE_LABEL[row.cycle] : row.cycle,
+    ciclo: isCycle(cycle) ? CYCLE_LABEL[cycle] : cycle,
     proxima_cobranca: d.nextChargeAt ? d.nextChargeAt.toISOString() : null,
     sequencia: d.sequence,
     ...(d.eventType === "assinatura.cancelada" ? { motivo: d.reason } : {}),

@@ -12,21 +12,34 @@ import { addCycle } from "@/lib/apps/cycle";
 import { quantityTotal, totalFor, unitFor, type PriceTier } from "@/lib/apps/pricing";
 import { createPayment, checkoutAppSession, EMBED_RETURN_MESSAGE, QUANTITY_FORBIDDEN_MESSAGE, QUANTITY_REQUIRED_MESSAGE } from "@/lib/apps/sessions";
 import { checkoutEmbedAncestors } from "@/lib/apps/embed";
-import { DOWNGRADE_PRICE_MESSAGE, apiCancelSubscription, apiChangeSubscription, listSubscriptions, panelCancelSubscription } from "@/lib/apps/subscriptions";
+import { safeEmbedError } from "@/lib/apps/embed-error";
+import {
+  DOWNGRADE_PRICE_MESSAGE,
+  apiCancelSubscription,
+  apiChangeSubscription,
+  appSubscriptionCancelJob,
+  appSubscriptionPixJob,
+  appSubscriptionStartJob,
+  listSubscriptions,
+  panelCancelSubscription,
+  reconcileStorePixSubscriptions,
+} from "@/lib/apps/subscriptions";
 import { setAppWebhookForTests } from "@/lib/apps/webhook";
 import { BILLING_LOCKED_MESSAGE, createOffer, setOfferAppBilling } from "@/lib/catalog/offers";
-import { RENEW_UNAVAILABLE_MESSAGE, checkoutStart, startCheckout } from "@/lib/checkout";
+import { RENEW_UNAVAILABLE_MESSAGE, checkoutStart, renewCardTicket, startCheckout } from "@/lib/checkout";
 import { withStore } from "@/lib/db/client";
-import { appSubscription, appWebhookDelivery, job, mcpToken, orders, payment, store } from "@/lib/db/schema";
+import { appSubscription, appWebhookDelivery, cardAttempt, customer, job, mcpToken, orders, payment, store, storeAlert } from "@/lib/db/schema";
 import { saveSmtp, setMailTransportForTests, type SentMail } from "@/lib/delivery/mailer";
-import { runDueJobs } from "@/lib/jobs";
+import { runDueJobs, type Job } from "@/lib/jobs";
 import { getHandlers } from "@/lib/jobs/handlers";
-import { payWithCard } from "@/lib/payments/asaas/card";
+import { BUSY_MESSAGE, payWithCard } from "@/lib/payments/asaas/card";
+import { cardErrorResponse } from "@/lib/payments/asaas/card-http";
 import { setAsaasFetchForTests } from "@/lib/payments/asaas/client";
-import { saveAsaas } from "@/lib/payments/asaas/pix";
+import { ASAAS_ACCOUNT_SWITCH_SUBSCRIPTIONS_MESSAGE, CUSTOMER_PROVIDER_ERROR_MESSAGE, ensureAsaasCustomer, saveAsaas } from "@/lib/payments/asaas/pix";
 import { handleAsaasWebhook } from "@/lib/payments/asaas/webhook";
 import { verifyCardTicket } from "@/lib/payments/card-ticket";
 import { POST as cancelRoute } from "@/app/api/integracao/v1/assinaturas/cancelar/route";
+import { regeneratePixRedirectPath } from "@/app/o/[publicId]/regenerate-redirect";
 import { mintMcpToken } from "@/lib/mcp/tokens";
 import { connectAppWebhook, startFakeApp, type FakeApp } from "./apps-helpers";
 import { createTestDb, seedStore, type TestDb } from "./db";
@@ -236,7 +249,11 @@ describe("POST /pagamentos: quantidade e embutido", () => {
     expect(new URL(r.url).searchParams.get("embed")).toBe("1");
     const info = await runAction(checkoutAppSession, pub(s.storeId), { slug: "plus-mensal", sessionId: sessionOf(r.url) });
     expect(info.embedOrigin).toBe("https://app.exemplo.com.br");
-    expect(info.plan).toEqual({ cycle: "monthly", recurrence: "optional", pair: { slug: "plus-anual", name: "Plano plus-anual", priceCents: 237_000, cycle: "yearly", recurrence: "optional" } });
+    expect(info.plan).toEqual({
+      cycle: "monthly",
+      recurrence: "optional",
+      pair: { slug: "plus-anual", name: "Plano plus-anual", priceCents: 237_000, cycle: "yearly", recurrence: "optional", methods: ["pix", "card"] },
+    });
     // Sem embutido, a mesma chamada é outra sessão (o embutido entra na repetição segura).
     const plain = await runAction(createPayment, api(s.storeId), pay({ retorno: "https://app.exemplo.com.br/planos?x=1" }));
     expect(plain.url).not.toBe(r.url);
@@ -431,21 +448,43 @@ describe("cancelamento", () => {
 
 
 describe("checkout embutido: quem pode emoldurar", () => {
-  test("só a sessão embutida (e o pedido dela) devolve as origens dos Hosts de retorno", async () => {
+  test("só a sessão embutida aberta e compatível com o slug (e o pedido dela) devolve as origens dos Hosts de retorno", async () => {
     const s = await seedShop();
     const embed = await runAction(createPayment, api(s.storeId), pay({ embutido: true, retorno: "https://app.exemplo.com.br/creditos", oferta: "creditos", quantidade: 10 }));
     const plain = await runAction(createPayment, api(s.storeId), pay({ oferta: "creditos", quantidade: 10 }));
-    const anc = (input: { sessionId: string } | { publicId: string }) => runAction(checkoutEmbedAncestors, pub(s.storeId), input);
-    expect(await anc({ sessionId: sessionOf(embed.url) })).toEqual(["https://app.exemplo.com.br"]);
-    expect(await anc({ sessionId: sessionOf(plain.url) })).toEqual([]);
-    expect(await anc({ sessionId: "nao-e-uuid" })).toEqual([]);
-    const out = await runAction(checkoutStart, pub(s.storeId), startInput("creditos", sessionOf(embed.url), { method: "pix", expectedTotalCents: 5900 }));
+    const anc = (input: { sessionId: string; slug: string } | { publicId: string }, now?: Date) =>
+      runAction(checkoutEmbedAncestors, { ...pub(s.storeId), ...(now ? { server: { now } } : {}) }, input);
+    const sid = sessionOf(embed.url);
+    expect(await anc({ sessionId: sid, slug: "creditos" })).toEqual(["https://app.exemplo.com.br"]);
+    // Slug de outra oferta de app (não é a oferta nem par): recusado.
+    expect(await anc({ sessionId: sid, slug: "plus-mensal" })).toEqual([]);
+    // Sessão vencida: recusada.
+    expect(await anc({ sessionId: sid, slug: "creditos" }, new Date(Date.now() + 2 * 3600_000))).toEqual([]);
+    expect(await anc({ sessionId: sessionOf(plain.url), slug: "creditos" })).toEqual([]);
+    expect(await anc({ sessionId: "nao-e-uuid", slug: "creditos" })).toEqual([]);
+    // Sessão do plano mensal vale também para o par anual.
+    const planEmbed = await runAction(createPayment, api(s.storeId), pay({ embutido: true, retorno: "https://app.exemplo.com.br/planos" }));
+    expect(await anc({ sessionId: sessionOf(planEmbed.url), slug: "plus-anual" })).toEqual(["https://app.exemplo.com.br"]);
+
+    const out = await runAction(checkoutStart, pub(s.storeId), startInput("creditos", sid, { method: "pix", expectedTotalCents: 5900 }));
     expect(await anc({ publicId: out.publicId })).toEqual(["https://app.exemplo.com.br"]);
+    // Depois de pago, a sessão fecha no /c/[slug], mas o /o/[publicId] continua autorizado para o iframe mostrar "Pago".
+    await t.ownerDb.update(orders).set({ status: "paid", paidAt: new Date() }).where(eq(orders.id, out.orderId));
+    expect(await anc({ sessionId: sid, slug: "creditos" })).toEqual([]);
+    expect(await anc({ publicId: out.publicId })).toEqual(["https://app.exemplo.com.br"]);
+
     const other = await runAction(checkoutStart, pub(s.storeId), startInput("creditos", sessionOf(plain.url), { method: "pix", expectedTotalCents: 5900 }));
     expect(await anc({ publicId: other.publicId })).toEqual([]);
     // De outra loja: nada (RLS e filtro da loja).
     const { storeId: otherStore } = await seedStore("Outra");
-    expect(await runAction(checkoutEmbedAncestors, pub(otherStore), { sessionId: sessionOf(embed.url) })).toEqual([]);
+    expect(await runAction(checkoutEmbedAncestors, pub(otherStore), { sessionId: sid, slug: "creditos" })).toEqual([]);
+
+    // Host removido dos Hosts de retorno depois da sessão criada: nem embedAncestors nem checkoutAppSession autorizam (sem `?a=`).
+    await withStore(s.storeId, (tx) => tx.execute(sql`update integration set config = config || '{"returnHosts":[]}'::jsonb where kind = 'app_webhook'`));
+    expect(await anc({ sessionId: sessionOf(planEmbed.url), slug: "plus-mensal" })).toEqual([]);
+    expect(await anc({ publicId: out.publicId })).toEqual([]);
+    const infoAfterRevoke = await runAction(checkoutAppSession, pub(s.storeId), { slug: "plus-mensal", sessionId: sessionOf(planEmbed.url) });
+    expect(infoAfterRevoke.embedOrigin).toBeNull();
   });
 });
 
@@ -558,5 +597,516 @@ describe("troca de plano (§7 do contrato)", () => {
     const [now] = await subsOf(s.storeId);
     expect(now!.pendingOfferId).toBeNull();
     expect(bodies(s).filter((m) => m.tipo === "assinatura.alterada").map((m) => m.dados.app_code)).toEqual(["plus_mensal", "firma_mensal"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Testes de segurança e confiabilidade (revisão PR #59 — achados 1 a 18)
+
+describe("revisão de segurança: cartão, assinaturas, troca de conta e ciclos", () => {
+  test("item 1: falha no GET /subscriptions/{id}/payments (429 e 404) após POST ok persiste id remoto e reconcilia sem duplicar assinatura", async () => {
+    for (const status of [429, 404] as const) {
+      const s = await seedShop();
+      const r = await runAction(createPayment, api(s.storeId), pay());
+      const started = await startCheckout(
+        { storeId: s.storeId },
+        startInput("plus-mensal", sessionOf(r.url), { renew: true, expectedTotalCents: 23_700 }),
+        { cardTicketKey: TICKET_KEY },
+      );
+      const ticket = verifyCardTicket(started.cardTicket!, TICKET_KEY)!;
+      const t0 = new Date("2026-12-01T12:00:00Z");
+
+      // POST /subscriptions passa, mas GET das cobranças falha com 429 ou 404.
+      s.fake.fail("GET /subscriptions/", status, `Erro ${status}`);
+      const firstTry = await payWithCard({ storeId: s.storeId, subscription: ticket.subscription }, cardInput(started.publicId), { now: () => t0 });
+      expect(firstTry.status).toBe("unknown");
+      expect(s.fake.subscriptions.size).toBe(1);
+      const [remoteSub] = [...s.fake.subscriptions.values()];
+      const [att] = await withStore(s.storeId, (tx) => tx.select().from(cardAttempt));
+      expect(att!.asaasSubscriptionId).toBe(remoteSub!.id);
+      expect(att!.errorMessage).toBe("resultado_desconhecido");
+
+      // Retentativa imediata (< 2 min) com outra chave é bloqueada (sem segundo POST).
+      await expect(
+        payWithCard({ storeId: s.storeId, subscription: ticket.subscription }, cardInput(started.publicId), { now: () => new Date(t0.getTime() + 30_000) }),
+      ).rejects.toThrow(BUSY_MESSAGE);
+      expect(s.fake.subscriptions.size).toBe(1);
+
+      // Depois da janela de bloqueio (> 2 min), reconcilia a assinatura existente e liquida o pedido sem criar 2ª assinatura.
+      s.fake.clearFailures();
+      const secondTry = await payWithCard({ storeId: s.storeId, subscription: ticket.subscription }, cardInput(started.publicId), {
+        now: () => new Date(t0.getTime() + 3 * 60_000),
+      });
+      expect(secondTry.status).toBe("approved");
+      expect(s.fake.subscriptions.size).toBe(1);
+    }
+  });
+
+  test("item 2: cancelar assinatura pending durante 1ª cobrança agenda DELETE no webhook/ativação e checkout não reaproveita nem renova bilhete", async () => {
+    const s = await seedShop();
+    const r = await runAction(createPayment, api(s.storeId), pay());
+    const sid = sessionOf(r.url);
+    const started = await startCheckout({ storeId: s.storeId }, startInput("plus-mensal", sid, { renew: true, expectedTotalCents: 23_700 }), {
+      cardTicketKey: TICKET_KEY,
+    });
+    const [sub] = await subsOf(s.storeId);
+    expect(sub!.status).toBe("pending");
+
+    // Vendedor cancela a assinatura enquanto ainda está pending (sem asaasSubscriptionId).
+    await runAction(panelCancelSubscription, panel(s.storeId), { id: sub!.id });
+    const [cancelledSub] = await subsOf(s.storeId);
+    expect(cancelledSub!.status).toBe("cancelled");
+
+    // Checkout com a mesma sessão NÃO reaproveita o pedido da assinatura cancelada (cria pedido/assinatura novos).
+    const fresh = await startCheckout({ storeId: s.storeId }, startInput("plus-mensal", sid, { renew: true, expectedTotalCents: 23_700 }), {
+      cardTicketKey: TICKET_KEY,
+    });
+    expect(fresh.publicId).not.toBe(started.publicId);
+
+    // Mesmo se o pedido original ainda estivesse pending, renovar bilhete de cartão para assinatura cancelada é bloqueado e expira o pedido.
+    await t.ownerDb.update(orders).set({ status: "pending" }).where(eq(orders.publicId, started.publicId));
+    await expect(renewCardTicket({ storeId: s.storeId }, { publicId: started.publicId, ticket: started.cardTicket }, TICKET_KEY)).rejects.toMatchObject({
+      code: "conflict",
+    });
+    const [expiredOrig] = await withStore(s.storeId, (tx) => tx.select().from(orders).where(eq(orders.publicId, started.publicId)));
+    expect(expiredOrig!.status).toBe("expired");
+
+    // Simula a corrida: o cartão já tinha criado a assinatura no Asaas antes do cancelamento e o webhook da 1ª cobrança chega agora.
+    await t.ownerDb.update(orders).set({ status: "pending" }).where(eq(orders.publicId, started.publicId));
+    const fakeSubRes = await s.fake.fetch("https://api-sandbox.asaas.com/v3/customers", {
+      method: "POST",
+      headers: { access_token: s.fake.apiKey, "content-type": "application/json" },
+      body: JSON.stringify({ name: "Dra. Lima", email: "x@exemplo.com", cpfCnpj: CPF }),
+    });
+    const cust = (await fakeSubRes.json()) as { id: string };
+    const subRes = await s.fake.fetch("https://api-sandbox.asaas.com/v3/subscriptions", {
+      method: "POST",
+      headers: { access_token: s.fake.apiKey, "content-type": "application/json" },
+      body: JSON.stringify({
+        customer: cust.id,
+        billingType: "CREDIT_CARD",
+        value: 237,
+        nextDueDate: new Date().toISOString().slice(0, 10),
+        cycle: "MONTHLY",
+        externalReference: sub!.id,
+        creditCard: { holderName: "DRA LIMA", number: cardNumber(), expiryMonth: "08", expiryYear: "2034", ccv: "123" },
+        creditCardHolderInfo: { name: "DRA LIMA", email: "x@exemplo.com", cpfCnpj: CPF, postalCode: "01310100", addressNumber: "100", phone: "11987654321" },
+        remoteIp: "203.0.113.10",
+      }),
+    });
+    const remoteSub = (await subRes.json()) as { id: string };
+    const [firstPay] = [...s.fake.payments.values()].filter((p) => p.subscription === remoteSub.id);
+    expect((await webhook(s, firstPay!.id)).status).toBe(200);
+    await runAll();
+    const [after] = await withStore(s.storeId, (tx) => tx.select().from(appSubscription).where(eq(appSubscription.id, sub!.id)));
+    expect(after!.asaasSubscriptionId).toBe(remoteSub.id);
+    expect(after!.asaasCancelledAt).not.toBeNull();
+    expect(s.fake.subscriptions.get(remoteSub.id)!.deleted).toBe(true);
+  });
+
+  test("item 3: asaas_account_key bloqueia troca de conta com assinatura aberta e impede falso cancelamento em conta divergente", async () => {
+    const s = await seedShop();
+    const { sub } = await cardSubscription(s);
+    expect(sub.asaasAccountKey).toBe(`sandbox:wallet:${s.fake.walletId}`);
+
+    // Outra conta Asaas (outra carteira/chave): bloqueada enquanto a assinatura estiver aberta.
+    const otherFake = createFakeAsaas({ apiKey: "other-account-key-987654", walletId: "wal_outra_conta" });
+    setAsaasFetchForTests(otherFake.fetch);
+    await expect(runAction(saveAsaas, panel(s.storeId), { env: "sandbox", apiKey: otherFake.apiKey })).rejects.toThrow(
+      ASAAS_ACCOUNT_SWITCH_SUBSCRIPTIONS_MESSAGE,
+    );
+
+    // Mesmo cancelada localmente, enquanto `asaasCancelledAt` é nulo, a troca continua bloqueada.
+    setAsaasFetchForTests(s.fake.fetch);
+    await runAction(panelCancelSubscription, panel(s.storeId), { id: sub.id });
+    setAsaasFetchForTests(otherFake.fetch);
+    await expect(runAction(saveAsaas, panel(s.storeId), { env: "sandbox", apiKey: otherFake.apiKey })).rejects.toThrow(
+      ASAAS_ACCOUNT_SWITCH_SUBSCRIPTIONS_MESSAGE,
+    );
+
+    // Simula divergência direta de conta no job de cancelamento: NÃO chama DELETE, NÃO marca asaasCancelledAt e gera alerta.
+    await withStore(s.storeId, (tx) =>
+      tx.update(appSubscription).set({ asaasAccountKey: "sandbox:wallet:wal_conta_antiga" }).where(eq(appSubscription.id, sub.id)),
+    );
+    setAsaasFetchForTests(s.fake.fetch);
+    const deleteCallsBefore = s.fake.calls.filter((c) => c.method === "DELETE").length;
+    const fakeJob = { id: randomUUID(), storeId: s.storeId, type: "app_subscription_cancel", payload: { subscriptionId: sub.id } } as Job;
+    await expect(appSubscriptionCancelJob(fakeJob, new AbortController().signal)).rejects.toThrow(/conta Asaas/);
+    expect(s.fake.calls.filter((c) => c.method === "DELETE").length).toBe(deleteCallsBefore);
+    const [stillUncancelled] = await subsOf(s.storeId);
+    expect(stillUncancelled!.asaasCancelledAt).toBeNull();
+    const alerts = await withStore(s.storeId, (tx) => tx.select().from(storeAlert).where(eq(storeAlert.kind, "evento_conta_asaas_anterior")));
+    expect(alerts.length).toBeGreaterThanOrEqual(1);
+
+    // Restaurando a conta correta e concluindo o cancelamento, a troca de conta passa a ser permitida.
+    await withStore(s.storeId, (tx) =>
+      tx.update(appSubscription).set({ asaasAccountKey: `sandbox:wallet:${s.fake.walletId}` }).where(eq(appSubscription.id, sub.id)),
+    );
+    await runAll();
+    const [done] = await subsOf(s.storeId);
+    expect(done!.asaasCancelledAt).not.toBeNull();
+    setAsaasFetchForTests(otherFake.fetch);
+    const switched = await runAction(saveAsaas, panel(s.storeId), { env: "sandbox", apiKey: otherFake.apiKey });
+    expect(switched.accountChanged).toBe(true);
+  });
+
+  test("item 4: corrida entre downgrade agendado e cobrança anterior + reversão de ciclo completa no PUT", async () => {
+    const s = await seedShop();
+    // Começa no plano anual (237000) para testar downgrade de ciclo (anual → mensal 23700) e reversão (mensal → anual).
+    const r = await runAction(createPayment, api(s.storeId), pay({ oferta: "plus-anual" }));
+    const started = await startCheckout(
+      { storeId: s.storeId },
+      startInput("plus-anual", sessionOf(r.url), { renew: true, expectedTotalCents: 237_000 }),
+      { cardTicketKey: TICKET_KEY },
+    );
+    const ticket = verifyCardTicket(started.cardTicket!, TICKET_KEY)!;
+    expect((await payWithCard({ storeId: s.storeId, subscription: ticket.subscription }, cardInput(started.publicId))).status).toBe("approved");
+    await runAll();
+    const [sub] = await subsOf(s.storeId);
+    expect([sub!.cycle, sub!.valueCents]).toEqual(["yearly", 237_000]);
+
+    // 1. Agenda downgrade anual → mensal (changeVersion = 1, syncedChangeVersion = 0).
+    await runAction(apiChangeSubscription, api(s.storeId), { conta: "escritorio-9", assinatura: sub!.publicId, oferta: "plus-mensal" });
+    // ANTES de o job rodar o PUT no Asaas, chega uma cobrança ainda no preço antigo (237000): NÃO consome pendingOfferId!
+    const oldCycle = s.fake.chargeCycle(sub!.asaasSubscriptionId!, "CONFIRMED", "2027-12-01");
+    expect((await webhook(s, oldCycle.id)).status).toBe(200);
+    let [cur] = await subsOf(s.storeId);
+    expect([cur!.offerId, cur!.pendingOfferId, cur!.valueCents]).toEqual([s.anual.id, s.mensal.id, 237_000]);
+    expect((await ordersOf(s.storeId)).at(-1)).toMatchObject({ offerId: s.anual.id, totalCents: 237_000 });
+
+    // Agora o job roda e sincroniza no Asaas (value: 237, cycle: MONTHLY).
+    await runAll();
+    expect(s.fake.subscriptions.get(sub!.asaasSubscriptionId!)).toMatchObject({ value: 237, cycle: "MONTHLY" });
+    [cur] = await subsOf(s.storeId);
+    expect([cur!.changeVersion, cur!.syncedChangeVersion, cur!.pendingOfferId]).toEqual([1, 1, s.mensal.id]);
+
+    // 2. Desfaz a troca de ciclo antes da próxima cobrança: PUT precisa mandar `cycle: "YEARLY"` de volta ao Asaas!
+    await runAction(apiChangeSubscription, api(s.storeId), { conta: "escritorio-9", assinatura: sub!.publicId, oferta: "plus-anual" });
+    await runAll();
+    expect(s.fake.subscriptions.get(sub!.asaasSubscriptionId!)).toMatchObject({ value: 2370, cycle: "YEARLY" });
+    [cur] = await subsOf(s.storeId);
+    expect([cur!.pendingOfferId, cur!.changeVersion, cur!.syncedChangeVersion]).toEqual([null, 2, 2]);
+  });
+
+  test("item 5: renovação usa valor contratado (barra valor menor), reconciliação de cartão confere valor e 1º pedido não absorve ciclo futuro", async () => {
+    const s = await seedShop();
+    const { sub } = await cardSubscription(s);
+    // 5a. Cobrança de ciclo já CONFIRMED mas com valor menor (100 reais < 237 contratados): não libera!
+    const underpaidCycle = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED", "2027-01-01");
+    s.fake.setValue(underpaidCycle.id, 100);
+    expect((await webhook(s, underpaidCycle.id)).status).toBe(200);
+    await runAll();
+    const cycleOrder = (await ordersOf(s.storeId)).find((o) => o.renewal)!;
+    expect(cycleOrder.totalCents).toBe(23_700);
+    expect(cycleOrder.status).toBe("pending");
+    expect(bodies(s).filter((m) => m.tipo === "pagamento.confirmado")).toHaveLength(1);
+
+    // 5b. Reconciliação de cartão com valor menor no Asaas não libera o pedido.
+    const r2 = await runAction(createPayment, api(s.storeId), pay({ conta: "escritorio-underpaid" }));
+    const started2 = await startCheckout(
+      { storeId: s.storeId },
+      startInput("plus-mensal", sessionOf(r2.url), { renew: true, expectedTotalCents: 23_700 }),
+      { cardTicketKey: TICKET_KEY },
+    );
+    const ticket2 = verifyCardTicket(started2.cardTicket!, TICKET_KEY)!;
+    const t0 = new Date("2026-12-01T14:00:00Z");
+    s.fake.fail("GET /subscriptions/", 500, "Falha temporária");
+    const firstTry = await payWithCard({ storeId: s.storeId, subscription: ticket2.subscription }, cardInput(started2.publicId), { now: () => t0 });
+    expect(firstTry.status).toBe("unknown");
+    s.fake.clearFailures();
+    // Altera o valor da 1ª cobrança criada no Asaas para abaixo do contratado.
+    const sub2Remote = [...s.fake.subscriptions.values()].find((x) => x.externalReference === ticket2.subscription!.id)!;
+    const pay2 = [...s.fake.payments.values()].find((p) => p.subscription === sub2Remote.id)!;
+    s.fake.setValue(pay2.id, 50);
+    await expect(
+      payWithCard({ storeId: s.storeId, subscription: ticket2.subscription }, cardInput(started2.publicId), {
+        now: () => new Date(t0.getTime() + 3 * 60_000),
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    const [order2] = await withStore(s.storeId, (tx) => tx.select().from(orders).where(eq(orders.publicId, started2.publicId)));
+    expect(order2!.status).toBe("pending");
+
+    // 5c. Cobrança com vencimento de outro ciclo (35 dias depois) não cai no 1º pedido só porque `first.paidAt` é nulo.
+    const futureCharge = s.fake.chargeCycle(sub2Remote.id, "PENDING", "2027-02-05");
+    expect((await webhook(s, futureCharge.id)).status).toBe(200);
+    const [payRow] = await withStore(s.storeId, (tx) => tx.select().from(payment).where(eq(payment.providerId, futureCharge.id)));
+    expect(payRow!.orderId).not.toBe(order2!.id);
+  });
+
+  test("item 6: reconciliação periódica segura de assinaturas Pix roteia cobrança PENDING perdida de forma idempotente", async () => {
+    const s = await seedShop();
+    const r = await runAction(createPayment, api(s.storeId), pay());
+    await startCheckout({ storeId: s.storeId }, startInput("plus-mensal", sessionOf(r.url), { method: "pix", renew: true, expectedTotalCents: 23_700 }));
+    const firstPix = [...s.fake.payments.values()].find((p) => p.billingType === "PIX")!;
+    s.fake.setStatus(firstPix.id, "RECEIVED");
+    expect((await webhook(s, firstPix.id)).status).toBe(200);
+    await runAll();
+    // O Asaas criou a cobrança PENDING do próximo ciclo, mas simulamos que PAYMENT_CREATED NÃO chegou.
+    expect((await ordersOf(s.storeId)).filter((o) => o.renewal)).toHaveLength(0);
+    const firstRec = await reconcileStorePixSubscriptions(s.storeId);
+    expect(firstRec).toEqual({ checked: 1, routed: 1 });
+    expect((await ordersOf(s.storeId)).filter((o) => o.renewal)).toHaveLength(1);
+    const pixJobs1 = await t.ownerDb.select().from(job).where(and(eq(job.type, "app_subscription_pix"), eq(job.storeId, s.storeId)));
+    expect(pixJobs1).toHaveLength(1);
+    // Rodar a reconciliação de novo é totalmente idempotente (não duplica pedido nem job de e-mail).
+    await reconcileStorePixSubscriptions(s.storeId);
+    expect((await ordersOf(s.storeId)).filter((o) => o.renewal)).toHaveLength(1);
+    const pixJobs2 = await t.ownerDb.select().from(job).where(and(eq(job.type, "app_subscription_pix"), eq(job.storeId, s.storeId)));
+    expect(pixJobs2).toHaveLength(1);
+  });
+
+  test("item 7: FK composta app_subscription_customer_fk impede referenciar customer de outra loja", async () => {
+    const s = await seedShop();
+    const { storeId: otherStore } = await seedStore("Loja B");
+    const [otherCustomer] = await t.ownerDb
+      .insert(customer)
+      .values({ storeId: otherStore, name: "Outro", email: "outro@exemplo.com", phone: "11999998888" })
+      .returning();
+    const r = await runAction(createPayment, api(s.storeId), pay());
+    const out = await runAction(checkoutStart, pub(s.storeId), startInput("plus-mensal", sessionOf(r.url), { method: "pix", expectedTotalCents: 23_700 }));
+    let pgErr: { code?: string; constraint_name?: string } | undefined;
+    try {
+      await t.ownerDb.insert(appSubscription).values({
+        storeId: s.storeId,
+        publicId: `ass_${randomUUID().slice(0, 12)}`,
+        offerId: s.mensal.id,
+        account: "conta-x",
+        customerId: otherCustomer!.id,
+        firstOrderId: out.orderId,
+        method: "pix",
+        cycle: "monthly",
+        valueCents: 23_700,
+      });
+    } catch (e) {
+      pgErr = (e as { cause?: { code?: string; constraint_name?: string } }).cause ?? (e as { code?: string; constraint_name?: string });
+    }
+    expect(pgErr?.code).toBe("23503");
+    expect(pgErr?.constraint_name).toBe("app_subscription_customer_fk");
+  });
+
+  test("item 8: estorno e chargeback após cancelamento/404 da assinatura no Asaas continuam sendo aplicados", async () => {
+    const s = await seedShop();
+    const { sub, publicId } = await cardSubscription(s);
+    const [payRow] = await withStore(s.storeId, (tx) => tx.select().from(payment));
+    // Assinatura cancelada e GET /subscriptions/{id} agora retorna 404.
+    await runAction(apiCancelSubscription, api(s.storeId), { conta: "escritorio-9", assinatura: sub.publicId });
+    await runAll();
+    s.fake.fail(`GET /subscriptions/${sub.asaasSubscriptionId}`, 404, "Assinatura não encontrada", "not_found");
+    // Estorno no Asaas chega pelo webhook: NÃO é descartado com 200.
+    s.fake.refundExternally(payRow!.providerId!);
+    expect((await webhook(s, payRow!.providerId!, "PAYMENT_REFUNDED")).status).toBe(200);
+    await runAll();
+    const [order] = await withStore(s.storeId, (tx) => tx.select().from(orders).where(eq(orders.publicId, publicId)));
+    expect(order!.status).toBe("refunded");
+    expect(bodies(s).some((m) => m.tipo === "pagamento.reembolsado")).toBe(true);
+  });
+
+  test("item 9: upgrade reembolsado ou contestado antes do job não altera assinatura no Asaas", async () => {
+    const s = await seedShop();
+    const firma = await runAction(createOffer, panel(s.storeId), {
+      slug: "firma-mensal",
+      name: "Plano firma-mensal",
+      delivery: "app",
+      appCode: "firma_mensal",
+      productIds: [],
+      priceCents: 59_700,
+      methods: ["pix", "card"],
+      pixMode: "asaas",
+    });
+    await runAction(setOfferAppBilling, panel(s.storeId), { id: firma.id, cycle: "monthly", recurrence: "optional", quantity: null, pairOfferId: null });
+    const { sub } = await cardSubscription(s);
+    const r = await runAction(createPayment, api(s.storeId), pay({ oferta: "firma-mensal", upgrade: { valor_centavos: 18_000, assinatura: sub.publicId } }));
+    const started = await startCheckout({ storeId: s.storeId }, startInput("firma-mensal", sessionOf(r.url), { expectedTotalCents: 18_000 }), {
+      cardTicketKey: TICKET_KEY,
+    });
+    expect((await payWithCard({ storeId: s.storeId }, cardInput(started.publicId))).status).toBe("approved");
+    // Roda só deliver_order (que enfileira app_subscription_change), sem rodar app_subscription_change ainda.
+    await runJobs(["deliver_order"]);
+    // Pedido de upgrade é reembolsado antes de app_subscription_change executar (paidAt continua preenchido, mas status = refunded).
+    await t.ownerDb.update(orders).set({ status: "refunded" }).where(eq(orders.publicId, started.publicId));
+    await runAll();
+    expect(s.fake.subscriptions.get(sub.asaasSubscriptionId!)!.value).toBe(237);
+    const [after] = await subsOf(s.storeId);
+    expect([after!.offerId, after!.valueCents]).toEqual([s.mensal.id, 23_700]);
+    expect(bodies(s).filter((m) => m.tipo === "assinatura.alterada")).toHaveLength(0);
+  });
+
+  test("item 10: corrida em appSubscriptionStartJob remove assinatura excedente; appSubscriptionPixJob respeita AbortSignal e não reenvia SMTP", async () => {
+    const s = await seedShop();
+    const r = await runAction(createPayment, api(s.storeId), pay());
+    await startCheckout({ storeId: s.storeId }, startInput("plus-mensal", sessionOf(r.url), { method: "pix", renew: true, expectedTotalCents: 23_700 }));
+    const firstPix = [...s.fake.payments.values()].find((p) => p.billingType === "PIX")!;
+    s.fake.setStatus(firstPix.id, "RECEIVED");
+    expect((await webhook(s, firstPix.id)).status).toBe(200);
+    const [sub] = await subsOf(s.storeId);
+
+    // Duas execuções concorrentes de appSubscriptionStartJob: ao final só UMA assinatura segue ativa no Asaas.
+    const j1 = { id: randomUUID(), storeId: s.storeId, type: "app_subscription_start", payload: { subscriptionId: sub!.id } } as Job;
+    const j2 = { id: randomUUID(), storeId: s.storeId, type: "app_subscription_start", payload: { subscriptionId: sub!.id } } as Job;
+    await Promise.all([appSubscriptionStartJob(j1, new AbortController().signal), appSubscriptionStartJob(j2, new AbortController().signal)]);
+    const aliveInAsaas = [...s.fake.subscriptions.values()].filter((x) => !x.deleted);
+    expect(aliveInAsaas).toHaveLength(1);
+    const [active] = await subsOf(s.storeId);
+    expect(active!.asaasSubscriptionId).toBe(aliveInAsaas[0]!.id);
+
+    // Cria cobrança de ciclo Pix para testar AbortSignal e marca renewal_email_sent_at.
+    const cycle = [...s.fake.payments.values()].find((p) => p.subscription === active!.asaasSubscriptionId)!;
+    expect((await webhook(s, cycle.id, "PAYMENT_CREATED")).status).toBe(200);
+    const cycleOrder = (await ordersOf(s.storeId)).find((o) => o.renewal)!;
+    const pixJob = { id: randomUUID(), storeId: s.storeId, type: "app_subscription_pix", payload: { orderId: cycleOrder.id, dueDate: cycle.dueDate } } as Job;
+
+    // AbortSignal já abortado: falha sem enviar e-mail.
+    const aborted = new AbortController();
+    aborted.abort(new Error("cancelado"));
+    await expect(appSubscriptionPixJob(pixJob, aborted.signal)).rejects.toThrow("cancelado");
+    expect(outbox).toHaveLength(0);
+
+    // 1ª execução envia e persiste renewal_email_sent_at; 2ª execução não reenvia.
+    await appSubscriptionPixJob(pixJob, new AbortController().signal);
+    expect(outbox).toHaveLength(1);
+    const [afterSend] = await withStore(s.storeId, (tx) => tx.select().from(orders).where(eq(orders.id, cycleOrder.id)));
+    expect(afterSend!.renewalEmailSentAt).not.toBeNull();
+    await appSubscriptionPixJob(pixJob, new AbortController().signal);
+    expect(outbox).toHaveLength(1);
+  });
+
+  test("item 11: ciclo antigo pago depois não limpa overdue posterior nem empurra nextDueAt; retentativa de aviso preserva oferta/ciclo originais", async () => {
+    const s = await seedShop();
+    // 1º aviso (pagamento.confirmado) recebe 200; 2º (assinatura.criada) falha com 500 para testar retentativa após troca de oferta/ciclo.
+    app.plan(s.path, [200, 500]);
+    const { sub } = await cardSubscription(s);
+    const origNextDue = sub.nextDueAt!;
+
+    // Retentativa de assinatura.criada após mudança da assinatura para anual: ainda envia plus_mensal / mensal (snapshot).
+    await withStore(s.storeId, (tx) => tx.update(appSubscription).set({ offerId: s.anual.id, cycle: "yearly", valueCents: 237_000 }).where(eq(appSubscription.id, sub.id)));
+    clock.now = new Date(clock.now.getTime() + 120_000);
+    await runAll();
+    const createdNotices = bodies(s).filter((m) => m.tipo === "assinatura.criada");
+    expect(createdNotices.length).toBeGreaterThanOrEqual(2);
+    expect(createdNotices.at(-1)!.dados).toMatchObject({ app_code: "plus_mensal", ciclo: "mensal" });
+
+    // Restaura ciclo mensal para testar ciclos vencidos fora de ordem.
+    await withStore(s.storeId, (tx) => tx.update(appSubscription).set({ offerId: s.mensal.id, cycle: "monthly", valueCents: 23_700 }).where(eq(appSubscription.id, sub.id)));
+    const jan = s.fake.chargeCycle(sub.asaasSubscriptionId!, "OVERDUE", "2027-01-01");
+    const feb = s.fake.chargeCycle(sub.asaasSubscriptionId!, "OVERDUE", "2027-02-01");
+    expect((await webhook(s, jan.id)).status).toBe(200);
+    expect((await webhook(s, feb.id)).status).toBe(200);
+    await runAll();
+    let [cur] = await subsOf(s.storeId);
+    expect(cur!.status).toBe("overdue");
+
+    // Pagar janeiro (ciclo antigo) enquanto fevereiro segue vencido: NÃO volta para active nem empurra nextDueAt!
+    s.fake.setStatus(jan.id, "CONFIRMED");
+    expect((await webhook(s, jan.id)).status).toBe(200);
+    await runAll();
+    [cur] = await subsOf(s.storeId);
+    expect(cur!.status).toBe("overdue");
+    expect(cur!.nextDueAt!.toISOString()).toBe(origNextDue.toISOString());
+  });
+
+  test("item 13: erros do provedor não vazam PII no cartão (cardErrorResponse, ensureAsaasCustomer) nem no postMessage (safeEmbedError)", async () => {
+    // cardErrorResponse nunca ecoa mensagem de provider_error.
+    const resp = cardErrorResponse(new ActionError("provider_error", "Erro Asaas: CPF 52998224725 e-mail fulano@exemplo.com"));
+    expect(resp.status).toBe(502);
+    expect(JSON.stringify(resp.body)).not.toContain("52998224725");
+    expect(JSON.stringify(resp.body)).not.toContain("fulano@exemplo.com");
+
+    // ensureAsaasCustomer não ecoa texto livre do Asaas (fora celular).
+    const s = await seedShop();
+    const r = await runAction(createPayment, api(s.storeId), pay());
+    const out = await runAction(checkoutStart, pub(s.storeId), startInput("plus-mensal", sessionOf(r.url), { method: "pix", expectedTotalCents: 23_700 }));
+    const [o] = await withStore(s.storeId, (tx) => tx.select().from(orders).where(eq(orders.id, out.orderId)));
+    s.fake.fail("POST /customers", 400, "CPF 52998224725 rejeitado para dra@exemplo.com", "invalid_cpfCnpj");
+    await expect(ensureAsaasCustomer({ storeId: s.storeId }, o!.customerId, { name: "Dra. Lima", phone: "11987654321", cpf: CPF })).rejects.toThrow(
+      CUSTOMER_PROVIDER_ERROR_MESSAGE,
+    );
+
+    // safeEmbedError mapeia para códigos/mensagens próprios e nunca ecoa texto livre.
+    expect(safeEmbedError("Este link de pagamento venceu. Volte ao app e tente de novo.")).toMatchObject({ codigo: "sessao_invalida" });
+    expect(safeEmbedError("O valor mudou: confira o resumo")).toMatchObject({ codigo: "valor_alterado" });
+    const leaked = safeEmbedError("Asaas 400: cpfCnpj 52998224725 inválido");
+    expect(leaked.codigo).toBe("erro_pagamento");
+    expect(leaked.mensagem).not.toContain("52998224725");
+    expect(leaked.mensagem).not.toContain("Asaas");
+  });
+
+  test("item 14: e-mail de renovação Pix usa storeSecretBaseUrl quando a loja tem domínio ativado pelo painel", async () => {
+    const s = await seedShop();
+    const domain = `painel-${s.storeId.slice(0, 8)}.loja.example.com`;
+    await t.ownerDb
+      .update(store)
+      .set({ domain, domainByPanel: true, domainToken: "t".repeat(32), domainActivatedAt: new Date(), domainProofOkAt: new Date() })
+      .where(eq(store.id, s.storeId));
+    const r = await runAction(createPayment, api(s.storeId), pay());
+    await startCheckout({ storeId: s.storeId }, startInput("plus-mensal", sessionOf(r.url), { method: "pix", renew: true, expectedTotalCents: 23_700 }));
+    const firstPix = [...s.fake.payments.values()].find((p) => p.billingType === "PIX")!;
+    s.fake.setStatus(firstPix.id, "RECEIVED");
+    expect((await webhook(s, firstPix.id)).status).toBe(200);
+    await runAll();
+    const cycle = [...s.fake.payments.values()].find((p) => p.subscription !== undefined)!;
+    expect((await webhook(s, cycle.id, "PAYMENT_CREATED")).status).toBe(200);
+    const [pixJob] = await t.ownerDb.select().from(job).where(and(eq(job.type, "app_subscription_pix"), eq(job.storeId, s.storeId)));
+    clock.now = new Date(Math.max(clock.now.getTime(), pixJob!.runAt.getTime() + 1000));
+    await runAll();
+    expect(outbox).toHaveLength(1);
+    // Domínio ativado pelo painel: o link do e-mail sai pelo host da plataforma, nunca pelo domínio da loja.
+    expect(outbox[0]!.text).toContain("http://localhost:3000/o/");
+    expect(outbox[0]!.text).not.toContain(domain);
+    expect(outbox[0]!.html).not.toContain(domain);
+  });
+
+  test("item 15: regeneratePixRedirectPath preserva embed=1 em sucesso e erro para sessão embutida", () => {
+    expect(regeneratePixRedirectPath("ord_123", { embed: true })).toBe("/o/ord_123?embed=1");
+    expect(regeneratePixRedirectPath("ord_123", { embed: true, pix: "limite" })).toBe("/o/ord_123?embed=1&pix=limite");
+    expect(regeneratePixRedirectPath("ord_123", { embed: true, pix: "erro" })).toBe("/o/ord_123?embed=1&pix=erro");
+    expect(regeneratePixRedirectPath("ord_123", { embed: false })).toBe("/o/ord_123");
+    expect(regeneratePixRedirectPath("ord_123", { embed: false, pix: "limite" })).toBe("/o/ord_123?pix=limite");
+  });
+
+  test("item 17: setOfferAppBilling exige ciclos complementares no par e checkoutAppSession expõe métodos da oferta par", async () => {
+    const s = await seedShop();
+    const outroMensal = await runAction(createOffer, panel(s.storeId), {
+      slug: "pro-mensal",
+      name: "Plano pro-mensal",
+      delivery: "app",
+      appCode: "pro_mensal",
+      productIds: [],
+      priceCents: 39_700,
+      methods: ["pix"],
+      pixMode: "asaas",
+    });
+    const outroAnual = await runAction(createOffer, panel(s.storeId), {
+      slug: "pro-anual",
+      name: "Plano pro-anual",
+      delivery: "app",
+      appCode: "pro_anual",
+      productIds: [],
+      priceCents: 397_000,
+      methods: ["pix", "card"],
+      pixMode: "asaas",
+    });
+    await runAction(setOfferAppBilling, panel(s.storeId), { id: outroMensal.id, cycle: "monthly", recurrence: "optional", quantity: null, pairOfferId: null });
+    // Mesmo ciclo (mensal + mensal) é rejeitado.
+    const outroMensal2 = await runAction(createOffer, panel(s.storeId), {
+      slug: "pro-mensal-2",
+      name: "Plano pro-mensal-2",
+      delivery: "app",
+      appCode: "pro_mensal_2",
+      productIds: [],
+      priceCents: 49_700,
+      methods: ["pix"],
+      pixMode: "asaas",
+    });
+    await expect(
+      runAction(setOfferAppBilling, panel(s.storeId), { id: outroMensal2.id, cycle: "monthly", recurrence: "optional", quantity: null, pairOfferId: outroMensal.id }),
+    ).rejects.toThrow(/ciclo complementar/i);
+
+    // Ciclo complementar (anual + mensal) é aceito e expõe métodos próprios de cada lado.
+    await runAction(setOfferAppBilling, panel(s.storeId), { id: outroAnual.id, cycle: "yearly", recurrence: "optional", quantity: null, pairOfferId: outroMensal.id });
+    const r = await runAction(createPayment, api(s.storeId), pay({ oferta: "pro-mensal" }));
+    const info = await runAction(checkoutAppSession, pub(s.storeId), { slug: "pro-mensal", sessionId: sessionOf(r.url) });
+    expect(info.plan.pair?.methods).toEqual(["pix", "card"]);
+    const infoReverse = await runAction(checkoutAppSession, pub(s.storeId), { slug: "pro-anual", sessionId: sessionOf(r.url) });
+    expect(infoReverse.plan.pair?.methods).toEqual(["pix"]);
   });
 });

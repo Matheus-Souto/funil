@@ -50,7 +50,7 @@ import {
 import { forgetLeadInput, nextLeadSend, readLeadOptOut, writeLeadOptOut } from "./lead-capture";
 import { checkoutTracking } from "./tracking";
 import type { AppSessionView } from "./app-gate";
-import { postToParent } from "../../(design)/embed-bridge";
+import { postToParent, safeEmbedError } from "../../(design)/embed-bridge";
 import a from "./app-checkout.module.css";
 import { Odometer, PeriodToggle } from "./motion";
 
@@ -229,6 +229,7 @@ export function CheckoutForm(props: {
   const pair = appSession?.plan.pair ?? null;
   const [slug, setSlug] = useState(offer.slug);
   const onPair = pair !== null && slug === pair.slug;
+  const activeMethods: Method[] = onPair ? pair.methods : offer.methods;
   const plan = appSession
     ? {
         cycle: onPair ? pair.cycle : appSession.plan.cycle,
@@ -250,6 +251,13 @@ export function CheckoutForm(props: {
   const router = useRouter();
   const hydrated = useHydrated();
   const [method, setMethod] = useState<Method>(props.initialMethod);
+  function selectSlug(nextSlug: string) {
+    setSlug(nextSlug);
+    const nextMethods = pair !== null && nextSlug === pair.slug ? pair.methods : offer.methods;
+    if (nextMethods.length > 0 && !nextMethods.includes(method)) {
+      setMethod(nextMethods.includes("pix") ? "pix" : nextMethods[0]!);
+    }
+  }
   const [withBump, setWithBump] = useState(false);
   // Cupom (D7): estado e regras em coupon-logic.ts. `couponBusy` trava o envio enquanto a prévia está no ar; `couponSeq`
   // descarta resposta de prévia que chegou depois de outra mais nova (bump marcado e desmarcado em sequência).
@@ -463,9 +471,9 @@ export function CheckoutForm(props: {
   const sessionField = appSession ? { sessionId: appSession.sessionId, ...(renew !== undefined ? { renew } : {}) } : {};
   const orderHref = (publicId: string) => `/o/${publicId}${embedOrigin ? "?embed=1" : ""}`;
 
-  // Embutido: toda mensagem de erro que o comprador vê também vai ao app (`erro`).
+  // Embutido: erro vai ao app sempre mapeado para código e mensagem próprios e seguros (nunca texto livre do provedor).
   useEffect(() => {
-    if (embedOrigin && formError) postToParent(embedOrigin, { tipo: "erro", mensagem: formError });
+    if (embedOrigin && formError) postToParent(embedOrigin, { tipo: "erro", ...safeEmbedError(formError) });
   }, [embedOrigin, formError]);
 
   function handleStartError(r: Extract<StartResult, { ok: false }>) {
@@ -617,7 +625,7 @@ export function CheckoutForm(props: {
       <Declined
         last4={declined.last4}
         total={total}
-        pixAvailable={offer.methods.includes("pix")}
+        pixAvailable={activeMethods.includes("pix")}
         busy={busy}
         onPix={() => {
           setDeclined(null);
@@ -753,9 +761,9 @@ export function CheckoutForm(props: {
             <span className={a.stepNum} aria-hidden="true">{plan.recurrence === "optional" ? 3 : 2}</span>
             Pagamento
           </legend>
-          <div className={a.methods} role="radiogroup" aria-label="Forma de pagamento" data-count={offer.methods.length}>
-            {offer.methods.includes("pix") ? <MethodOption value="pix" current={method} onSelect={setMethod} icon="pix" title="Pix" sub="Liberado na hora" /> : null}
-            {offer.methods.includes("card") ? <MethodOption value="card" current={method} onSelect={setMethod} icon="credit-card" title="Cartão" sub="Crédito" /> : null}
+          <div className={a.methods} role="radiogroup" aria-label="Forma de pagamento" data-count={activeMethods.length}>
+            {activeMethods.includes("pix") ? <MethodOption value="pix" current={method} onSelect={setMethod} icon="pix" title="Pix" sub="Liberado na hora" /> : null}
+            {activeMethods.includes("card") ? <MethodOption value="card" current={method} onSelect={setMethod} icon="credit-card" title="Cartão" sub="Crédito" /> : null}
           </div>
           {formError ? (
             <p className={s.alert} role="alert">
@@ -820,7 +828,7 @@ export function CheckoutForm(props: {
               </div>
               <Odometer value={brl(total)} className={a.compactTotal} />
             </section>
-            {periodOptions ? <PeriodToggle label="Período" options={periodOptions} value={slug} onChange={setSlug} /> : null}
+            {periodOptions ? <PeriodToggle label="Período" options={periodOptions} value={slug} onChange={selectSlug} /> : null}
             {steps}
           </form>
         </main>
@@ -835,7 +843,7 @@ export function CheckoutForm(props: {
             <p>Você está assinando pela {storeName}</p>
           </div>
           <div>
-            {periodOptions ? <PeriodToggle label="Período" options={periodOptions} value={slug} onChange={setSlug} /> : null}
+            {periodOptions ? <PeriodToggle label="Período" options={periodOptions} value={slug} onChange={selectSlug} /> : null}
             {priceBlock}
           </div>
           <div className={a.totals}>

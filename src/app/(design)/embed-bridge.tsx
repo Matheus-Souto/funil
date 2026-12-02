@@ -8,8 +8,9 @@
 //   { fonte: "funil", tipo: "erro", mensagem }  uma mensagem de erro apareceu para o comprador.
 // Nada de dado pessoal sai por aqui (o pedido é o id público, o mesmo do aviso).
 import { useEffect } from "react";
+export { safeEmbedError, type EmbedErrorCode, type SafeEmbedError } from "@/lib/apps/embed-error";
 
-export type EmbedEvent = { tipo: "pix_gerado" } | { tipo: "pago"; pedido: string } | { tipo: "erro"; mensagem: string };
+export type EmbedEvent = { tipo: "pix_gerado" } | { tipo: "pago"; pedido: string } | { tipo: "erro"; codigo: string; mensagem: string };
 
 /** Manda uma mensagem ao app que emoldura a página (só se a página está mesmo num iframe). */
 export function postToParent(origin: string, msg: { tipo: string; [k: string]: unknown }): void {

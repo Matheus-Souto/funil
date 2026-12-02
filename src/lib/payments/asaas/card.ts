@@ -16,7 +16,7 @@
 // permitir, conferimos no Asaas (GET /payments?externalReference=<pedido>): paga -> liquida pelo caminho do webhook;
 // em análise -> recusa; nenhuma -> segue; consulta falhou -> recusa (fail closed).
 import { createHash } from "node:crypto";
-import { and, eq, gt, lte, ne, or, sql } from "drizzle-orm";
+import { and, eq, gt, isNotNull, lte, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { alertSeller } from "@/lib/alerts";
 import { ActionError, runAction, type Ctx } from "@/lib/actions/core";
@@ -35,7 +35,7 @@ import { checkoutHostnames, verifyTurnstile, type TurnstileDeps } from "@/lib/pa
 import { storeCheckoutOrigins } from "@/lib/stores";
 import { cardExpiryValid, validCnpj } from "@/lib/validation/br";
 import { luhnValid, SANDBOX_TEST_CARD } from "@/lib/validation/card-number";
-import { asaasClientFor, asaasDueDate, centsToReais, type AsaasClient, type AsaasErrorDetails, type AsaasPayment, type CreatePaymentBody } from "./client";
+import { asaasClientFor, asaasDueDate, centsToReais, reaisToCents, type AsaasClient, type AsaasErrorDetails, type AsaasPayment, type CreatePaymentBody } from "./client";
 import { buyerOf, ensureAsaasCustomer } from "./pix";
 import { applyAsaasPayment, asaasPaymentInput, mapAsaasStatus } from "./webhook";
 
@@ -184,9 +184,9 @@ export async function payWithCard(
     const [existing] = await tx.select().from(cardAttempt).where(eq(cardAttempt.idempotencyKey, input.idempotencyKey));
     const [of] = await tx.select({ maxInstallments: offer.maxInstallments }).from(offer).where(eq(offer.id, o.offerId));
     const [c] = await tx.select().from(customer).where(eq(customer.id, o.customerId));
-    // Tentativa anterior de desfecho desconhecido, já fora da janela de bloqueio: exige conferir no Asaas.
-    const [unresolved] = await tx
-      .select({ id: cardAttempt.id })
+    // Tentativa anterior de desfecho desconhecido (ou com assinatura já criada no Asaas), já fora da janela de bloqueio: exige conferir no Asaas.
+    const unresolvedRows = await tx
+      .select({ id: cardAttempt.id, asaasSubscriptionId: cardAttempt.asaasSubscriptionId })
       .from(cardAttempt)
       .where(
         and(
@@ -194,16 +194,17 @@ export async function payWithCard(
           or(
             and(eq(cardAttempt.status, "error"), eq(cardAttempt.errorMessage, UNKNOWN)),
             and(eq(cardAttempt.status, "processing"), lte(cardAttempt.createdAt, new Date(t.getTime() - PROCESSING_STALE_MS))),
+            isNotNull(cardAttempt.asaasSubscriptionId),
           ),
         ),
-      )
-      .limit(1);
+      );
+    const knownSubIds = [...new Set(unresolvedRows.flatMap((r) => (r.asaasSubscriptionId ? [r.asaasSubscriptionId] : [])))];
     const [conn] = await tx
       .select({ config: integration.config })
       .from(integration)
       .where(and(eq(integration.storeId, storeId), eq(integration.kind, "asaas")));
     const sandbox = (conn?.config as { env?: unknown } | undefined)?.env !== "production";
-    return { o, existing, maxInstallments: of?.maxInstallments ?? 1, cust: c!, unresolved: unresolved !== undefined, sandbox };
+    return { o, existing, maxInstallments: of?.maxInstallments ?? 1, cust: c!, unresolved: unresolvedRows.length > 0, knownSubIds, sandbox };
   });
   const order = pre.o;
   if (pre.existing) return awaitAttempt(storeId, pre.existing, order.id, deps);
@@ -256,7 +257,7 @@ export async function payWithCard(
   // 2b. Tentativa anterior de desfecho desconhecido: confere no Asaas antes de arriscar uma segunda cobrança.
   if (pre.unresolved) {
     if (await recentlyBusy(storeId, order.id, t)) throw new ActionError("conflict", BUSY_MESSAGE);
-    if ((await reconcileWithAsaas(storeId, order.id, call.subscription)) === "paid") return approved();
+    if ((await reconcileWithAsaas(storeId, order.id, call.subscription, pre.knownSubIds)) === "paid") return approved();
   }
 
   // 3. Transação curta: trava o pedido e grava a tentativa.
@@ -332,14 +333,34 @@ export async function payWithCard(
   };
 
   let charged: AsaasPayment;
+  let createdSubscriptionId: string | null = null;
   try {
     charged = call.subscription
-      ? await subscribeWithCard(client, body, call.subscription, total, t)
+      ? await subscribeWithCard(client, body, call.subscription, total, t, async (asaasSubId) => {
+          createdSubscriptionId = asaasSubId;
+          // Persiste o id remoto assim que o POST responde: qualquer falha posterior exige reconciliação.
+          await withStore(storeId, (tx) =>
+            tx
+              .update(cardAttempt)
+              .set({ asaasSubscriptionId: asaasSubId })
+              .where(and(eq(cardAttempt.id, attempt.id), eq(cardAttempt.status, "processing"))),
+          );
+        })
       : await client.createPayment(body, { timeoutMs: CARD_TIMEOUT_MS });
   } catch (e) {
     // Só status e códigos de erro do Asaas: as descrições podem ecoar dados do cartão.
     const d = (e instanceof ActionError ? e.details : undefined) as Partial<AsaasErrorDetails> | undefined;
     const asaas = { status: d?.status ?? 0, errorCodes: d?.errorCodes ?? [] };
+    if (createdSubscriptionId !== null) {
+      // O POST /subscriptions já passou: nunca libera novo POST sem reconciliar a assinatura criada (mesmo em 404/429 no GET).
+      await closeAttempt(storeId, attempt.id, { status: "error", errorMessage: UNKNOWN, asaasSubscriptionId: createdSubscriptionId }, now());
+      log.warn("cartão: assinatura criada no Asaas mas a leitura da 1ª cobrança falhou; exige reconciliação", {
+        orderId: order.id,
+        attemptId: attempt.id,
+        asaas,
+      });
+      return unknown();
+    }
     if (asaas.status === 400 && asaas.errorCodes.some((c) => DECLINE_CODES.has(c))) {
       await closeAttempt(storeId, attempt.id, { status: "declined" }, now(), (tx) => enqueueDeclineNotice(tx, storeId, order.id, attempt.id));
       if (knownIp) await recordEvent(cardDeclineIpKey(ipKey), t);
@@ -368,11 +389,17 @@ export async function payWithCard(
   // 5. Transação curta: fecha a tentativa e aplica o resultado.
   try {
     const resolvedAt = now();
+    const minInstallmentCents = input.installments > 1 ? Math.floor(total / input.installments) : undefined;
     return await withStore(storeId, (tx) =>
-      applyCharge({ storeId, actor: { kind: "public" }, origin: "public", tx }, order.id, attempt.id, charged, resolvedAt),
+      applyCharge({ storeId, actor: { kind: "public" }, origin: "public", tx }, order.id, attempt.id, charged, resolvedAt, minInstallmentCents),
     );
   } catch (e) {
-    await closeAttempt(storeId, attempt.id, { status: "error", errorMessage: UNKNOWN }, now()).catch(() => undefined);
+    await closeAttempt(
+      storeId,
+      attempt.id,
+      { status: "error", errorMessage: UNKNOWN, ...(createdSubscriptionId ? { asaasSubscriptionId: createdSubscriptionId } : {}) },
+      now(),
+    ).catch(() => undefined);
     throw e;
   }
 }
@@ -403,7 +430,7 @@ async function recentlyBusy(storeId: string, orderId: string, t: Date): Promise<
  * (`applyAsaasPayment`: grava `payment` e `transitionOrder("paid")`) e devolve "paid"; em análise -> `conflict`;
  * nenhuma -> "none". Qualquer falha -> `conflict` com a mensagem de "verifique em instantes" (fail closed).
  */
-async function reconcileWithAsaas(storeId: string, orderId: string, sub?: CardSubscription): Promise<"paid" | "none"> {
+async function reconcileWithAsaas(storeId: string, orderId: string, sub?: CardSubscription, knownSubIds: readonly string[] = []): Promise<"paid" | "none"> {
   const failClosed = (e: unknown): never => {
     if (e instanceof ActionError && e.code === "conflict") throw e;
     log.warn("cartão: conferência no Asaas falhou; nova tentativa recusada", { orderId, error: e });
@@ -413,21 +440,25 @@ async function reconcileWithAsaas(storeId: string, orderId: string, sub?: CardSu
   let client: Awaited<ReturnType<typeof asaasClientFor>>;
   try {
     client = await withStore(storeId, (tx) => asaasClientFor(tx, storeId));
-    charges = sub ? await subscriptionCharges(client, sub.id) : await client.listPaymentsByExternalReference(orderId);
+    charges = sub ? await subscriptionCharges(client, sub.id, knownSubIds) : await client.listPaymentsByExternalReference(orderId);
   } catch (e) {
     return failClosed(e);
   }
   const paid = charges.find((c) => mapAsaasStatus(String(c.status)) === "paid");
   if (paid && sub) {
     // Cobrança paga de uma assinatura de tentativa anterior: liquida o pedido pelo caminho da aprovação (o papel `card`
-    // não lê as assinaturas do funil; o webhook do app faz o resto).
+    // não lê as assinaturas do funil; o webhook do app faz o resto). Confere o valor antes de liberar.
     try {
-      await withStore(storeId, (tx) => applyCharge({ storeId, actor: { kind: "system" }, origin: "system", tx }, orderId, null, paid, new Date()));
-      log.info("cartão: assinatura de tentativa anterior estava paga; pedido liquidado pela conferência", { orderId, paymentId: paid.id });
-      return "paid";
+      const res = await withStore(storeId, (tx) => applyCharge({ storeId, actor: { kind: "system" }, origin: "system", tx }, orderId, null, paid, new Date()));
+      if (res.status === "approved") {
+        log.info("cartão: assinatura de tentativa anterior estava paga; pedido liquidado pela conferência", { orderId, paymentId: paid.id });
+        return "paid";
+      }
     } catch (e) {
       return failClosed(e);
     }
+    // Paga, mas o pedido não liberou (ex.: valor divergente/menor): não arrisca outra cobrança.
+    throw new ActionError("conflict", UNKNOWN_MESSAGE);
   }
   if (paid) {
     try {
@@ -450,12 +481,25 @@ async function reconcileWithAsaas(storeId: string, orderId: string, sub?: CardSu
 
 /**
  * Cobranças das assinaturas do Asaas criadas por tentativas anteriores deste pedido (pelo `externalReference` = id da
- * assinatura do funil). Assinatura que ficou sem cobrança paga nem em aberto (tentativa que não cobrou) é removida no
- * Asaas antes da nova tentativa: senão sobraria uma assinatura que cobra o cartão anterior todo ciclo.
+ * assinatura do funil e pelos ids remotos persistidos em `card_attempt`). Assinatura que ficou sem cobrança paga nem
+ * em aberto (tentativa que não cobrou) é removida no Asaas antes da nova tentativa: senão sobraria uma assinatura que
+ * cobra o cartão anterior todo ciclo.
  */
-async function subscriptionCharges(client: AsaasClient, subscriptionId: string): Promise<AsaasPayment[]> {
+async function subscriptionCharges(client: AsaasClient, subscriptionId: string, knownSubIds: readonly string[] = []): Promise<AsaasPayment[]> {
+  const byId = new Map<string, { id: string; deleted?: boolean }>();
+  for (const s of await client.listSubscriptionsByExternalReference(subscriptionId)) byId.set(s.id, s);
+  for (const id of knownSubIds) {
+    if (byId.has(id)) continue;
+    try {
+      const s = await client.getSubscription(id);
+      byId.set(s.id, s);
+    } catch (e) {
+      if (e instanceof ActionError && e.code === "provider_error" && (e.details as { status?: unknown } | undefined)?.status === 404) continue;
+      throw e;
+    }
+  }
   const out: AsaasPayment[] = [];
-  for (const s of await client.listSubscriptionsByExternalReference(subscriptionId)) {
+  for (const s of byId.values()) {
     if (s.deleted === true) continue;
     const charges = await client.listSubscriptionPayments(s.id);
     const alive = charges.some((c) => mapAsaasStatus(String(c.status)) === "paid" || OPEN_STATUSES.has(String(c.status)));
@@ -493,7 +537,14 @@ async function countStoreDecline(storeId: string, t: Date): Promise<void> {
  * ligada por ele, nunca ao 1º pedido). Devolve a 1ª cobrança, que liquida o pedido como uma cobrança avulsa. O cartão
  * vai só no corpo da criação; os erros do Asaas saem opacos (o cliente já trata o corpo com cartão assim).
  */
-async function subscribeWithCard(client: AsaasClient, body: CreatePaymentBody, sub: CardSubscription, totalCents: number, t: Date): Promise<AsaasPayment> {
+async function subscribeWithCard(
+  client: AsaasClient,
+  body: CreatePaymentBody,
+  sub: CardSubscription,
+  totalCents: number,
+  t: Date,
+  onCreated: (asaasSubscriptionId: string) => Promise<void>,
+): Promise<AsaasPayment> {
   const created = await client.createSubscription(
     {
       customer: body.customer,
@@ -508,21 +559,40 @@ async function subscribeWithCard(client: AsaasClient, body: CreatePaymentBody, s
     },
     { timeoutMs: CARD_TIMEOUT_MS },
   );
+  await onCreated(created.id);
   const [first] = await client.listSubscriptionPayments(created.id);
   // Sem a 1ª cobrança agora: resultado desconhecido (o webhook dela liquida o pedido pela assinatura).
   if (!first) throw new ActionError("provider_error", "Assinatura sem a primeira cobrança", { status: 0, errorCodes: [] } satisfies AsaasErrorDetails);
   return { ...first, subscription: created.id };
 }
 
-async function applyCharge(ctx: Ctx, orderId: string, attemptId: string | null, charged: AsaasPayment, resolvedAt: Date): Promise<CardResult> {
+async function applyCharge(
+  ctx: Ctx,
+  orderId: string,
+  attemptId: string | null,
+  charged: AsaasPayment,
+  resolvedAt: Date,
+  minInstallmentCents?: number,
+): Promise<CardResult> {
   const { tx, storeId } = ctx;
   const [o] = await tx.select().from(orders).where(eq(orders.id, orderId)).for("update");
   const paid = mapAsaasStatus(String(charged.status)) === "paid";
   const installment = typeof charged.installment === "string" && charged.installment ? charged.installment : null;
+  const subscription = typeof charged.subscription === "string" && charged.subscription ? charged.subscription : null;
+  const rawValue = Number(charged.value);
+  const chargedCents = Number.isFinite(rawValue) ? reaisToCents(rawValue) : -1;
+  const expectedMin = installment === null ? o!.totalCents : (minInstallmentCents ?? 1);
+  const underpaid = paid && chargedCents < expectedMin;
   if (attemptId !== null) {
     await tx
       .update(cardAttempt)
-      .set({ status: paid ? "approved" : "error", asaasPaymentId: charged.id, errorMessage: paid ? null : UNKNOWN, resolvedAt })
+      .set({
+        status: paid && !underpaid ? "approved" : "error",
+        asaasPaymentId: charged.id,
+        ...(subscription ? { asaasSubscriptionId: subscription } : {}),
+        errorMessage: paid && !underpaid ? null : UNKNOWN,
+        resolvedAt,
+      })
       .where(eq(cardAttempt.id, attemptId));
   }
 
@@ -535,11 +605,14 @@ async function applyCharge(ctx: Ctx, orderId: string, attemptId: string | null, 
   // decide se a cobrança libera no app ou gera um alerta de reembolso.
   const latePayment = o!.status === "expired";
   // Pedido já pago por outra cobrança (ex.: uma tentativa anterior de resultado desconhecido): pagamento em dobro.
-  const duplicate = paid && !known && o!.status !== "pending" && !latePayment;
-  // Renovação automática: o id da assinatura do Asaas fica na cobrança (o worker do app ativa a assinatura por ele).
-  const subscription = typeof charged.subscription === "string" && charged.subscription ? charged.subscription : null;
+  const duplicate = paid && !underpaid && !known && o!.status !== "pending" && !latePayment;
   if (!known) {
-    const rawInfo = { ...(installment ? { installment } : {}), ...(duplicate ? { duplicate: true } : {}), ...(subscription ? { subscription } : {}) };
+    const rawInfo = {
+      ...(installment ? { installment } : {}),
+      ...(duplicate ? { duplicate: true } : {}),
+      ...(subscription ? { subscription } : {}),
+      ...(underpaid ? { underpaid: true } : {}),
+    };
     await tx
       .insert(payment)
       .values({
@@ -548,10 +621,19 @@ async function applyCharge(ctx: Ctx, orderId: string, attemptId: string | null, 
         provider: "asaas",
         providerId: charged.id,
         status: String(charged.status),
-        amountCents: o!.totalCents,
+        amountCents: underpaid ? Math.max(0, chargedCents) : o!.totalCents,
         raw: Object.keys(rawInfo).length > 0 ? rawInfo : null,
       })
       .onConflictDoNothing();
+  }
+  if (underpaid) {
+    log.warn("cartão: cobrança do Asaas abaixo do total; pedido não liberado", {
+      orderId,
+      paymentId: charged.id,
+      paid: chargedCents,
+      total: o!.totalCents,
+    });
+    return unknown();
   }
   if (duplicate) {
     log.warn("pagamento em dobro: cartão aprovado em pedido já resolvido; devolver ao comprador", {
@@ -575,14 +657,19 @@ async function applyCharge(ctx: Ctx, orderId: string, attemptId: string | null, 
 async function closeAttempt(
   storeId: string,
   id: string,
-  set: { status: "declined" | "error"; errorMessage?: string },
+  set: { status: "declined" | "error"; errorMessage?: string; asaasSubscriptionId?: string },
   resolvedAt: Date,
   onClosed?: (tx: Tx) => Promise<void>,
 ): Promise<void> {
   await withStore(storeId, async (tx) => {
     const closed = await tx
       .update(cardAttempt)
-      .set({ status: set.status, errorMessage: set.errorMessage ?? null, resolvedAt })
+      .set({
+        status: set.status,
+        errorMessage: set.errorMessage ?? null,
+        ...(set.asaasSubscriptionId ? { asaasSubscriptionId: set.asaasSubscriptionId } : {}),
+        resolvedAt,
+      })
       .where(and(eq(cardAttempt.id, id), eq(cardAttempt.status, "processing")))
       .returning({ id: cardAttempt.id });
     if (closed.length > 0 && onClosed) await onClosed(tx);
