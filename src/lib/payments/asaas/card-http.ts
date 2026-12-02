@@ -22,7 +22,11 @@ const STATUS: Record<ActionErrorCode, number> = {
  */
 export function cardErrorResponse(e: unknown): { status: number; body: object } {
   if (e instanceof ActionError) {
-    // Mensagens de ActionError deste fluxo são nossas (as do Asaas no cartão são opacas); detalhes só se seguros.
+    // Erros do provedor nunca ecoam a mensagem livre (pode conter PII ou texto do Asaas).
+    if (e.code === "provider_error") {
+      return { status: STATUS.provider_error, body: { error: "provider_error", message: INTERNAL_MESSAGE } };
+    }
+    // Demais ActionErrors deste fluxo têm mensagens nossas; detalhes só se seguros.
     const extra =
       e.code === "invalid_input" && Array.isArray(e.details)
         ? { fields: (e.details as { path?: unknown }[]).map((d) => d.path) }

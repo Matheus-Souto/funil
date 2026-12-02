@@ -72,6 +72,8 @@ describe("classificação", () => {
     }
     expect(Object.keys(MCP_EXCLUDED).sort()).toEqual([
       "approvals.request",
+      "apps.cancelSubscription",
+      "apps.changeSubscription",
       "apps.createPayment",
       "apps.registerTrial",
       "apps.resendNotice",
@@ -242,7 +244,8 @@ describe("classificação", () => {
     const keys = [
       "active", "appCode", "bump", "bumpLabel", "bumpPriceCents", "createdAt", "delivery", "id", "maxInstallments", "methods", "name",
       "pixMode", "pixelId", "priceCents", "products", "slug", "thankYouText",
-    ];
+      "cycle", "recurrence", "quantityMin", "quantityMax", "priceTiers", "pairOfferId",
+    ].sort();
     const list = tool("reader", "offers_list").project([row]) as Record<string, unknown>[];
     expect(Object.keys(list[0]!).sort()).toEqual(keys);
     expect(list[0]).toMatchObject({ delivery: "app", appCode: "start_anual", products: [ref], bump: { products: [ref], priceCents: 100, label: null } });

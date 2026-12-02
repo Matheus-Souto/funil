@@ -312,7 +312,7 @@ describe("POST /api/integracao/v1/pagamentos: o ?s= (segredo) nunca sai por dom�
 });
 
 describe("POST /api/integracao/v1/pagamentos", () => {
-  test("201 { url, expira_em } na sessão nova, 200 na repetida; 404 oferta; 422 com o campo", async () => {
+  test("201 { url, expira_em, total_centavos } na sessão nova, 200 na repetida; 404 oferta; 422 com o campo", async () => {
     const s = await seedAppStore();
     const { token, hash, last4 } = mintMcpToken(s.storeId);
     await t.ownerDb.insert(mcpToken).values({ storeId: s.storeId, name: "App", role: "integration", tokenHash: hash, last4 });
@@ -321,7 +321,7 @@ describe("POST /api/integracao/v1/pagamentos", () => {
     const first = await call(payment());
     expect(first.status).toBe(201);
     const body = (await first.json()) as { url: string; expira_em: string };
-    expect(Object.keys(body).sort()).toEqual(["expira_em", "url"]);
+    expect(Object.keys(body).sort()).toEqual(["expira_em", "total_centavos", "url"]);
     expect(body.url).toStartWith(`https://${s.domain}/c/start-anual?s=`);
     const again = await call(payment());
     expect(again.status).toBe(200);
@@ -496,6 +496,10 @@ describe("checkout.appSession (página /c/<slug>?s=<id>)", () => {
       buyerName: "Ana Souza",
       buyerEmail: "ana.souza@escritorio.com.br",
       hasPhone: true,
+      quantity: null,
+      embedOrigin: null,
+      upgrade: null,
+      plan: { cycle: null, recurrence: "none", pair: null },
     });
     for (const [label, slug, sid, now] of [
       ["outra oferta", "plus-anual", id, undefined],
@@ -667,14 +671,14 @@ describe("privacidade do link (?s=)", () => {
     expect(await appGate(s.storeId, "start-anual", "app", id)).toMatchObject({ session: { sessionId: id, name: "Ana Souza" } });
   });
 
-  test("Referrer-Policy: strict-origin no /c com s e em /o (só a origem; o Origin do POST nativo continua); checkout comum sem a política", () => {
+  test("Referrer-Policy: strict-origin no /c com s e em /o (só a origem; o Origin do POST nativo continua); checkout comum sem a política", async () => {
     const q = (x: string) => new URLSearchParams(x);
     expect(buyerReferrerPolicy("/c/start-anual", q("s=abc"))).toBe("strict-origin");
     expect(buyerReferrerPolicy("/o/pedido", q(""))).toBe("strict-origin");
     expect(buyerReferrerPolicy("/c/guia", q("utm_source=ig"))).toBeNull();
-    expect(proxy(new NextRequest("http://127.0.0.1:3000/c/start-anual?s=abc")).headers.get("referrer-policy")).toBe("strict-origin");
-    expect(proxy(new NextRequest("http://127.0.0.1:3000/o/abc")).headers.get("referrer-policy")).toBe("strict-origin");
-    expect(proxy(new NextRequest("http://127.0.0.1:3000/c/guia")).headers.get("referrer-policy")).toBeNull();
+    expect((await proxy(new NextRequest("http://127.0.0.1:3000/c/start-anual?s=abc"))).headers.get("referrer-policy")).toBe("strict-origin");
+    expect((await proxy(new NextRequest("http://127.0.0.1:3000/o/abc"))).headers.get("referrer-policy")).toBe("strict-origin");
+    expect((await proxy(new NextRequest("http://127.0.0.1:3000/c/guia"))).headers.get("referrer-policy")).toBeNull();
   });
 });
 

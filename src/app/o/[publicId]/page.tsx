@@ -4,9 +4,12 @@ import { notFound } from "next/navigation";
 import { getOrderPublic, type OrderPublic } from "@/lib/checkout";
 import { getStoreAddr } from "@/lib/stores";
 import { brl, dateTimeSP, splitUniqueAmount, validUntilSP } from "@/lib/format";
-import { getStoreBrandColor, resolveStore } from "@/lib/stores";
+import { runAction } from "@/lib/actions/core";
+import { checkoutEmbedAncestors } from "@/lib/apps/embed";
+import { getStoreCheckoutLook, resolveStore } from "@/lib/stores";
 import s from "../../(design)/buyer.module.css";
 import { Icon } from "../../(design)/icons";
+import { EmbedBridge, type EmbedEvent } from "../../(design)/embed-bridge";
 import { BuyerShell } from "../../(design)/shell";
 import { APP_ACCESS_TEXT } from "../../c/[slug]/texts";
 import { regeneratePixAction } from "./actions";
@@ -27,7 +30,8 @@ export default async function OrderPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const { publicId } = await params;
-  const pixNotice = (await searchParams).pix;
+  const sp = await searchParams;
+  const pixNotice = sp.pix;
   const store = await resolveStore((await headers()).get("host") ?? "");
   if (!store) notFound();
   const found = await getOrderPublic(store.id, publicId);
@@ -35,11 +39,25 @@ export default async function OrderPage({
   // Com domínio ativado pelo painel, os links que levam a sessão do app (`?s=`) saem pelo host da plataforma, nunca pelo
   // domínio da loja (que pode mudar de dono): ver `novaTentativaOrigemDe`.
   const addr = await getStoreAddr(store.id);
-  const order: PageOrder = { ...found, novaTentativaOrigem: addr ? novaTentativaOrigemDe(addr) : null };
-  const brandColor = await getStoreBrandColor(store.id);
+  // Checkout embutido: só o pedido de uma sessão embutida (a mesma regra da CSP); o `postMessage` vai à origem do retorno.
+  const embedOrigin =
+    sp.embed === "1" && found.app?.returnUrl
+      ? (() => {
+          const origin = new URL(found.app.returnUrl).origin;
+          return runAction(checkoutEmbedAncestors, { storeId: store.id, actor: { kind: "public" }, origin: "public" }, { publicId }).then((anc) =>
+            anc.includes(origin) ? origin : null,
+          );
+        })()
+      : null;
+  const resolvedEmbedOrigin = await embedOrigin;
+  const order: PageOrder = { ...found, novaTentativaOrigem: addr ? novaTentativaOrigemDe(addr) : null, embed: resolvedEmbedOrigin !== null };
+  const { brandColor, theme } = await getStoreCheckoutLook(store.id);
+  const event: EmbedEvent | null =
+    order.status === "paid" ? { tipo: "pago", pedido: publicId } : order.status === "pending" && order.pix ? { tipo: "pix_gerado" } : null;
 
   return (
-    <BuyerShell storeName={store.name} brandColor={brandColor}>
+    <BuyerShell storeName={store.name} brandColor={brandColor} theme={theme} embed={resolvedEmbedOrigin !== null}>
+      {resolvedEmbedOrigin ? <EmbedBridge origin={resolvedEmbedOrigin} event={event} /> : null}
       {order.status === "pending" ? <OrderLive publicId={publicId} status={order.status} sessionClosed={order.app?.sessionClosed ?? null} /> : null}
       <OrderBody order={order} storeName={store.name} publicId={publicId} pixNotice={typeof pixNotice === "string" ? pixNotice : undefined} />
     </BuyerShell>
@@ -217,7 +235,7 @@ function AsaasPix({ order, storeName, publicId, pixNotice }: { order: PageOrder;
             {app && !order.app?.sessionId ? (
               <BackToApp order={order} />
             ) : (
-              <form action={regeneratePixAction.bind(null, publicId)}>
+              <form action={regeneratePixAction.bind(null, publicId, order.embed === true)}>
                 <button type="submit" className={`${s.btn} ${s.btnLg} ${s.btnFull} ${s.mt12}`}>
                   <Icon name="refresh-cw" size={20} />
                   Gerar novo código Pix
@@ -319,7 +337,7 @@ function ThankYou({ order, storeName, publicId }: { order: PageOrder; storeName:
               </p>
             </div>
           </div>
-          {order.app?.returnUrl ? (
+          {order.app?.returnUrl && !order.embed ? (
             <a className={`${s.btn} ${s.btnLg} ${s.btnFull} ${s.mt12}`} href={order.app.returnUrl}>
               Voltar ao app
             </a>
@@ -373,12 +391,12 @@ function ThankYou({ order, storeName, publicId }: { order: PageOrder; storeName:
   );
 }
 
-/** Pedido de app sem sessão utilizável: nova tentativa só pelo app (com o botão de volta quando o app mandou o retorno). */
+/** Pedido de app sem sessão utilizável: nova tentativa só pelo app (com o botão de volta fora do modo embutido). */
 function BackToApp({ order }: { order: PageOrder }) {
   return (
     <>
       <p className={`${s.p0} ${s.muted}`}>Para pagar de novo, abra o pagamento outra vez pelo app.</p>
-      {order.app?.returnUrl ? (
+      {order.app?.returnUrl && !order.embed ? (
         <a className={`${s.btn} ${s.btnLg} ${s.btnFull}`} href={order.app.returnUrl}>
           Voltar ao app
         </a>
@@ -387,7 +405,7 @@ function BackToApp({ order }: { order: PageOrder }) {
   );
 }
 
-/** Pedido de app pendente com a sessão encerrada: só o desfecho e "Voltar ao app" (sem QR, código nem botões de pagar). */
+/** Pedido de app pendente com a sessão encerrada: só o desfecho e "Voltar ao app" fora do modo embutido (sem QR, código nem botões de pagar). */
 function AppSessionClosed({ order, closed }: { order: PageOrder; closed: "paid" | "expired" }) {
   const paid = closed === "paid";
   return (
@@ -407,7 +425,7 @@ function AppSessionClosed({ order, closed }: { order: PageOrder; closed: "paid" 
           )}
         </p>
       </div>
-      {order.app?.returnUrl ? (
+      {order.app?.returnUrl && !order.embed ? (
         <section className={`${s.card} ${s.actions}`}>
           <a className={`${s.btn} ${s.btnLg} ${s.btnFull}`} href={order.app.returnUrl}>
             Voltar ao app

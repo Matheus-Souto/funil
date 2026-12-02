@@ -18,6 +18,7 @@ Sumário:
 8. [O que o app faz em cada aviso](#8-o-que-o-app-faz-em-cada-aviso)
 9. [Ambiente de teste](#9-ambiente-de-teste)
 10. [Lista de conferência antes da produção](#10-lista-de-conferência-antes-da-produção)
+11. [Planos que renovam, créditos por quantidade, troca de plano e checkout embutido](#11-planos-que-renovam-créditos-por-quantidade-troca-de-plano-e-checkout-embutido)
 
 Nos exemplos, `checkout.loja-exemplo.com.br` é o endereço do checkout da loja no funil e `app.exemplo.com.br` é o app.
 `<CHAVE_DA_LOJA>` e `<SEGREDO_DO_WEBHOOK>` são valores que você copia do painel (seção 2). Nenhum valor deste documento
@@ -122,6 +123,9 @@ Cada coisa que o app vende vira uma **oferta de app** no funil (entrega "app", e
 - o preço. A oferta de app é sempre à vista (sem parcelamento), sem cupom e sem produto adicional;
 - as formas de pagamento: Pix (sempre pelo Asaas), cartão, ou os dois. O cartão só aparece se o serviço de cartão da
   instalação do funil estiver disponível; uma oferta só de cartão, sem ele, não abre.
+
+- a **cobrança no app** (cartão "Cobrança no app" da oferta, seção 11.1): o ciclo do plano (mensal ou anual), a
+  renovação automática opcional, a oferta par (Mensal ⇄ Anual) ou o preço por quantidade com faixas.
 
 Combine com quem administra a loja a lista de ofertas, endereços, códigos e preços: o app precisa da mesma tabela de
 `app_code` (seção 8).
@@ -297,6 +301,9 @@ O servidor do app chama quando a pessoa clica em pagar, e redireciona o navegado
 | `nome` | sim | Nome do comprador, 2 a 120 caracteres. Aparece travado no checkout. |
 | `telefone` | não | Celular com DDD (ex.: `11987654321`; aceita máscara e `+55`). Se vier inválido, `422` (`"Celular com DDD, ex.: 11987654321"`). Se não vier, o checkout pede. |
 | `origem` | não | Os mesmos campos do teste (seção 6). Se vier **qualquer** campo, a origem deste pagamento é a que veio; se não vier nada, o funil usa a origem guardada no teste da conta. |
+| `quantidade` | em oferta de quantidade | Inteiro. Obrigatório em oferta de quantidade e proibido nas outras (`422`). Fora do mínimo e do máximo da oferta, `422`. O total é calculado pelo funil (seção 11.2). |
+| `embutido` | não | `true`: o checkout pode abrir num iframe do app (seção 11.5). Exige `retorno` num dos **Hosts de retorno**. |
+| `upgrade` | não | `{ valor_centavos, assinatura }`: troca para um plano maior, cobrando a diferença proporcional (seção 11.4). |
 | `retorno` | não | Para onde o botão **Voltar ao app** das páginas do funil leva (seção 5.4). URL `https`, sem usuário e senha, até 2048 caracteres, com host igual ao do checkout da loja ou a um dos **Hosts de retorno** (seção 2.2). Host fora da lista (ou com porta diferente da padrão) dá `422` no campo `retorno`. O funil grava a URL normalizada (como `new URL(retorno).href`: host em minúsculas, `:443` removido), e é essa que o botão usa. |
 
 Recomendação para a `origem`: **não mande** no pagamento, a menos que a conta não tenha passado pelo `POST /testes`
@@ -315,8 +322,8 @@ O que acontece:
   comparada como o funil a guarda: espaços nas pontas e campos vazios são ignorados, e os UTMs, o `fbclid` (até 500
   caracteres), o `ref` e o `fbp` têm de ser iguais. O `fbc` enviado é comparado direto; sem ele, o funil monta um `fbc`
   a partir do `fbclid` (usando os primeiros 400 caracteres e a hora da criação), e esse `fbc` montado vale como igual
-  mesmo com a hora diferente. Assim um clique duplo ou uma nova tentativa de rede não cria
-  dois links. Mudou algum desses campos (inclusive outra campanha ou outro clique), ou passou de 2 minutos: sessão nova,
+  mesmo com a hora diferente. A `quantidade`, o `embutido` e o `upgrade` também entram na comparação. Assim um
+  clique duplo ou uma nova tentativa de rede não cria dois links. Mudou algum desses campos (inclusive outra campanha ou outro clique), ou passou de 2 minutos: sessão nova,
   `201`.
 
 ### 5.2 Exemplo
@@ -340,9 +347,12 @@ Sessão nova (`201 Created`):
 ```json
 {
   "url": "https://checkout.loja-exemplo.com.br/c/start-anual?s=8e2d4c1a-7b3f-4a9e-b5c6-0d1e2f3a4b5c",
-  "expira_em": "2026-12-04T14:05:00.000Z"
+  "expira_em": "2026-12-04T14:05:00.000Z",
+  "total_centavos": 49700
 }
 ```
+
+`total_centavos` é o que o checkout vai cobrar: o preço da oferta, o total das faixas (quantidade) ou o valor do upgrade.
 
 A mesma chamada em até 2 minutos, enquanto a sessão ainda não tem pedido (`200 OK`): o mesmo corpo, com a mesma `url`.
 
@@ -567,6 +577,15 @@ Todo aviso tem a mesma forma:
 | `pago_em` | texto ou `null` | Quando o pagamento se confirmou (ISO 8601). |
 | `sequencia` | inteiro | Ordem do aviso dentro do pedido: 1, 2, 3... (seção 7.5). |
 | `valor_estornado_centavos` | inteiro | Só em `pagamento.reembolso_parcial`: total devolvido até aqui. |
+| `quantidade` | inteiro ou `null` | Oferta de quantidade: quantos itens o pedido comprou (seção 11.2). |
+| `assinatura` | texto ou `null` | Id público da assinatura (`ass_…`) quando o pedido é de uma renovação automática (o 1º ou um ciclo). |
+| `renovacao` | booleano | `true` na cobrança de um ciclo depois do primeiro. |
+| `upgrade` | booleano | `true` no pagamento da diferença de uma troca para um plano maior (seção 11.4). |
+| `periodo_fim` | texto ou `null` | Até quando este pagamento cobre o plano: o ciclo da oferta a partir do `pago_em`. `null` sem ciclo, sem pagamento ou no upgrade. |
+
+Os campos `quantidade`, `assinatura`, `renovacao`, `upgrade` e `periodo_fim` estão sempre presentes (nulos ou `false`
+quando não se aplicam): um app que não usa a seção 11 pode ignorá-los. Os avisos `assinatura.*` têm outro formato
+(seção 11.3).
 
 Os `dados` descrevem o pedido como ele foi pago: não mudam com o estado atual (uma confirmação que chega atrasada,
 depois do reembolso, continua sendo a confirmação). O aviso nunca leva e-mail, nome, telefone nem CPF/CNPJ: o app já
@@ -581,6 +600,10 @@ Tipos:
 | `pagamento.reembolso_parcial` | Parte do valor foi devolvida direto no Asaas (o painel do funil não oferece reembolso parcial em pedido de app). O pedido continua pago. Sai um aviso novo cada vez que o total devolvido **aumenta**. |
 | `pagamento.contestado` | O comprador contestou o pagamento no cartão (chargeback). |
 | `pagamento.restabelecido` | A contestação foi resolvida a favor da loja: o pagamento voltou a valer. |
+| `assinatura.criada` | O comprador escolheu renovação automática e o 1º pagamento confirmou (seção 11.3). |
+| `assinatura.atrasada` | A cobrança de um ciclo venceu sem pagamento. |
+| `assinatura.cancelada` | A renovação acabou (`motivo`: `app`, `vendedor`, `comprador` ou `inadimplencia`). |
+| `assinatura.alterada` | Troca de plano aplicada (upgrade) ou agendada (downgrade): `app_code` novo e `a_partir_de`. |
 | `ping` | Só pelo botão **Enviar teste** do painel. `dados` vazio; não tem novas tentativas. |
 
 Todo aviso de um pedido vem depois do `pagamento.confirmado` dele: o funil garante que a confirmação exista antes de
@@ -971,3 +994,136 @@ App:
       para o anterior durante a troca.
 - [ ] Nenhum dado pessoal (e-mail, nome, telefone) em log do lado do app ao chamar o funil ou receber avisos.
 - [ ] Roteiro da seção 9 executado na loja de teste.
+
+---
+
+## 11. Planos que renovam, créditos por quantidade, troca de plano e checkout embutido
+
+Tudo nesta seção é opcional e não muda o que vem antes: um app que não usa nada daqui continua igual.
+
+### 11.1 Configuração da oferta
+
+No painel, a oferta de app ganha o cartão **Cobrança no app**:
+
+| Campo | O que faz |
+|---|---|
+| **Ciclo do plano** | `Mensal` ou `Anual`: quanto tempo um pagamento cobre. Vai no aviso como `periodo_fim`. Sem ciclo: pacote (créditos, plano avulso). Não muda depois da primeira venda. |
+| **Renovação automática** | Só com ciclo. O comprador escolhe no checkout entre **Renovação automática** (marcada) e **Pagar só este período**. |
+| **Oferta par** | A oferta do outro período do mesmo plano (ex.: `plus-mensal` ⇄ `plus-anual`). O checkout mostra o seletor Mensal/Anual e a sessão vale para as duas; o aviso traz o `app_code` da que foi paga. |
+| **Preço por quantidade** | Só sem ciclo. Quantidade mínima e máxima e as faixas `a partir de N → preço de cada`. |
+
+### 11.2 Créditos por quantidade
+
+O app manda `quantidade` no `POST /pagamentos`. O preço de cada item é o da **maior faixa alcançada** e o total é
+`quantidade × preço da faixa`, calculado pelo funil (centavos inteiros). Exemplo com as faixas `1 → R$ 5,90`,
+`25 → R$ 5,48`, `50 → R$ 4,94`: 25 créditos = R$ 137,00; 50 créditos = R$ 247,00. O pedido e o aviso levam a
+`quantidade`; o app credita essa quantidade. Se as faixas mudarem com a página aberta, o checkout recusa com "O valor
+mudou" e mostra o valor novo, como no preço alterado (seção 5.3).
+
+### 11.3 Renovação automática (assinaturas)
+
+- **Cartão:** o funil cria a assinatura no Asaas (`CREDIT_CARD`) com a 1ª cobrança na hora. O cartão fica guardado no
+  **Asaas**, nunca no funil. A cada ciclo, o Asaas cobra o cartão e o funil avisa.
+- **Pix:** o 1º pagamento é o Pix de sempre. Confirmado, o funil cria a assinatura Pix no Asaas com o 1º vencimento no
+  fim do período pago. A cada ciclo, o funil manda ao comprador, por e-mail (o provedor de e-mail da loja), o link do
+  pedido com o QR Code e o copia e cola, até 5 dias antes do vencimento. O WhatsApp fica com o app.
+- **Cada ciclo pago vira um pedido novo**, com o seu `pagamento.confirmado` (`renovacao: true`, `assinatura`,
+  `periodo_fim`). Reembolso e contestação seguem por pedido.
+- **Ciclo vencido** (Pix não pago, cartão recusado): o pedido do ciclo expira e sai `assinatura.atrasada`. Se o
+  comprador pagar depois, o pedido é pago e a assinatura volta a valer.
+
+Avisos `assinatura.*` (sem pedido; a `sequencia` é por assinatura):
+
+```jsonc
+{ "id": "evt_…", "tipo": "assinatura.criada", "criado_em": "2026-12-04T13:12:41.002Z",
+  "dados": { "conta": "3f0c2a9e-…", "pedido": null, "assinatura": "ass_Qm4vT9…", "app_code": "plus_mensal",
+             "metodo": "cartao", "ciclo": "mensal", "proxima_cobranca": "2027-01-04T13:12:39.870Z", "sequencia": 1 } }
+```
+
+| Campo | O que é |
+|---|---|
+| `assinatura` | Id público da assinatura (`ass_…`). É o que o app manda para cancelar ou trocar de plano. |
+| `metodo` | `cartao` ou `pix`. |
+| `ciclo` | `mensal` ou `anual`. |
+| `proxima_cobranca` | A próxima cobrança no momento do aviso (`null` no cancelamento). |
+| `motivo` | Só em `assinatura.cancelada`: `app`, `vendedor`, `comprador` ou `inadimplencia` (reservado; hoje o funil não cancela sozinho por atraso). |
+| `a_partir_de` | Só em `assinatura.alterada`: desde quando vale a troca. |
+
+Dedupe pelo `id` como sempre; descarte por `sequencia` menor, por assinatura.
+
+**Cancelar:** `POST /api/integracao/v1/assinaturas/cancelar` com `{ conta, assinatura }`. A renovação acaba na hora
+(o Asaas remove as cobranças pendentes; o pedido pendente do ciclo expira). Resposta `200 { "status": "cancelada" }`,
+também ao repetir. `404` se a assinatura não é dessa conta nesta loja (ou ainda não teve o 1º pagamento confirmado). Sai
+`assinatura.cancelada` com `motivo: "app"`. O período já pago continua com o app. O vendedor também pode cancelar pelo
+painel (**Assinaturas**; motivo `vendedor`).
+
+### 11.4 Troca de plano
+
+Quem calcula o proporcional é o app (ele conhece o `periodo_fim` e o plano atual). O funil confere os limites.
+
+**Upgrade (vale na hora):** `POST /pagamentos` com `upgrade: { valor_centavos, assinatura }` numa oferta de plano.
+
+- `0 < valor_centavos ≤ preço da oferta`; fora disso, `422` no campo `upgrade.valor_centavos`. Oferta sem ciclo: `422`
+  no campo `upgrade`.
+- `assinatura`: o id da renovação automática da conta (ou `null`). Precisa ser desta conta e estar valendo; senão `422`
+  no campo `upgrade.assinatura`.
+- O checkout mostra "Upgrade para <oferta>" com a diferença proporcional, sem a escolha de renovação nem o seletor de
+  período.
+- O `pagamento.confirmado` traz `upgrade: true` e `periodo_fim: null` (o app mantém o fim que já tinha; na troca mensal
+  → anual, o app recalcula o fim para 12 meses a partir de agora).
+- Com `assinatura`, na confirmação o funil troca a assinatura do Asaas para a oferta nova (valor; e ciclo e próximo
+  vencimento, um ciclo depois do pagamento, quando o ciclo muda) e manda `assinatura.alterada` com o `app_code` novo e
+  `a_partir_de` = quando o upgrade foi pago.
+
+**Downgrade (agendado):** `POST /api/integracao/v1/assinaturas/trocar` com `{ conta, assinatura, oferta }` (slug de uma
+oferta de plano da loja).
+
+- Resposta `200 { "status": "agendada", "a_partir_de": "<próxima cobrança>" }`. Repetir com a mesma oferta devolve o
+  mesmo; outra oferta substitui a troca pendente.
+- A partir da próxima cobrança, a assinatura usa o valor e o ciclo da oferta nova (se a cobrança do próximo ciclo já foi
+  gerada e está pendente, ela passa a ter o valor novo). O pedido daquele ciclo já vem com o `app_code` novo.
+- **Desfazer:** a mesma chamada com a oferta atual. Resposta `200 { "status": "desfeita", "a_partir_de": null }`.
+- Sai `assinatura.alterada` com o `app_code` novo e `a_partir_de` = a próxima cobrança (no desfazer, com o `app_code`
+  atual).
+- `404` se a assinatura não é dessa conta ou não está valendo, ou se a oferta não é de plano.
+
+### 11.5 Checkout embutido (iframe)
+
+Com `embutido: true` (e `retorno` num Host de retorno), a `url` vem com `&embed=1` e pode abrir num iframe do app:
+
+```html
+<iframe src="<url devolvida>" style="width:100%;border:0" allow="payment" title="Pagamento"></iframe>
+```
+
+- Só as origens dos **Hosts de retorno** (`https://<host>`) podem emoldurar a sessão embutida (CSP `frame-ancestors`),
+  inclusive o iframe do cartão dentro dela. Sessão sem `embutido` continua sem poder ser emoldurada.
+- Layout compacto, sem o cabeçalho da loja, no tema da loja (claro ou escuro, nas Configurações do checkout).
+- O funil fala com a página do app por `postMessage`, **só para a origem do `retorno`**:
+
+| Mensagem | Quando |
+|---|---|
+| `{ fonte: "funil", tipo: "altura", px }` | A altura do conteúdo mudou: ajuste o iframe. |
+| `{ fonte: "funil", tipo: "pix_gerado" }` | O QR Code do Pix está na tela. |
+| `{ fonte: "funil", tipo: "pago", pedido }` | O pedido ficou pago. Só para a interface: quem libera é o aviso assinado. |
+| `{ fonte: "funil", tipo: "erro", codigo, mensagem }` | Uma mensagem de erro segura apareceu para o comprador (`codigo` e `mensagem` próprios do funil, sem texto livre de provedor). |
+
+No app, confira a origem antes de usar a mensagem:
+
+```ts
+window.addEventListener("message", (ev) => {
+  if (ev.origin !== "https://checkout.loja-exemplo.com.br" || ev.data?.fonte !== "funil") return;
+  if (ev.data.tipo === "altura") iframe.style.height = `${ev.data.px}px`;
+  if (ev.data.tipo === "pago") mostrarConfirmando(); // a liberação vem pelo aviso
+});
+```
+
+A página do pedido dentro do iframe não mostra o botão **Voltar ao app** (nem na tela de pagamento confirmado nem na de sessão encerrada: o app controla e fecha o iframe).
+
+### 11.6 Diferenças em relação ao contrato combinado
+
+- `embutido: true` exige `retorno` num Host de retorno: é a origem para onde o `postMessage` vai (o funil não tem outro
+  jeito confiável de saber qual página do app abriu o iframe).
+- `POST /assinaturas/trocar` com a oferta atual responde `{ "status": "desfeita", "a_partir_de": null }`.
+- `assinatura` no `pagamento.confirmado` do 1º pedido já traz o id (o `assinatura.criada` vem logo depois).
+- Cancelamento automático por inadimplência ainda não existe (o `motivo` `inadimplencia` fica reservado).
+- Cartão salvo (compra com um clique) fica para uma próxima etapa: depende de o Asaas liberar a tokenização.

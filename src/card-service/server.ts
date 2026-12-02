@@ -17,6 +17,7 @@ import { isLoopbackUrl } from "@/lib/env";
 import { errorFields, log } from "@/lib/log";
 import { payWithCard as defaultPayWithCard, type CardPaymentInput } from "@/lib/payments/asaas/card";
 import { cardErrorResponse } from "@/lib/payments/asaas/card-http";
+import { verifyFrameAncestors } from "@/lib/payments/card-ancestors";
 import { verifyCardTicketDetailed } from "@/lib/payments/card-ticket";
 import { storeCheckoutOrigins } from "@/lib/stores";
 import { cardFormCsp, cardFormHtml } from "./page";
@@ -211,22 +212,27 @@ export function createCardServer(opts: CardServerOptions): Server {
       // O IP vem do servidor e sobrescreve qualquer `clientIp` enviado no corpo; a loja vem do bilhete.
       const input = { ...fields, clientIp: clientIpFrom(headers, opts.trustProxy) } as unknown as CardPaymentInput;
       // CNPJ no titular só com o bilhete de loja que aceita (assinado pelo app; o `card` não lê a tabela `store`).
-      return json(res, 200, await pay({ storeId: check.storeId, acceptCnpj: check.acceptCnpj === true }, input));
+      // Renovação automática também vem do bilhete (assinado): o `card` cria a assinatura no Asaas.
+      const subscription = check.subscription ? { subscription: check.subscription } : {};
+      return json(res, 200, await pay({ storeId: check.storeId, acceptCnpj: check.acceptCnpj === true, ...subscription }, input));
     } catch (e) {
       const { status, body: out } = cardErrorResponse(e);
       return json(res, status, out);
     }
   }
 
-  async function form(rawId: string, res: ServerResponse): Promise<void> {
+  async function form(rawId: string, query: URLSearchParams, res: ServerResponse): Promise<void> {
     if (!UUID.test(rawId)) return send(res, 404);
     // Forma canônica (minúsculas, como no bilhete): o iframe a devolve no POST e o servidor compara por igualdade.
     const storeId = rawId.toLowerCase();
     const origins = await originsOf(storeId);
     if (origins.length === 0) return send(res, 404);
+    // Checkout embutido: o app assinou (CARD_TICKET_KEY) as origens do app que emolduram o checkout desta loja. Só entram
+    // no `frame-ancestors` (a cadeia inteira de molduras precisa autorizar); o `postMessage` continua só com o checkout.
+    const extra = verifyFrameAncestors(query.get("a"), storeId, opts.ticketKey).filter((o) => !origins.includes(o));
     send(res, 200, cardFormHtml({ storeId, allowedOrigins: origins }), {
       "content-type": "text/html; charset=utf-8",
-      "content-security-policy": cardFormCsp(origins),
+      "content-security-policy": cardFormCsp([...origins, ...extra]),
       "referrer-policy": "no-referrer",
       "cache-control": "no-store",
     });
@@ -245,14 +251,14 @@ export function createCardServer(opts: CardServerOptions): Server {
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     // Caminho cru, sem normalizar: só casa com os nomes exatos (`/form.js/../x`, `%2e%2e` e afins dão 404).
-    const path = (req.url ?? "/").split("?")[0]!;
+    const [path, search = ""] = (req.url ?? "/").split("?") as [string, string?];
     if (req.method === "POST" && path === "/api/card") return apiCard(req, res);
     if (req.method !== "GET") return send(res, 404);
     if (path === "/healthz") return (await dbHealthy()) ? send(res, 200, "ok", { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }) : send(res, 503);
     const a = ASSETS.get(path);
     if (a) return asset(a, res);
     const m = FORM_PATH.exec(path);
-    if (m) return form(m[1]!, res);
+    if (m) return form(m[1]!, new URLSearchParams(search), res);
     return send(res, 404);
   }
 

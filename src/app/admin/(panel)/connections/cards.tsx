@@ -316,6 +316,7 @@ export function PixManualCard({ data, canWrite }: { data: { key: string; name: s
 // ---- Asaas ------------------------------------------------------------------------------------------------------
 
 const ASAAS_EVENTS = [
+  "PAYMENT_CREATED",
   "PAYMENT_CONFIRMED",
   "PAYMENT_RECEIVED",
   "PAYMENT_OVERDUE",
@@ -434,7 +435,8 @@ export function AsaasCard({
                 <li>No Asaas ({envLabel(data.env)}), abra Integrações → Webhooks → Adicionar.</li>
                 <li>Cole a URL e o token acima. Versão da API: v3. Tipo de envio: sequencial.</li>
                 <li>
-                  Em eventos de cobrança, marque pelo menos: <span className={s.mono}>{ASAAS_EVENTS.join(", ")}</span>.
+                  Em eventos de cobrança, marque pelo menos: <span className={s.mono}>{ASAAS_EVENTS.join(", ")}</span>. Em conexões já configuradas antes das
+                  assinaturas, marque também <span className={s.mono}>PAYMENT_CREATED</span> para disparar os Pix de renovação na hora.
                 </li>
                 <li>Deixe o webhook ativo e a fila de sincronização ligada.</li>
                 <li>

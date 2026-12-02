@@ -18,6 +18,8 @@ export const cardAttempt = pgTable(
     idempotencyKey: text("idempotency_key").notNull().unique(),
     status: text("status").notNull().default("processing"),
     asaasPaymentId: text("asaas_payment_id"),
+    /** Id da assinatura criada no Asaas (cartão com renovação automática), gravado assim que o POST responde. */
+    asaasSubscriptionId: text("asaas_subscription_id"),
     errorMessage: text("error_message"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     /** Quando a tentativa saiu de `processing` (recusa, aprovação, erro). A janela de bloqueio conta daqui. */

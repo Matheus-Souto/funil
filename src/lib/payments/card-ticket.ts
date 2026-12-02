@@ -26,9 +26,15 @@ export interface CardTicket {
   maxInstallments: number;
   /** A loja aceita CNPJ no titular do cartão (ausente: só CPF). */
   acceptCnpj?: boolean;
+  /**
+   * Renovação automática escolhida no checkout: a assinatura do funil (`app_subscription.id`) e o ciclo. Com ela, o
+   * `card` cria a assinatura CREDIT_CARD no Asaas (com `externalReference` = este id) em vez da cobrança avulsa.
+   */
+  subscription?: { id: string; cycle: "monthly" | "yearly" };
 }
 
 const MAX_TOTAL_CENTS = 100_000_000; // o mesmo teto do `config` do protocolo do iframe
+const CYCLES = new Set(["monthly", "yearly"]);
 const intIn = (v: unknown, min: number, max: number): v is number => typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
 
 const sign = (payload: string, key: string): Buffer => createHmac("sha256", key).update(payload).digest();
@@ -37,7 +43,17 @@ export function issueCardTicket(t: CardTicket, key: string, now: Date = new Date
   if (!key) throw new Error("CARD_TICKET_KEY ausente");
   const e = Math.floor((now.getTime() + CARD_TICKET_TTL_MS) / 1000);
   if (!intIn(t.totalCents, 1, MAX_TOTAL_CENTS) || !intIn(t.maxInstallments, 1, 12)) throw new Error("bilhete: total ou parcelas fora do limite");
-  const body = { s: t.storeId, o: t.orderId, p: t.publicId, e, t: t.totalCents, m: t.maxInstallments, ...(t.acceptCnpj ? { c: 1 } : {}) };
+  if (t.subscription && (!UUID.test(t.subscription.id) || !CYCLES.has(t.subscription.cycle) || t.maxInstallments !== 1)) throw new Error("bilhete: assinatura inválida");
+  const body = {
+    s: t.storeId,
+    o: t.orderId,
+    p: t.publicId,
+    e,
+    t: t.totalCents,
+    m: t.maxInstallments,
+    ...(t.acceptCnpj ? { c: 1 } : {}),
+    ...(t.subscription ? { r: t.subscription.id, y: t.subscription.cycle } : {}),
+  };
   const payload = Buffer.from(JSON.stringify(body)).toString("base64url");
   return `${payload}.${sign(payload, key).toString("base64url")}`;
 }
@@ -46,8 +62,8 @@ export function issueCardTicket(t: CardTicket, key: string, now: Date = new Date
 export function verifyCardTicket(token: string, key: string, now: Date = new Date()): CardTicket | null {
   const r = verifyCardTicketDetailed(token, key, now);
   if (!r.ok) return null;
-  const { storeId, orderId, publicId, totalCents, maxInstallments, acceptCnpj } = r;
-  return { storeId, orderId, publicId, totalCents, maxInstallments, ...(acceptCnpj ? { acceptCnpj } : {}) };
+  const { storeId, orderId, publicId, totalCents, maxInstallments, acceptCnpj, subscription } = r;
+  return { storeId, orderId, publicId, totalCents, maxInstallments, ...(acceptCnpj ? { acceptCnpj } : {}), ...(subscription ? { subscription } : {}) };
 }
 
 export type CardTicketCheck = ({ ok: true } & CardTicket) | { ok: false; expired: boolean };
@@ -97,14 +113,22 @@ function inspect(token: string, key: string, now: Date): { ticket: CardTicket; e
     return null;
   }
   if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
-  const { s, o, p, e, t, m, c } = body as Record<string, unknown>;
+  const { s, o, p, e, t, m, c, r, y } = body as Record<string, unknown>;
   if (typeof s !== "string" || !UUID.test(s) || typeof o !== "string" || !UUID.test(o)) return null;
   if (typeof p !== "string" || !PUBLIC_ID.test(p)) return null;
   if (typeof e !== "number" || !Number.isInteger(e)) return null;
   if (!intIn(t, 1, MAX_TOTAL_CENTS) || !intIn(m, 1, 12)) return null;
   if (c !== undefined && c !== 1) return null;
+  // Assinatura: os dois campos juntos (id e ciclo válidos) e sempre à vista; nenhum dos dois é o normal.
+  if ((r === undefined) !== (y === undefined)) return null;
+  if (r !== undefined && (typeof r !== "string" || !UUID.test(r) || typeof y !== "string" || !CYCLES.has(y) || m !== 1)) return null;
   const nowS = Math.floor(now.getTime() / 1000);
   if (!Number.isFinite(nowS)) return null;
   if (e > nowS + CARD_TICKET_TTL_MS / 1000 + FUTURE_SLACK_S) return null;
-  return { ticket: { storeId: s, orderId: o, publicId: p, totalCents: t, maxInstallments: m, ...(c === 1 ? { acceptCnpj: true } : {}) }, e, nowS };
+  const subscription = typeof r === "string" ? { id: r, cycle: y as "monthly" | "yearly" } : undefined;
+  return {
+    ticket: { storeId: s, orderId: o, publicId: p, totalCents: t, maxInstallments: m, ...(c === 1 ? { acceptCnpj: true } : {}), ...(subscription ? { subscription } : {}) },
+    e,
+    nowS,
+  };
 }

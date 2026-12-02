@@ -36,9 +36,9 @@ test("buyerCsp: com cardOrigin, o iframe do cartão entra em frame-src; sem ele,
   expect(both).toContain("frame-ancestors 'none'");
 });
 
-test("proxy: CSP com nonce novo a cada requisição, na resposta e na requisição (o Next aplica o nonce nos scripts)", () => {
-  const a = proxy(new NextRequest("http://127.0.0.1:3000/c/oferta"));
-  const b = proxy(new NextRequest("http://127.0.0.1:3000/o/abc"));
+test("proxy: CSP com nonce novo a cada requisição, na resposta e na requisição (o Next aplica o nonce nos scripts)", async () => {
+  const a = await proxy(new NextRequest("http://127.0.0.1:3000/c/oferta"));
+  const b = await proxy(new NextRequest("http://127.0.0.1:3000/o/abc"));
   const cspA = a.headers.get("content-security-policy")!;
   const cspB = b.headers.get("content-security-policy")!;
   const nonce = (csp: string) => /'nonce-([A-Za-z0-9+/=]+)'/.exec(csp)?.[1];
@@ -48,14 +48,30 @@ test("proxy: CSP com nonce novo a cada requisição, na resposta e na requisiç�
   expect(a.headers.get("x-middleware-request-content-security-policy")).toBe(cspA);
 });
 
+test("checkout embutido: frame-ancestors com as origens dadas; sem elas, 'none' (o resto da política não muda)", () => {
+  const base = buyerCsp("abc", { dev: false, turnstile: false });
+  const embed = buyerCsp("abc", { dev: false, turnstile: false, frameAncestors: ["https://app.exemplo.com.br", "https://painel.exemplo.com.br"] });
+  expect(embed).toContain("frame-ancestors https://app.exemplo.com.br https://painel.exemplo.com.br");
+  expect(embed.replace(/frame-ancestors [^;]+/, "frame-ancestors 'none'")).toBe(base);
+  expect(buyerCsp("abc", { dev: false, turnstile: false, frameAncestors: [] })).toBe(base);
+});
+
+test("proxy: embed=1 sem sessão embutida conhecida (sem loja no host) continua com frame-ancestors 'none'", async () => {
+  const r = await proxy(new NextRequest("http://127.0.0.1:3000/c/oferta?s=00000000-0000-4000-8000-000000000000&embed=1"));
+  expect(r.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+  // Percent-encoding malformado no caminho com embed=1 nunca pode lançar URIError (500): cai em frame-ancestors 'none'.
+  const malformed = await proxy(new NextRequest("http://127.0.0.1:3000/o/%E0%A4%A?embed=1"));
+  expect(malformed.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+});
+
 test("matcher: /c, /o e o painel (só para o redirecionamento do MODE=multi); API, download, t.js e o upload do PDF (corpo grande, sem buffer do proxy) ficam de fora", () => {
   const m = (url: string) => unstable_doesMiddlewareMatch({ config, url });
   for (const url of ["/c/oferta", "/o/abc123", "/admin", "/admin/login", "/admin/orders/x", "/admin/settings/x", "/admin/api/products/x/file", "/admin/api/products/upload/x"]) expect(m(url), url).toBe(true);
   for (const url of ["/api/health", "/d/token", "/t.js", "/", "/cx", "/order", "/administrar", "/admin/api/products/upload"]) expect(m(url), url).toBe(false);
 });
 
-test("proxy no painel: nunca redireciona (o Next relativizaria o Location); só repassa o caminho pedido ao layout, sobrescrevendo o de fora", () => {
-  const r = proxy(
+test("proxy no painel: nunca redireciona (o Next relativizaria o Location); só repassa o caminho pedido ao layout, sobrescrevendo o de fora", async () => {
+  const r = await proxy(
     new NextRequest("http://127.0.0.1:37533/admin/orders?status=paid", { headers: { host: "beta.localhost:37533", [PANEL_PATH_HEADER]: "/admin/forjado" } }),
   );
   expect(r.headers.get("location")).toBeNull();

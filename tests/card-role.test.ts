@@ -521,6 +521,7 @@ async function cardGrants(): Promise<string[]> {
 const EXPECTED_GRANTS = [
   "audit_log: INSERT",
   "card_attempt.asaas_payment_id: UPDATE",
+  "card_attempt.asaas_subscription_id: UPDATE",
   "card_attempt.error_message: UPDATE",
   "card_attempt.resolved_at: UPDATE",
   "card_attempt.status: UPDATE",

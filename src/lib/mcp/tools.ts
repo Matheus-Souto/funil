@@ -36,12 +36,14 @@ export const MCP_EXCLUDED: Record<string, string> = {
   // API de integração do app (`/api/integracao/v1`): só a chave `integration`. Texto curto: vai nas instruções do MCP,
   // limitadas a 1500 caracteres.
   "apps.registerTrial": "API do app",
-  "apps.resendNotice": "reenvio do aviso ao app: só pelo painel do pedido",
+  "apps.resendNotice": "só pelo painel do pedido",
   // Devolvem o segredo do webhook do app: nem pela fila de aprovação (pedido e resposta ao alcance do agente).
   "connections.saveAppWebhook": "devolve o segredo do webhook do app: só pelo painel (Conexões)",
   "connections.rotateAppWebhookSecret": "devolve o segredo do webhook do app: só pelo painel (Conexões)",
-  "connections.testAppWebhook": "teste do webhook do app: só junto da configuração, no painel",
+  "connections.testAppWebhook": "só no painel (Conexões)",
   "apps.createPayment": "API do app",
+  "apps.cancelSubscription": "API do app",
+  "apps.changeSubscription": "API do app",
 };
 
 /** Prefixo da descrição das ferramentas que passam pela fila de aprovação. */
@@ -148,6 +150,12 @@ const projectOffer = (o: OfferView) => ({
   maxInstallments: o.maxInstallments,
   delivery: o.delivery,
   appCode: o.appCode,
+  cycle: o.cycle,
+  recurrence: o.recurrence,
+  quantityMin: o.quantityMin,
+  quantityMax: o.quantityMax,
+  priceTiers: o.priceTiers,
+  pairOfferId: o.pairOfferId,
   bumpPriceCents: o.bumpPriceCents,
   bumpLabel: o.bumpLabel,
   thankYouText: o.thankYouText,

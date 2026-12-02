@@ -39,6 +39,19 @@ export interface FakeInstallment {
   payments: string[];
 }
 
+export interface FakeSubscription {
+  id: string;
+  status: string;
+  value: number;
+  cycle: string;
+  billingType: string;
+  customer: string;
+  nextDueDate: string;
+  externalReference: string | null;
+  deleted?: boolean;
+  [k: string]: unknown;
+}
+
 export function createFakeAsaas(opts: { apiKey?: string; walletId?: string | null } = {}) {
   const apiKey = opts.apiKey ?? "test-key-123456";
   // Conta do Asaas (GET /wallets/). `null`: a conta não devolve carteira (lista vazia).
@@ -47,7 +60,25 @@ export function createFakeAsaas(opts: { apiKey?: string; walletId?: string | nul
   const payments = new Map<string, FakePayment>();
   const customers = new Map<string, Record<string, unknown>>();
   const installments = new Map<string, FakeInstallment>();
+  const subscriptions = new Map<string, FakeSubscription>();
   const calls: FakeCall[] = [];
+  /** Nova cobrança de uma assinatura (o que o Asaas gera a cada ciclo). */
+  const subscriptionPayment = (sub: FakeSubscription, status: string, dueDate: string): FakePayment => {
+    const id = `pay_${String(++seq).padStart(6, "0")}`;
+    const p: FakePayment = {
+      id,
+      status,
+      value: sub.value,
+      // Como o Asaas: a cobrança da assinatura leva o `externalReference` da assinatura (nunca o de um pedido).
+      externalReference: sub.externalReference,
+      customer: sub.customer,
+      billingType: sub.billingType,
+      dueDate,
+      subscription: sub.id,
+    };
+    payments.set(id, p);
+    return p;
+  };
   // "immediate": o estorno conclui na hora (status REFUNDED + refunds[DONE]). "pending": a cobrança continua paga e
   // ganha refunds[PENDING]; `setRefundStatus` depois leva a DONE ou CANCELLED (como o Asaas faz com cartão).
   let refundMode: "immediate" | "pending" = "immediate";
@@ -163,6 +194,72 @@ export function createFakeAsaas(opts: { apiKey?: string; walletId?: string | nul
       return json(200, { object: "payment", ...payments.get(inst.payments[0]!)! });
     }
 
+    if (key === "POST /subscriptions") {
+      if (!customers.has(String(body?.customer))) return err(400, "Customer inválido ou não informado");
+      if (typeof body?.value !== "number" || body.value <= 0) return err(400, "Valor inválido");
+      if (body?.cycle !== "MONTHLY" && body?.cycle !== "YEARLY") return err(400, "Ciclo inválido");
+      if (typeof body?.nextDueDate !== "string") return err(400, "nextDueDate obrigatório");
+      const card = body?.billingType === "CREDIT_CARD";
+      if (card) {
+        const cc = body?.creditCard as Record<string, unknown> | undefined;
+        const holder = body?.creditCardHolderInfo as Record<string, unknown> | undefined;
+        for (const f of ["holderName", "number", "expiryMonth", "expiryYear", "ccv"]) if (!cc?.[f]) return err(400, `creditCard.${f} obrigatório`);
+        for (const f of CARD_HOLDER_FIELDS) if (!holder?.[f]) return err(400, `creditCardHolderInfo.${f} obrigatório`);
+        if (!body?.remoteIp) return err(400, "remoteIp obrigatório");
+        if (DECLINED_CARDS.includes(String(cc?.number))) {
+          return err(400, `Transação não autorizada. Cartão ${String(cc?.number)} cvv ${String(cc?.ccv)}`, "invalid_creditCard");
+        }
+      } else if (body?.billingType !== "PIX") return err(400, "billingType inválido");
+      const id = `sub_${String(++seq).padStart(6, "0")}`;
+      const sub: FakeSubscription = {
+        id,
+        status: "ACTIVE",
+        value: body.value,
+        cycle: String(body.cycle),
+        billingType: String(body.billingType),
+        customer: String(body.customer),
+        nextDueDate: body.nextDueDate,
+        externalReference: (body?.externalReference as string) ?? null,
+      };
+      subscriptions.set(id, sub);
+      // Cartão com vencimento hoje: o Asaas cobra a 1ª na criação. Pix: a 1ª cobrança nasce pendente no vencimento.
+      subscriptionPayment(sub, card ? "CONFIRMED" : "PENDING", sub.nextDueDate);
+      return json(200, { object: "subscription", ...sub });
+    }
+    if (key === "GET /subscriptions") {
+      const ref = query.get("externalReference");
+      const data = [...subscriptions.values()].filter((x) => ref === null || x.externalReference === ref);
+      return json(200, { object: "list", hasMore: false, totalCount: data.length, limit: 100, offset: 0, data });
+    }
+    const sm = /^(GET|PUT|DELETE) \/subscriptions\/([^/]+)(\/payments)?$/.exec(key);
+    if (sm) {
+      const sub = subscriptions.get(decodeURIComponent(sm[2]!));
+      if (!sub) return err(404, "Assinatura não encontrada", "not_found");
+      if (sm[1] === "GET" && !sm[3]) return json(200, { object: "subscription", ...sub });
+      if (sm[1] === "PUT" && !sm[3]) {
+        if (sub.deleted) return err(400, "Assinatura removida");
+        if (typeof body?.nextDueDate === "string") {
+          const today = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
+          if (body.nextDueDate < today) return err(400, "nextDueDate não pode estar no passado", "invalid_nextDueDate");
+          sub.nextDueDate = body.nextDueDate;
+        }
+        if (typeof body?.value === "number") sub.value = body.value;
+        if (body?.cycle === "MONTHLY" || body?.cycle === "YEARLY") sub.cycle = body.cycle;
+        if (body?.updatePendingPayments === true) for (const p of payments.values()) if (p.subscription === sub.id && p.status === "PENDING") p.value = sub.value;
+        return json(200, { object: "subscription", ...sub });
+      }
+      if (sm[1] === "GET" && sm[3]) {
+        const data = [...payments.values()].filter((p) => p.subscription === sub.id && !p.deleted).sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.id.localeCompare(b.id));
+        return json(200, { object: "list", hasMore: false, totalCount: data.length, limit: 100, offset: 0, data });
+      }
+      if (sm[1] === "DELETE" && !sm[3]) {
+        sub.deleted = true;
+        sub.status = "INACTIVE";
+        for (const p of payments.values()) if (p.subscription === sub.id && p.status === "PENDING") p.deleted = true;
+        return json(200, { deleted: true, id: sub.id });
+      }
+    }
+
     const im = /^(GET|POST) \/installments\/([^/]+)(\/refund)?$/.exec(key);
     if (im) {
       const inst = installments.get(decodeURIComponent(im[2]!));
@@ -206,7 +303,14 @@ export function createFakeAsaas(opts: { apiKey?: string; walletId?: string | nul
     payments,
     customers,
     installments,
+    subscriptions,
     calls,
+    /** O Asaas gerou a cobrança de mais um ciclo da assinatura (`status`: PENDING, CONFIRMED, OVERDUE...). */
+    chargeCycle(subscriptionId: string, status: string, dueDate = "2027-01-01"): FakePayment {
+      const sub = subscriptions.get(subscriptionId);
+      if (!sub) throw new Error(`assinatura desconhecida: ${subscriptionId}`);
+      return subscriptionPayment(sub, status, dueDate);
+    },
     /** Muda o estado "real" da cobrança no Asaas (o que a reconsulta devolve). */
     setStatus(id: string, status: string) {
       const p = payments.get(id);

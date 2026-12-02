@@ -6,6 +6,7 @@ import { offer, offerProduct, orders, store } from "@/lib/db/schema";
 import { APP_CODE_LOCKED_MESSAGE, MAX_PRODUCTS_PER_GROUP } from "./offer-editing";
 import { bumpInput, checkOfferProducts, loadOfferProducts, productsFields, refineProducts, writeOfferProducts, type ProductRef } from "./offer-products";
 import { PIXEL_ID_RE, pixelIdFor, validatePixelWithStoredToken } from "@/lib/tracking/meta";
+import { MAX_QUANTITY, priceTiersSchema } from "@/lib/apps/pricing";
 
 const id = z.uuid();
 /** Endereço público da oferta (/c/<slug>): também o formato aceito em `oferta` pela API do app. */
@@ -325,6 +326,93 @@ export const updateOffer = defineAction({
       if (isAppCodeViolation(e)) throw new ActionError("conflict", APP_CODE_TAKEN);
       throw e;
     }
+  },
+});
+
+export const BILLING_LOCKED_MESSAGE = "Esta oferta já tem pedidos: o ciclo e o modo de quantidade não mudam. Crie outra oferta.";
+
+const appBillingInput = z
+  .strictObject({
+    id,
+    /** Período que um pagamento cobre (plano); `null` = sem período (pacote de créditos). */
+    cycle: z.enum(["monthly", "yearly"]).nullable(),
+    /** `optional`: o comprador pode escolher renovação automática no checkout. Exige ciclo. */
+    recurrence: z.enum(["none", "optional"]),
+    /** Preço por quantidade (créditos): limites e faixas; `null` = preço fixo da oferta. */
+    quantity: z
+      .strictObject({
+        min: z.number().int().min(1).max(MAX_QUANTITY),
+        max: z.number().int().min(1).max(MAX_QUANTITY),
+        tiers: priceTiersSchema,
+      })
+      .nullable(),
+    /** Oferta par (Mensal ⇄ Anual do mesmo plano): os dois lados apontam um para o outro. `null` desfaz. */
+    pairOfferId: z.uuid().nullable(),
+  })
+  .superRefine((v, ctx) => {
+    const add = (path: string, message: string) => ctx.addIssue({ code: "custom", path: [path], message });
+    if (v.recurrence === "optional" && v.cycle === null) add("recurrence", "Renovação automática precisa de um ciclo (mensal ou anual)");
+    if (v.quantity && v.cycle !== null) add("quantity", "Oferta de quantidade não tem ciclo");
+    if (v.quantity && v.quantity.max < v.quantity.min) add("quantity", "A quantidade máxima precisa ser maior ou igual à mínima");
+    if (v.quantity && v.quantity.tiers[0]!.min !== v.quantity.min) add("quantity", "A primeira faixa precisa começar na quantidade mínima");
+    if (v.pairOfferId !== null && v.cycle === null) add("pairOfferId", "Só plano com ciclo tem oferta par");
+    if (v.pairOfferId === v.id) add("pairOfferId", "A oferta par precisa ser outra oferta");
+  });
+
+/**
+ * Cobrança de uma oferta de app (fase 2): ciclo, renovação automática opcional, preço por quantidade com faixas e a
+ * oferta par (seletor Mensal/Anual no checkout). Ciclo e modo de quantidade não mudam depois do primeiro pedido (o aviso
+ * ao app calcula o `periodo_fim` pelo ciclo, e o app trata `quantidade` pelo `app_code`). Faixas, limites e o par mudam.
+ * Sensível como o preço.
+ */
+export const setOfferAppBilling = defineAction({
+  name: "offers.setAppBilling",
+  description:
+    "Define a cobrança de uma oferta de app: cycle (monthly, yearly ou null), recurrence (none ou optional: o comprador escolhe renovação automática), quantity ({min, max, tiers:[{min, unitCents}]} ou null: preço por quantidade, sem ciclo) e pairOfferId (oferta par Mensal/Anual, ou null).",
+  input: appBillingInput,
+  permission: "offers.write",
+  sensitive: true,
+  async run(ctx, input) {
+    const [current] = await ctx.tx.select(offerCols).from(offer).where(eq(offer.id, input.id)).for("update");
+    if (!current) throw new ActionError("not_found", "Oferta não encontrada");
+    if (current.delivery !== "app") throwProblems([{ path: ["cycle"], message: "Só oferta de app tem ciclo, renovação ou quantidade" }]);
+    const quantityOn = input.quantity !== null;
+    const wasQuantity = current.priceTiers !== null;
+    if ((input.cycle !== current.cycle || quantityOn !== wasQuantity) && (await offerHasOrders(ctx.tx, input.id))) {
+      throw new ActionError("conflict", BILLING_LOCKED_MESSAGE);
+    }
+    // Par antigo deixa de apontar para esta; o novo precisa ser outra oferta de app com ciclo, sem par com terceira.
+    if (current.pairOfferId && current.pairOfferId !== input.pairOfferId) {
+      await ctx.tx.update(offer).set({ pairOfferId: null }).where(and(eq(offer.id, current.pairOfferId), eq(offer.pairOfferId, input.id)));
+    }
+    if (input.pairOfferId !== null) {
+      const [pair] = await ctx.tx.select(offerCols).from(offer).where(eq(offer.id, input.pairOfferId)).for("update");
+      if (!pair || pair.delivery !== "app" || pair.cycle === null) {
+        throwProblems([{ path: ["pairOfferId"], message: "A oferta par precisa ser outra oferta de app com ciclo" }]);
+      }
+      if (pair!.cycle === input.cycle) {
+        throwProblems([{ path: ["pairOfferId"], message: "A oferta par precisa ter o ciclo complementar (mensal ⇄ anual)" }]);
+      }
+      if (pair!.pairOfferId !== null && pair!.pairOfferId !== input.id) {
+        throwProblems([{ path: ["pairOfferId"], message: "Essa oferta já é par de outra" }]);
+      }
+    }
+    const [row] = await ctx.tx
+      .update(offer)
+      .set({
+        cycle: input.cycle,
+        recurrence: input.recurrence,
+        quantityMin: input.quantity?.min ?? null,
+        quantityMax: input.quantity?.max ?? null,
+        priceTiers: input.quantity?.tiers ?? null,
+        // Preço de vitrine da oferta de quantidade: o unitário da primeira faixa (o pedido sempre usa as faixas).
+        ...(input.quantity ? { priceCents: input.quantity.tiers[0]!.unitCents } : {}),
+        pairOfferId: input.pairOfferId,
+      })
+      .where(eq(offer.id, input.id))
+      .returning(offerCols);
+    if (input.pairOfferId !== null) await ctx.tx.update(offer).set({ pairOfferId: input.id }).where(eq(offer.id, input.pairOfferId));
+    return (await withProducts(ctx.tx, [row!]))[0]!;
   },
 });
 

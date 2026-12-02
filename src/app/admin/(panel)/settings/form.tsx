@@ -31,6 +31,7 @@ interface Initial {
   privacyEmail: string;
   recovery: { on: boolean; lead: boolean; pix: boolean; card: boolean };
   acceptCnpj: boolean;
+  checkoutTheme: "light" | "dark";
 }
 
 const formOf = (i: Initial) => ({
@@ -41,6 +42,7 @@ const formOf = (i: Initial) => ({
   privacyEmail: i.privacyEmail,
   recovery: i.recovery,
   acceptCnpj: i.acceptCnpj,
+  checkoutTheme: i.checkoutTheme,
 });
 
 // A mesma regra do servidor (src/lib/store-settings.ts: trim, minúsculas e z.email): o que passa aqui não volta recusado.
@@ -53,6 +55,7 @@ const TAB_OF_FIELD: Record<string, SettingsTab> = {
   notifyEmail: "loja",
   brandColor: "checkout",
   acceptCnpj: "checkout",
+  checkoutTheme: "checkout",
   leadCapture: "contatos",
   privacyEmail: "contatos",
   recovery: "contatos",
@@ -224,6 +227,17 @@ export function SettingsPanel({
                 onCheckedChange={(v) => setF({ ...f, acceptCnpj: v })}
                 aria-labelledby={`${id}-cnpj-t`}
                 aria-describedby={`${id}-cnpj-d`}
+              />
+            </div>
+            <div className={s.setRowSwitch}>
+              <SetText id={`${id}-tema`} title="Checkout escuro">
+                Fundo escuro na página de pagamento e do pedido, com a cor da loja nos destaques. Desligado, fundo claro.
+              </SetText>
+              <Switch
+                checked={f.checkoutTheme === "dark"}
+                onCheckedChange={(v) => setF({ ...f, checkoutTheme: v ? "dark" : "light" })}
+                aria-labelledby={`${id}-tema-t`}
+                aria-describedby={`${id}-tema-d`}
               />
             </div>
           </fieldset>

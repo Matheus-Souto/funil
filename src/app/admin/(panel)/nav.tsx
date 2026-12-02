@@ -4,7 +4,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
-import { Bot, ClipboardCheck, DoorOpen, KeyRound, LayoutDashboard, LogOut, Mail, Menu, Package, Plug, ReceiptText, Settings, Store, Tag, Users, type LucideIcon } from "lucide-react";
+import { Bot, ClipboardCheck, DoorOpen, KeyRound, LayoutDashboard, LogOut, Mail, Menu, Package, Plug, ReceiptText, Repeat, Settings, Store, Tag, Users, type LucideIcon } from "lucide-react";
 import s from "../panel.module.css";
 import { Dialog, Live, useActionRunner } from "../ui";
 import { leaveStoreAction, switchStoreAction } from "./actions";
@@ -20,6 +20,7 @@ const ICONS = {
   "circle-check": ClipboardCheck,
   code: Bot,
   users: Users,
+  repeat: Repeat,
 } satisfies Record<string, LucideIcon>;
 
 export type NavIconName = keyof typeof ICONS;

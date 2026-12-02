@@ -253,19 +253,39 @@ img-src 'self' data: https://www.facebook.com
 frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'
 ```
 
-Os itens entre colchetes só entram com o Turnstile configurado (`TURNSTILE_SITE_KEY`). Com o cartão configurado, o
+Os itens entre colchetes só entram com o Turnstile configurado (`TURNSTILE_SITE_KEY`).
+
+**Checkout embutido** (sessão criada com `embutido: true` pela API do app, `docs/integracao-apps.md` seção 11.5): no
+`/c/<oferta>?s=<sessão>&embed=1` e no `/o/<pedido>?embed=1` do pedido dessa sessão, o proxy troca
+`frame-ancestors 'none'` pelas origens dos Hosts de retorno da conexão do app (`https://<host>`, sem porta). Quem decide é
+a ação `checkout.embedAncestors` (só sessão embutida da loja do host; qualquer falha na consulta deixa `'none'`). O resto
+da política não muda. Sem `embed=1`, ou de sessão não embutida, continua `'none'`. O `postMessage` da página embutida
+vai só para a origem do `retorno` da sessão (um Host de retorno), nunca `*`, e não leva dado pessoal (altura, Pix
+gerado, pedido pago com o id público, mensagem de erro). Com o cartão configurado, o
 `frame-src` ganha também o `CARD_ORIGIN` (o checkout embute o iframe). Em `next dev` entra também
 `'unsafe-eval'` (o React usa eval para as pilhas de erro; nunca em produção). O smoke E2E reprova qualquer violação
 de CSP no console nas páginas do comprador e confere o cabeçalho (nonce diferente a cada requisição; painel sem CSP de
 comprador). Mudar esta política é mudança de verificação: revisar junto com este inventário.
 
 Página do iframe do cartão (`CARD_ORIGIN/form/<loja>`, gerada por `cardFormCsp`), sem nonce porque não tem script
-inline executável:
+inline executável (no checkout embutido, o `frame-ancestors` também leva as origens do app, ver abaixo):
 
 ```
 default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:;
 base-uri 'none'; form-action 'none'; frame-ancestors <origens do checkout da loja>
 ```
+
+No checkout embutido, o `frame-ancestors` vale para a cadeia inteira de molduras: a página do cartão também precisa
+autorizar a origem do app. O papel `card` não lê a conexão do app, então o app assina a lista (`?a=<token>`, HMAC com a
+`CARD_TICKET_KEY`, por loja, válido por 2 h; `src/lib/payments/card-ancestors.ts`) e o `card` a confere antes de somar
+essas origens (só `https://host`, no máximo 10). Token ausente, de outra loja, vencido ou adulterado: a política de
+sempre. O `postMessage` do iframe do cartão continua só com as origens do checkout da loja. O monitor 11.6.1 confere a
+página do cartão sem `?a=` (a política de sempre).
+
+**Renovação automática no cartão:** o `card` cria a assinatura no Asaas (`POST /v3/subscriptions` com o cartão no
+corpo, `CREDIT_CARD`); o cartão vai só nessa requisição e fica guardado no Asaas (o funil não guarda nada do cartão, nem
+token). A resposta de erro do Asaas sai opaca, como na cobrança avulsa. No banco, só o id da assinatura do Asaas na
+cobrança (`payment.raw.subscription`).
 
 Nenhum código de terceiro roda no documento dos campos do cartão: o Turnstile, quando a loja usa, aparece no checkout
 (página do app, que já o libera na CSP acima) e o token vai ao iframe na mensagem `pay`; o iframe o repassa no corpo

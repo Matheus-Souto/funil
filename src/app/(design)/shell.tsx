@@ -1,12 +1,35 @@
 // Moldura das páginas do comprador: cor da loja (contraste AA), Cabeçalho da loja, rodapé e Selos de confiança.
 import type { CSSProperties, ReactNode } from "react";
-import { brandVars } from "@/lib/brand";
+import { brandVarsFor } from "@/lib/brand";
 import s from "./buyer.module.css";
 import { Icon } from "./icons";
 
-export function BuyerShell({ storeName, brandColor, children }: { storeName: string; brandColor: string | null; children: ReactNode }) {
+/**
+ * `theme`: tema do checkout da loja (claro ou escuro). `embed`: checkout embutido no app (iframe): sem cabeçalho nem
+ * rodapé da loja, altura do conteúdo (o app ajusta o iframe pelo `postMessage` de altura).
+ */
+export function BuyerShell({
+  storeName,
+  brandColor,
+  theme = "light",
+  embed = false,
+  children,
+}: {
+  storeName: string;
+  brandColor: string | null;
+  theme?: "light" | "dark";
+  embed?: boolean;
+  children: ReactNode;
+}) {
+  if (embed) {
+    return (
+      <div className={s.page} data-theme={theme} data-embed="true" style={brandVarsFor(brandColor, theme) as CSSProperties}>
+        {children}
+      </div>
+    );
+  }
   return (
-    <div className={s.page} style={brandVars(brandColor) as CSSProperties}>
+    <div className={s.page} data-theme={theme} style={brandVarsFor(brandColor, theme) as CSSProperties}>
       <header className={s.header}>
         <div className={s.headerInner}>
           <span className={s.storeName}>{storeName}</span>

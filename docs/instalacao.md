@@ -184,9 +184,12 @@ No painel: **Conexões → Asaas**.
    - URL: a do painel (`https://checkout.minhaloja.com.br/api/webhooks/asaas/<id-da-loja>`);
    - Token de autenticação: o do painel;
    - Versão da API: v3; tipo de envio: **sequencial**; webhook **ativo** e **fila de sincronização ligada**;
-   - Eventos de cobrança (marque pelo menos): `PAYMENT_CONFIRMED`, `PAYMENT_RECEIVED`, `PAYMENT_OVERDUE`,
+   - Eventos de cobrança (marque pelo menos): `PAYMENT_CREATED`, `PAYMENT_CONFIRMED`, `PAYMENT_RECEIVED`, `PAYMENT_OVERDUE`,
      `PAYMENT_DELETED`, `PAYMENT_REFUNDED`, `PAYMENT_REFUND_IN_PROGRESS`, `PAYMENT_CHARGEBACK_REQUESTED`,
      `PAYMENT_CHARGEBACK_DISPUTE`, `PAYMENT_AWAITING_CHARGEBACK_REVERSAL`.
+     (Conexões configuradas antes das assinaturas recorrentes: marque também `PAYMENT_CREATED` no webhook do Asaas para
+     agendar o e-mail de renovação Pix na hora; além disso, o worker reconcilia periodicamente cobranças Pix pendentes de
+     assinaturas ativas caso um evento se perca.)
 4. **Fila pausada:** se o Asaas pausar a fila de webhooks (várias falhas seguidas, por exemplo durante uma
    manutenção ou com o token errado), corrija o problema e depois **reative a fila** em Integrações → Webhooks. O
    Asaas só reenvia os avisos pendentes depois disso. Enquanto isso, pedidos pagos ficam como "aguardando".

@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { ActionError } from "@/lib/actions/core";
+import { FRAME_ANCESTORS_TTL_MS, signFrameAncestors, verifyFrameAncestors } from "@/lib/payments/card-ancestors";
 import { cardFormCsp, cardFormHtml } from "@/card-service/page";
 import { cacheOrigins, cardBindHost, createCardServer, type CardServerOptions } from "@/card-service/server";
 import { db, setDbForTests } from "@/lib/db/client";
@@ -520,6 +521,28 @@ describe("GET /form/<storeId>", () => {
     const cfg = /<script type="application\/json" id="cfg">([\s\S]*?)<\/script>/.exec(await res.text())!;
     expect(JSON.parse(cfg[1]!)).toEqual({ allowedOrigins: origins, storeId: shop.storeId });
     expect((await fetch(`${base}/form/${other.storeId}`)).status).toBe(404);
+  });
+
+  test("checkout embutido: ?a= assinado pelo app soma as origens do app ao frame-ancestors (só da loja e na validade); o postMessage não muda", async () => {
+    const base = await start();
+    const app = "https://app.exemplo.com.br";
+    const ok = signFrameAncestors(shop.storeId, [app], KEY);
+    const res = await fetch(`${base}/form/${shop.storeId}?a=${encodeURIComponent(ok)}`);
+    expect(res.headers.get("content-security-policy")).toBe(cardFormCsp([APP_ORIGIN, app]));
+    const cfg = /<script type="application\/json" id="cfg">([\s\S]*?)<\/script>/.exec(await res.text())!;
+    expect(JSON.parse(cfg[1]!)).toEqual({ allowedOrigins: [APP_ORIGIN], storeId: shop.storeId });
+    const refused = [
+      signFrameAncestors(other.storeId, [app], KEY),
+      signFrameAncestors(shop.storeId, [app], `${KEY}x`),
+      signFrameAncestors(shop.storeId, [app], KEY, new Date(Date.now() - FRAME_ANCESTORS_TTL_MS - 1000)),
+      `${ok}x`,
+    ];
+    for (const a of refused) {
+      const r = await fetch(`${base}/form/${shop.storeId}?a=${encodeURIComponent(a)}`);
+      expect(r.headers.get("content-security-policy")).toBe(cardFormCsp([APP_ORIGIN]));
+    }
+    // Origem que não é https sem porta nunca entra, mesmo assinada.
+    expect(verifyFrameAncestors(signFrameAncestors(shop.storeId, ["http://app.exemplo.com.br", "https://x.com:8443", app], KEY), shop.storeId, KEY)).toEqual([app]);
   });
 
   test("o HTML não tem script inline executável, handler on* nem javascript:", async () => {

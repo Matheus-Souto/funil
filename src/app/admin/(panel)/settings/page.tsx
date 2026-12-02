@@ -32,7 +32,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
     <>
       <PageHead title="Configurações" />
       <SettingsPanel
-        initial={{ name: st.name, notifyEmail: st.notifyEmail ?? "", brandColor: st.brandColor, leadCapture: st.leadCapture, privacyEmail: st.privacyEmail ?? "", recovery: st.recovery, acceptCnpj: st.acceptCnpj }}
+        initial={{ name: st.name, notifyEmail: st.notifyEmail ?? "", brandColor: st.brandColor, leadCapture: st.leadCapture, privacyEmail: st.privacyEmail ?? "", recovery: st.recovery, acceptCnpj: st.acceptCnpj, checkoutTheme: st.checkoutTheme }}
         canWrite={canWrite}
         initialTab={initialTab}
         domain={domainView && domainView.enabled ? <DomainCard view={domainView} checkoutHost={host} slug={st.slug} /> : null}

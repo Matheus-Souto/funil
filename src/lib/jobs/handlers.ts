@@ -17,6 +17,13 @@ import { metaEventJob } from "@/lib/tracking/meta";
 import { backfillPageCountJob } from "@/lib/catalog/page-count";
 import { sweepAppTrialsJob } from "@/lib/apps/trials";
 import { domainRecheckJob } from "@/lib/domain/job";
+import {
+  appSubscriptionCancelJob,
+  appSubscriptionChangeJob,
+  appSubscriptionPixJob,
+  appSubscriptionReconcilePixJob,
+  appSubscriptionStartJob,
+} from "@/lib/apps/subscriptions";
 import type { JobHandler, JobHandlers, JobType } from "@/lib/jobs";
 
 /**
@@ -81,6 +88,11 @@ const registry: JobHandlers = {
   sweep_app_trials: sweepAppTrialsJob,
   notify_app: notifyAppJob,
   domain_recheck: domainRecheckJob,
+  app_subscription_start: appSubscriptionStartJob,
+  app_subscription_pix: appSubscriptionPixJob,
+  app_subscription_cancel: appSubscriptionCancelJob,
+  app_subscription_change: appSubscriptionChangeJob,
+  app_subscription_reconcile_pix: appSubscriptionReconcilePixJob,
 };
 
 export function registerHandler(type: JobType, handler: JobHandler): void {

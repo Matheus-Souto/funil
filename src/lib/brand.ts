@@ -107,3 +107,25 @@ export function brandVars(hex: string | null | undefined): BrandVars {
     "--color-brand-strong": strong,
   };
 }
+
+/** Fundo do checkout escuro (o `--color-bg` do tema escuro em buyer.module.css). */
+export const DARK_BG = "#0C0E0D";
+
+/**
+ * Variáveis da marca para o tema do checkout. No escuro, a cor e o texto sobre ela são os mesmos; o fundo suave vira a
+ * cor misturada ao fundo escuro (18%) e o "forte" (texto e links na cor da loja) CLAREIA até 4,5:1 sobre esse fundo.
+ */
+export function brandVarsFor(hex: string | null | undefined, theme: "light" | "dark"): BrandVars {
+  const light = brandVars(hex);
+  if (theme === "light") return light;
+  const brand = parseHex(light["--color-brand"])!;
+  const bg = parseHex(DARK_BG)!;
+  const soft = toHex(bg.map((v, i) => v + (brand[i]! - v) * 0.18) as Rgb);
+  const [h, s, l] = toHsl(brand);
+  let strong = light["--color-brand"];
+  for (let ll = l; contrastRatio(strong, soft) < AA && ll < 100; ) {
+    ll = Math.min(100, ll + 1);
+    strong = toHex(fromHsl(h, s, ll));
+  }
+  return { ...light, "--color-brand-soft": soft, "--color-brand-strong": strong };
+}

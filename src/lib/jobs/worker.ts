@@ -11,6 +11,8 @@ export const SWEEP_EVERY_MS = 24 * 60 * 60 * 1000;
 export const SWEEP_MCP_EVERY_MS = 60 * 60 * 1000;
 /** Retenção dos contatos de checkout abandonado (30 dias): uma varredura por hora, como o sweep_mcp. */
 export const SWEEP_LEADS_EVERY_MS = SWEEP_MCP_EVERY_MS;
+/** Reconciliação periódica de cobranças Pix pendentes de assinaturas ativas: uma por hora. */
+export const RECONCILE_SUBSCRIPTION_PIX_EVERY_MS = SWEEP_MCP_EVERY_MS;
 
 /** Quando agendar o sweep_leads: ao subir o worker, já (nada vencido espera uma hora); depois, de hora em hora. */
 export function sweepLeadsRunAt(startup: boolean, nowMs: number = Date.now()): Date {
@@ -52,6 +54,10 @@ export function startWorker(): () => void {
     // Retenção dos testes do app (ip e user agent em 7 dias, teste sem pagamento em 180): uma vez por dia.
     void scheduleOnce("sweep_app_trials", new Date(Date.now() + SWEEP_EVERY_MS)).catch((e: unknown) =>
       log.error("falha ao agendar sweep_app_trials", { error: e }),
+    );
+    // Assinaturas Pix ativas: reconcilia cobranças PENDING perdidas (caso PAYMENT_CREATED falhe ou ainda não esteja ativo).
+    void scheduleOnce("app_subscription_reconcile_pix", new Date(Date.now() + RECONCILE_SUBSCRIPTION_PIX_EVERY_MS)).catch((e: unknown) =>
+      log.error("falha ao agendar app_subscription_reconcile_pix", { error: e }),
     );
     // PCI DSS 11.6.1: cabeçalhos e scripts das páginas de pagamento conferidos em produção, toda semana.
     void scheduleOnce("pci_page_monitor", new Date(Date.now() + PCI_MONITOR_EVERY_MS)).catch((e: unknown) =>

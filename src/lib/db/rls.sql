@@ -53,8 +53,8 @@ $$;
 --                                            `card` só enxerga linhas `kind = 'asaas'` (SMTP e Meta guardam segredos).
 --                                            Sem insert, update nem delete.
 --   card_attempt    select, insert           tentativa (idempotência, janela de bloqueio, repetição com a mesma chave).
---                   update (status, asaas_payment_id, error_message, resolved_at)
---                                            fechar a tentativa.
+--                   update (status, asaas_payment_id, asaas_subscription_id, error_message, resolved_at)
+--                                            fechar a tentativa e registrar o id remoto da assinatura criada.
 --   payment         select, insert           cobrança aprovada (applyCharge) e a liquidada na conferência
 --                                            (applyAsaasPayment, o caminho do webhook).
 --                   update (status)          a conferência atualiza o status de uma cobrança que o pedido já conhecia.
@@ -95,7 +95,7 @@ begin
   grant update (status, paid_at) on orders to card;
   grant update (asaas_customer_id, asaas_account_key) on customer to card;
   grant insert on card_attempt, payment to card;
-  grant update (status, asaas_payment_id, error_message, resolved_at) on card_attempt to card;
+  grant update (status, asaas_payment_id, asaas_subscription_id, error_message, resolved_at) on card_attempt to card;
   grant update (status) on payment to card;
   grant select, insert, update, delete on rate_limit to card;
   grant insert on job, store_alert, audit_log to card;

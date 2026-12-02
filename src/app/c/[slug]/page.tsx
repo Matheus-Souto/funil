@@ -2,13 +2,16 @@ import { randomUUID } from "node:crypto";
 import { cookies, headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { ActionError, runAction } from "@/lib/actions/core";
+import { checkoutEmbedAncestors } from "@/lib/apps/embed";
 import { checkoutOffer } from "@/lib/catalog/checkout-offer";
 import { getPublicOffer } from "@/lib/catalog/offers";
 import { checkoutMethods } from "@/lib/checkout";
 import { clientIpFrom } from "@/lib/client-ip";
 import { cardServiceConfigured, env } from "@/lib/env";
-import { getStoreBrandColor, resolveStore } from "@/lib/stores";
+import { signFrameAncestors } from "@/lib/payments/card-ancestors";
+import { getStoreCheckoutLook, resolveStore } from "@/lib/stores";
 import { parseTouch } from "@/lib/tracking/touch";
+import { EmbedBridge } from "../../(design)/embed-bridge";
 import { BuyerShell } from "../../(design)/shell";
 import { appGate } from "./app-gate";
 import { AppSessionBlocked, CheckoutForm } from "./checkout-form";
@@ -46,17 +49,25 @@ export default async function CheckoutPage({ params, searchParams }: { params: P
     if (e instanceof ActionError && (e.code === "not_found" || e.code === "invalid_input")) notFound();
     throw e;
   }
-  const brandColor = await getStoreBrandColor(store.id);
+  const { brandColor, theme } = await getStoreCheckoutLook(store.id);
   // `?s=` decide a tela antes de qualquer formulário ou analytics (app-gate.ts).
   const app = await appGate(store.id, slug, offer.delivery, firstParam(sp.s));
+  const wantsEmbed = firstParam(sp.embed) === "1";
   if (app && "blocked" in app) {
     return (
-      <BuyerShell storeName={store.name} brandColor={brandColor}>
+      <BuyerShell storeName={store.name} brandColor={brandColor} theme={theme} embed={wantsEmbed}>
         <AppSessionBlocked offerName={offer.name} message={app.blocked} />
       </BuyerShell>
     );
   }
-  const appSession = app?.session ?? null;
+  const rawSession = app?.session ?? null;
+  // Checkout embutido: confere contra a lista ATUAL de Hosts de retorno da loja antes de habilitar a ponte ou assinar `?a=`.
+  const rawEmbedOrigin = wantsEmbed ? (rawSession?.embedOrigin ?? null) : null;
+  const allowedEmbedOrigins =
+    rawEmbedOrigin && rawSession
+      ? await runAction(checkoutEmbedAncestors, { storeId: store.id, actor: { kind: "public" }, origin: "public" }, { sessionId: rawSession.sessionId, slug })
+      : [];
+  const embedOrigin = rawEmbedOrigin && allowedEmbedOrigins.includes(rawEmbedOrigin) ? rawEmbedOrigin : null;
   const jar = await cookies();
   // Toque: `ft` (primeiro toque do t.js) + parâmetros desta URL; fbc/fbp dos cookies do Pixel (ou do fbclid).
   const { first, last, ref } = parseTouch(urlOf(slug, sp), { _fbc: jar.get("_fbc")?.value, _fbp: jar.get("_fbp")?.value });
@@ -64,18 +75,36 @@ export default async function CheckoutPage({ params, searchParams }: { params: P
   const eventId = randomUUID();
   // Chave do contato desta visita (só com a captura ligada): é ela que dá direito de alterar ou apagar a linha.
   // Pelo app não há captura: o comprador já é conhecido pela sessão.
-  const lead = offer.leadCapture && !appSession ? { key: randomUUID(), privacyEmail: offer.leadCapture.privacyEmail } : null;
+  const lead = offer.leadCapture && !rawSession ? { key: randomUUID(), privacyEmail: offer.leadCapture.privacyEmail } : null;
   // Sem o serviço de cartão configurado, só Pix (oferta só de cartão: o checkout mostra o cartão indisponível).
   const cardOrigin = cardServiceConfigured(env) ? env.CARD_ORIGIN : null;
   const methods = checkoutMethods(offer.methods, cardOrigin !== null);
   if (methods.length === 0) notFound();
+  const appSession = rawSession
+    ? {
+        ...rawSession,
+        embedOrigin,
+        plan: {
+          ...rawSession.plan,
+          pair: rawSession.plan.pair
+            ? { ...rawSession.plan.pair, methods: checkoutMethods(rawSession.plan.pair.methods, cardOrigin !== null) }
+            : null,
+        },
+      }
+    : null;
+  const anyCard = methods.includes("card") || Boolean(appSession?.plan.pair?.methods.includes("card"));
   const wantsCard = sp.metodo === "cartao" && methods.includes("card");
   // `?cupom=`: prévia no servidor (uma vez por carregamento); cupom ruim só abre o campo com a mensagem neutra. Pelo app
   // não há cupom (o preço é o da oferta).
   const coupon = appSession ? null : await initialCoupon(store.id, slug, sp.cupom, clientIpFrom(h, env.TRUST_PROXY));
 
+  // Embutido: o iframe do cartão também precisa autorizar o app na cadeia de molduras (origens assinadas para o `card`,
+  // só após confirmar acima que `embedOrigin` continua nos Hosts de retorno da loja).
+  const ancestors = embedOrigin && cardOrigin ? `?a=${encodeURIComponent(signFrameAncestors(store.id, [embedOrigin], env.CARD_TICKET_KEY!))}` : "";
+
   return (
-    <BuyerShell storeName={store.name} brandColor={brandColor}>
+    <BuyerShell storeName={store.name} brandColor={brandColor} theme={theme} embed={embedOrigin !== null}>
+      {embedOrigin ? <EmbedBridge origin={embedOrigin} /> : null}
       {/* InitiateCheckout do navegador: o valor que a pessoa vai pagar (com o cupom do `?cupom=` já aplicado). Pelo app,
           sem Pixel na página: ele manda a URL inteira ao Meta, e o `?s=` dá acesso ao nome e ao e-mail da sessão. O
           InitiateCheckout sai do servidor quando o pedido é criado. */}
@@ -91,10 +120,11 @@ export default async function CheckoutPage({ params, searchParams }: { params: P
         lead={lead}
         appSession={appSession}
         turnstileSiteKey={env.TURNSTILE_SITE_KEY ?? null}
+        embedOrigin={embedOrigin}
         brandColor={brandColor}
         cardFrame={
-          cardOrigin !== null && methods.includes("card")
-            ? { origin: cardOrigin, src: `${cardOrigin}/form/${encodeURIComponent(store.id)}` }
+          cardOrigin !== null && anyCard
+            ? { origin: cardOrigin, src: `${cardOrigin}/form/${encodeURIComponent(store.id)}${ancestors}` }
             : null
         }
       />

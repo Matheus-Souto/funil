@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ActionError, defineAction, runAction, type Ctx } from "@/lib/actions/core";
 import { alertSeller } from "@/lib/alerts";
 import { enqueueAppNotice } from "@/lib/apps/events";
+import { routeSubscriptionCharge } from "@/lib/apps/subscription-charges";
 import { timingSafeEqualStr } from "@/lib/crypto";
 import { withStore } from "@/lib/db/client";
 import { orders, payment } from "@/lib/db/schema";
@@ -47,8 +48,8 @@ export function mapAsaasStatus(s: string): OrderStatus | null {
   }
 }
 
-function rawOf(installment: string | null, duplicate: boolean): Record<string, unknown> | null {
-  const r = { ...(installment ? { installment } : {}), ...(duplicate ? { duplicate: true } : {}) };
+function rawOf(installment: string | null, duplicate: boolean, subscription?: string | null): Record<string, unknown> | null {
+  const r = { ...(installment ? { installment } : {}), ...(duplicate ? { duplicate: true } : {}), ...(subscription ? { subscription } : {}) };
   return Object.keys(r).length > 0 ? r : null;
 }
 
@@ -88,6 +89,11 @@ export const applyAsaasPayment = defineAction({
     parcelsUnavailable: z.boolean().optional(),
     /** Valor desta cobrança (centavos); numa parcela, o valor da parcela. */
     chargeCents: z.number().int().min(0).optional(),
+    /** Cobrança de assinatura: o id da assinatura no Asaas e o `externalReference` dela (o id da assinatura do funil). */
+    subscription: z.string().min(1).max(100).nullable().optional(),
+    subscriptionRef: z.string().max(100).nullable().optional(),
+    /** Vencimento da cobrança (YYYY-MM-DD), para o Pix do ciclo sair alguns dias antes. */
+    dueDate: z.string().max(20).nullable().optional(),
   }),
   permission: "system",
   auditInput: (i) => ({
@@ -99,12 +105,31 @@ export const applyAsaasPayment = defineAction({
     parcels: i.parcels?.map((x) => ({ id: x.id, status: x.status, cents: x.cents, refunds: x.refunds })) ?? null,
     parcelsUnavailable: i.parcelsUnavailable ?? false,
     chargeCents: i.chargeCents ?? null,
+    subscription: i.subscription ?? null,
   }),
   // Duas lojas na mesma conta Asaas recebem cada evento nos dois webhooks: na loja que não tem o pedido (ou sem pedido
   // nosso), nada muda e a auditoria não guarda dados da cobrança alheia (id, valor, status, estornos, parcelas).
-  auditSuccess: (out: { applied: boolean; reason?: string }) => out.reason !== "sem_pedido" && out.reason !== "pedido_de_outra_loja",
+  auditSuccess: (out: { applied: boolean; reason?: string }) =>
+    out.reason !== "sem_pedido" && out.reason !== "pedido_de_outra_loja" && out.reason !== "assinatura_desconhecida",
   async run(ctx, input) {
     let p = input;
+    // Cobrança de assinatura: o `externalReference` é o da assinatura, não de um pedido. Descobre (ou cria, num ciclo
+    // novo) o pedido dela e segue pelo caminho de sempre com ele.
+    if (p.subscription) {
+      const r = await routeSubscriptionCharge(ctx, {
+        paymentId: p.paymentId,
+        status: p.status,
+        valueCents: p.chargeCents ?? p.valueCents,
+        subscription: p.subscription,
+        subscriptionRef: p.subscriptionRef ?? null,
+        dueDate: p.dueDate ?? null,
+      });
+      if ("skip" in r) {
+        log.info("evento do Asaas ignorado", { storeId: ctx.storeId, reason: r.skip });
+        return { applied: false, reason: r.skip };
+      }
+      p = { ...p, externalReference: r.orderId };
+    }
     // Fora da auditoria (ver `auditSuccess`), mas com rastro para o operador: só a loja e o motivo, nada da cobrança.
     if (!p.externalReference || !UUID.test(p.externalReference)) {
       log.info("evento do Asaas ignorado", { storeId: ctx.storeId, reason: "sem_pedido" });
@@ -174,7 +199,7 @@ export const applyAsaasPayment = defineAction({
           status: p.status,
           amountCents: p.valueCents,
           // Só é duplicada se o pedido já estava resolvido; se esta cobrança é quem paga o pedido, é a cobrança "boa".
-          raw: rawOf(installment, o.status !== "pending" && o.status !== "expired"),
+          raw: rawOf(installment, o.status !== "pending" && o.status !== "expired", p.subscription),
         })
         .onConflictDoNothing();
       if (o.status !== "pending" && o.status !== "expired") {
@@ -195,7 +220,7 @@ export const applyAsaasPayment = defineAction({
           providerId: p.paymentId,
           status: p.status,
           amountCents: o.totalCents,
-          raw: rawOf(installment, false),
+          raw: rawOf(installment, false, p.subscription),
         })
         .onConflictDoNothing();
     } else if (row && row.status !== p.status) {
@@ -394,6 +419,9 @@ export const alertAsaasKeyRejected = defineAction({
 });
 
 export type AsaasPaymentInput = {
+  subscription?: string | null;
+  subscriptionRef?: string | null;
+  dueDate?: string | null;
   paymentId: string;
   status: string;
   valueCents: number;
@@ -431,7 +459,22 @@ export async function asaasPaymentInput(client: AsaasClient, fresh: AsaasPayment
       }
     }
   }
+  // Cobrança de assinatura: reconsulta a assinatura para ler o `externalReference` dela (o id da assinatura do funil).
+  // Se a assinatura já não existe lá (4xx permanente, ex.: 404 após cancelamento), não descarta a cobrança: estorno e
+  // chargeback de pagamento já conhecido localmente continuam sendo aplicados; cobrança desconhecida segue ignorada.
+  let subscription: { subscription: string; subscriptionRef: string | null } | null = null;
+  if (typeof fresh.subscription === "string" && fresh.subscription) {
+    let ref: string | null = null;
+    try {
+      const s = await client.getSubscription(fresh.subscription);
+      ref = typeof s.externalReference === "string" ? s.externalReference : null;
+    } catch (e) {
+      if (permanentAsaasError(e) === null) throw e;
+    }
+    subscription = { subscription: fresh.subscription, subscriptionRef: ref };
+  }
   return {
+    ...(subscription ? { ...subscription, dueDate: typeof fresh.dueDate === "string" ? fresh.dueDate.slice(0, 20) : null } : {}),
     paymentId: fresh.id,
     status: String(fresh.status),
     valueCents,

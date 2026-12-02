@@ -274,3 +274,44 @@ ${button(d.acceptUrl, "Aceitar convite", b["--color-brand"], b["--color-on-brand
   const text = [title, "", bodyText(inviter, store, role), `Aceitar convite: ${oneLine(d.acceptUrl)}`, "", cancel].join("\n");
   return { subject, html: layout({ title: subject, storeName: d.storeName, brand, body, footer }), text };
 }
+
+export interface CyclePixEmailData {
+  storeName: string;
+  brandColor: string | null;
+  buyerName: string;
+  /** Nome do plano (a oferta). */
+  planName: string;
+  totalCents: number;
+  /** Vencimento da cobrança do ciclo (data do Asaas). */
+  dueDate: Date | null;
+  /** Página pública do pedido do ciclo (QR Code e copia e cola). */
+  payUrl: string;
+}
+
+/** Pix de um ciclo da assinatura (renovação no Pix): o botão leva à página do pedido, com o QR Code e o copia e cola. */
+export function cyclePixEmail(d: CyclePixEmailData): { subject: string; html: string; text: string } {
+  const b = brandVars(d.brandColor);
+  const subject = `Pix da renovação: ${d.planName}`;
+  const hello = firstName(d.buyerName);
+  const due = d.dueDate ? dateSP(d.dueDate) : null;
+  const lead = `O Pix de ${brl(d.totalCents)} para renovar o ${d.planName} já está disponível${due ? `, com vencimento em ${due}` : ""}.`;
+  const body = `<tr><td style="padding:32px 32px 8px">
+<h1 style="margin:0;font-size:24px;line-height:1.25">${hello ? `Olá, ${esc(hello)}! ` : ""}Sua renovação chegou.</h1>
+<p style="margin:10px 0 0;font-size:16px;color:${C.muted}">${esc(lead)}</p>
+</td></tr>
+<tr><td style="padding:20px 32px 8px">${button(d.payUrl, "Pagar com Pix", b["--color-brand"], b["--color-on-brand"])}</td></tr>
+<tr><td style="padding:12px 32px 30px;font-size:14px;color:${C.muted}"><p style="margin:0">Na página aparecem o QR Code e o código copia e cola. Se você já pagou, pode ignorar este e-mail.</p></td></tr>`;
+  const footer = `<p style="margin:0">Você recebeu este e-mail porque assinou o ${esc(d.planName)} na ${esc(d.storeName)} com renovação automática no Pix.</p>
+<p style="margin:0;word-break:break-all">Se o botão não funcionar, copie o link: ${esc(d.payUrl)}</p>`;
+  const text = [
+    `${hello ? `Olá, ${oneLine(hello)}! ` : ""}Sua renovação chegou.`,
+    "",
+    oneLine(lead),
+    "",
+    `Pagar com Pix: ${d.payUrl}`,
+    "",
+    "Na página aparecem o QR Code e o código copia e cola. Se você já pagou, pode ignorar este e-mail.",
+    `Equipe ${oneLine(d.storeName)}`,
+  ].join("\n");
+  return { subject, html: layout({ title: subject, storeName: d.storeName, brand: b["--color-brand-strong"], body, footer }), text };
+}

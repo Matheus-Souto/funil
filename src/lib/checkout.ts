@@ -24,13 +24,15 @@ import { and, count, desc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-or
 import QRCode from "qrcode";
 import { z } from "zod";
 import { ActionError, defineAction, runAction, type ActionErrorCode, type Ctx } from "@/lib/actions/core";
-import { checkoutSessionState, loadCheckoutSession, sessionInvalid, sessionOrigin, type CheckoutSession, type SessionClosed } from "@/lib/apps/sessions";
+import { isQuantityOffer, quantityTotal } from "@/lib/apps/pricing";
+import { checkoutSessionState, loadCheckoutSession, sessionCoversOffer, sessionInvalid, sessionOrigin, type CheckoutSession, type SessionClosed } from "@/lib/apps/sessions";
+import { createPendingSubscription } from "@/lib/apps/subscription-start";
 import { UNKNOWN_IP } from "@/lib/client-ip";
 import { couponInvalid, isCouponRefusal, resolveCoupon } from "@/lib/coupons/apply";
 import { COUPON_INVALID_MESSAGE, COUPON_LIMIT_MESSAGE, PRICE_CHANGED_MESSAGE } from "@/lib/coupons/messages";
 import { COUPON, computeDiscount, normalizeCode } from "@/lib/coupons/rules";
 import { withStore } from "@/lib/db/client";
-import { appCheckoutSession, checkoutView as checkoutViewTable, customer, offer, orderItem, orders, payment, product, store } from "@/lib/db/schema";
+import { appCheckoutSession, appSubscription, checkoutView as checkoutViewTable, customer, offer, orderItem, orders, payment, product, store } from "@/lib/db/schema";
 import { getIntegration } from "@/lib/integrations";
 import { log } from "@/lib/log";
 import { BUMP_UNAVAILABLE, createOrder, orderParts, type Order } from "@/lib/orders/create";
@@ -57,6 +59,7 @@ export const APP_SESSION_REQUIRED_MESSAGE = "Abra o pagamento pelo app";
 /** Cupom ou acréscimo no pagamento pelo app (fase 1: o preço do app é o da oferta). */
 export const APP_NO_COUPON_MESSAGE = "Cupom não vale no pagamento pelo app";
 export const APP_NO_BUMP_MESSAGE = "Acréscimo não vale no pagamento pelo app";
+export const RENEW_UNAVAILABLE_MESSAGE = "Esta oferta não tem renovação automática";
 const EXPECTED_TOTAL_MESSAGE = "Informe o total mostrado no checkout";
 export const ASAAS_LIMIT_MESSAGE = "Muitas compras seguidas. Aguarde alguns minutos e tente de novo.";
 export const PIX_MANUAL_LIMITS = { perIpPerHour: 5, perEmail: 3 } as const;
@@ -141,6 +144,11 @@ const startInput = z.object({
   couponCode,
   /** Total que o checkout mostrou ao comprador; diferente do recalculado -> `conflict` PRICE_CHANGED, sem pedido. */
   expectedTotalCents: cents.optional(),
+  /**
+   * Oferta de app com renovação opcional: o comprador escolheu "Renovação automática" (assinatura no Asaas). Ausente ou
+   * `false`: paga só este período. Em oferta sem renovação, `true` é recusado.
+   */
+  renew: z.boolean().optional(),
   /** Preenchidos pela borda HTTP (nunca pelo navegador). */
   clientIp: z.string().min(1).max(64),
   userAgent: z.string().max(500),
@@ -193,6 +201,8 @@ type StartOutput = {
   reused?: boolean;
   /** Pix reaproveitado com o QR já guardado: a página do pedido o mostra sem chamar o Asaas de novo. */
   qrReady?: boolean;
+  /** Renovação automática no cartão: vai assinada no bilhete (o `card` cria a assinatura no Asaas). */
+  subscription?: { id: string; cycle: "monthly" | "yearly" };
 };
 
 export const checkoutStart = defineAction({
@@ -209,6 +219,7 @@ export const checkoutStart = defineAction({
     hasBump: i.withBump,
     ...(i.sessionId !== undefined ? { viaApp: true } : i.customer.email !== undefined ? { emailHash: sha256(i.customer.email) } : {}),
     ...(i.couponCode !== undefined ? { coupon: normalizeCode(i.couponCode) } : {}),
+    ...(i.renew ? { renew: true } : {}),
   }),
   /**
    * Só LÊ os contadores de pedido (`rate_limit`, outra conexão: fora da transação). Quem decide qual vale é `run`, pelo
@@ -260,7 +271,8 @@ export const checkoutStart = defineAction({
       if (o.delivery !== "app") throw sessionInvalid();
       if (input.sessionId === undefined) throw new ActionError("invalid_input", APP_SESSION_REQUIRED_MESSAGE);
       appSession = await loadCheckoutSession(ctx.tx, ctx.storeId, input.sessionId, { now: server?.now, lock: true });
-      if (!appSession || appSession.offerId !== o.id) throw sessionInvalid();
+      // A oferta da sessão ou a oferta par dela (seletor Mensal/Anual).
+      if (!appSession || !sessionCoversOffer(appSession, o)) throw sessionInvalid();
       if (input.couponCode !== undefined) throw new ActionError("invalid_input", APP_NO_COUPON_MESSAGE, [{ path: ["couponCode"], message: APP_NO_COUPON_MESSAGE }]);
       if (input.withBump) throw new ActionError("invalid_input", APP_NO_BUMP_MESSAGE, [{ path: ["withBump"], message: APP_NO_BUMP_MESSAGE }]);
       // Todo pedido de app confere o total que o comprador viu (o preço da oferta pode mudar com a página aberta).
@@ -268,6 +280,22 @@ export const checkoutStart = defineAction({
         throw new ActionError("invalid_input", EXPECTED_TOTAL_MESSAGE, [{ path: ["expectedTotalCents"], message: EXPECTED_TOTAL_MESSAGE }]);
       }
     }
+    if (input.renew && (o.recurrence !== "optional" || !appSession || appSession.upgradeCents !== null)) {
+      throw new ActionError("invalid_input", RENEW_UNAVAILABLE_MESSAGE, [{ path: ["renew"], message: RENEW_UNAVAILABLE_MESSAGE }]);
+    }
+    const renew = input.renew === true;
+    // Oferta de quantidade: a quantidade é a da sessão (o app escolheu); o total sai das faixas de agora.
+    let quantity: number | undefined;
+    let expectedOrderCents = o.priceCents;
+    if (appSession && isQuantityOffer(o)) {
+      const q = appSession.quantity === null ? null : quantityTotal(o, appSession.quantity);
+      if (!q || "error" in q) throw sessionInvalid();
+      quantity = appSession.quantity!;
+      expectedOrderCents = q.totalCents;
+    }
+    // Upgrade: cobra a diferença proporcional que o app mandou (conferida na criação da sessão), não o preço.
+    const upgrade = appSession && appSession.upgradeCents !== null ? { cents: appSession.upgradeCents, subscriptionId: appSession.upgradeSubscriptionId } : undefined;
+    if (upgrade) expectedOrderCents = upgrade.cents;
     if (!o.methods.includes(input.method)) {
       throw new ActionError("invalid_input", "Forma de pagamento indisponível nesta oferta", [{ path: ["method"] }]);
     }
@@ -296,6 +324,8 @@ export const checkoutStart = defineAction({
       userAgent: input.userAgent,
       leadKey: appSession ? undefined : input.leadKey,
       app: appSession ? { account: appSession.account, sessionId: appSession.id } : undefined,
+      quantity,
+      upgrade,
     };
     const create = (method: "pix_manual" | "pix_asaas" | "card_asaas", withCpf?: string, fallback = false) => {
       if (method === "pix_manual" ? !limits.manualIpOk : !limits.asaasOk) {
@@ -329,7 +359,18 @@ export const checkoutStart = defineAction({
             eq(orders.appSessionId, appSession.id),
             eq(orders.method, method),
             eq(orders.status, "pending"),
-            eq(orders.totalCents, o.priceCents),
+            eq(orders.offerId, o.id),
+            eq(orders.totalCents, expectedOrderCents),
+            sql`${orders.quantity} is not distinct from ${quantity ?? null}`,
+            eq(orders.upgrade, upgrade !== undefined),
+            // A mesma escolha de renovação (pedido com assinatura só serve a quem pediu renovação, e vice-versa).
+            // Nunca reaproveita pedido cuja assinatura já foi cancelada.
+            renew
+              ? and(
+                  isNotNull(orders.appSubscriptionId),
+                  sql`exists (select 1 from app_subscription s where s.id = ${orders.appSubscriptionId} and s.status <> 'cancelled')`,
+                )
+              : isNull(orders.appSubscriptionId),
             eq(orders.buyerPhone, buyer.phone),
             eq(orders.buyerCpf, doc),
             or(isNull(orders.expiresAt), gt(orders.expiresAt, now)),
@@ -338,25 +379,36 @@ export const checkoutStart = defineAction({
         .orderBy(desc(orders.createdAt))
         .limit(1);
       if (open) {
-        if (open.totalCents !== input.expectedTotalCents) throw priceChanged(open.totalCents);
-        const [qr] =
-          method === "pix_asaas"
-            ? await ctx.tx
-                .select({ id: payment.id })
-                .from(payment)
-                .where(and(eq(payment.orderId, open.id), eq(payment.provider, "asaas"), eq(payment.status, "PENDING"), isNotNull(payment.pixCopyPaste)))
-                .limit(1)
-            : [];
-        return {
-          publicId: open.publicId,
-          method,
-          orderId: open.id,
-          totalCents: open.totalCents,
-          maxInstallments: installmentsFor(o.maxInstallments, open.totalCents, { discounted: false }),
-          acceptCnpj,
-          reused: true,
-          qrReady: qr !== undefined,
-        };
+        const sub = open.appSubscriptionId
+          ? (
+              await ctx.tx
+                .select({ id: appSubscription.id, cycle: appSubscription.cycle, status: appSubscription.status })
+                .from(appSubscription)
+                .where(eq(appSubscription.id, open.appSubscriptionId))
+            )[0]
+          : undefined;
+        if (!open.appSubscriptionId || (sub && sub.status !== "cancelled")) {
+          if (open.totalCents !== input.expectedTotalCents) throw priceChanged(open.totalCents);
+          const [qr] =
+            method === "pix_asaas"
+              ? await ctx.tx
+                  .select({ id: payment.id })
+                  .from(payment)
+                  .where(and(eq(payment.orderId, open.id), eq(payment.provider, "asaas"), eq(payment.status, "PENDING"), isNotNull(payment.pixCopyPaste)))
+                  .limit(1)
+              : [];
+          return {
+            publicId: open.publicId,
+            method,
+            orderId: open.id,
+            totalCents: open.totalCents,
+            maxInstallments: installmentsFor(o.maxInstallments, open.totalCents, { discounted: false }),
+            acceptCnpj,
+            reused: true,
+            qrReady: qr !== undefined,
+            ...(sub ? { subscription: { id: sub.id, cycle: sub.cycle as "monthly" | "yearly" } } : {}),
+          };
+        }
       }
     }
 
@@ -394,6 +446,11 @@ export const checkoutStart = defineAction({
     if (input.expectedTotalCents !== undefined && order.totalCents !== input.expectedTotalCents) throw priceChanged(order.totalCents);
     // A sessão aponta para o pedido mais recente dela (Pix pendente e depois cartão: o do cartão).
     if (appSession) await ctx.tx.update(appCheckoutSession).set({ orderId: order.id }).where(and(eq(appCheckoutSession.storeId, ctx.storeId), eq(appCheckoutSession.id, appSession.id)));
+    // Renovação automática: a assinatura nasce pendente, ligada ao pedido; vira ativa quando ele for confirmado.
+    const subscription =
+      renew && appSession
+        ? await createPendingSubscription(ctx.tx, ctx.storeId, { order, offer: o, account: appSession.account, method: order.method === "card_asaas" ? "card" : "pix" })
+        : undefined;
     // Pedido criado: InitiateCheckout do servidor com o id do navegador (na mesma transação: só sai se o pedido existir).
     await enqueueInitiateCheckout(ctx.tx, ctx.storeId, order.id, input.eventId);
     return {
@@ -405,6 +462,7 @@ export const checkoutStart = defineAction({
       totalCents: order.totalCents,
       maxInstallments: installmentsFor(o.maxInstallments, order.totalCents, { discounted: order.discountCents > 0 }),
       acceptCnpj,
+      ...(subscription ? { subscription } : {}),
     };
   },
 });
@@ -487,6 +545,7 @@ export async function startCheckout(
         totalCents: out.totalCents,
         maxInstallments: out.maxInstallments,
         ...(out.acceptCnpj ? { acceptCnpj: true } : {}),
+        ...(out.subscription ? { subscription: out.subscription } : {}),
       },
       opts.cardTicketKey,
       opts.now,
@@ -601,7 +660,12 @@ export const checkoutRenewCardTicket = defineAction({
   permission: "public",
   // Anônima e repetível (o bilhete dura 30 min): sem linha de auditoria, como checkout.view.
   audit: false,
-  async run(ctx, input, _prepared: undefined, server?: { ticketKey: string; now?: Date }): Promise<{ ticket: string } | { sessionClosed: true }> {
+  async run(
+    ctx,
+    input,
+    _prepared: undefined,
+    server?: { ticketKey: string; now?: Date },
+  ): Promise<{ ticket: string } | { sessionClosed: true } | { subscriptionCancelled: true }> {
     if (!server?.ticketKey) throw new Error("checkout.renewCardTicket sem a chave dos bilhetes (call.server.ticketKey)");
     const now = server.now ?? new Date();
     // Só quem tinha um bilhete do MESMO pedido e da MESMA loja (íntegro; vencido há no máximo 24 h): saber o
@@ -618,6 +682,7 @@ export const checkoutRenewCardTicket = defineAction({
         totalCents: orders.totalCents,
         discountCents: orders.discountCents,
         appSessionId: orders.appSessionId,
+        appSubscriptionId: orders.appSubscriptionId,
         maxInstallments: offer.maxInstallments,
       })
       .from(orders)
@@ -639,7 +704,20 @@ export const checkoutRenewCardTicket = defineAction({
     const terms = { totalCents: o.totalCents, maxInstallments: installmentsFor(o.maxInstallments, o.totalCents, { discounted: o.discountCents > 0 }) };
     // A opção de CNPJ vale como está agora na loja (desligada depois do pedido: o bilhete novo deixa de aceitar).
     const cnpj = (await storeAcceptsCnpj(ctx)) ? { acceptCnpj: true } : {};
-    return { ticket: issueCardTicket({ storeId: ctx.storeId, orderId: o.id, publicId: o.publicId, ...terms, ...cnpj }, server.ticketKey, now) };
+    // Renovação automática: nunca renova bilhete de pedido cuja assinatura já foi cancelada (expira o pedido).
+    let subscription: { subscription?: { id: string; cycle: "monthly" | "yearly" } } = {};
+    if (o.appSubscriptionId) {
+      const [sub] = await ctx.tx
+        .select({ id: appSubscription.id, cycle: appSubscription.cycle, status: appSubscription.status })
+        .from(appSubscription)
+        .where(eq(appSubscription.id, o.appSubscriptionId));
+      if (!sub || sub.status === "cancelled") {
+        await transitionOrder(ctx, o.id, "expired", "assinatura cancelada");
+        return { subscriptionCancelled: true };
+      }
+      subscription = { subscription: { id: sub.id, cycle: sub.cycle as "monthly" | "yearly" } };
+    }
+    return { ticket: issueCardTicket({ storeId: ctx.storeId, orderId: o.id, publicId: o.publicId, ...terms, ...cnpj, ...subscription }, server.ticketKey, now) };
   },
 });
 
@@ -652,8 +730,9 @@ export async function renewCardTicket(call: { storeId: string }, raw: unknown, k
   // Só os dois campos do navegador na entrada; a chave e a hora vão por `server`.
   const input = { publicId: body.publicId, ticket: body.ticket };
   const r = await runAction(checkoutRenewCardTicket, { ...publicCall(call.storeId), server: { ticketKey: key, now } }, input);
-  // Sessão do app encerrada: o pedido já foi expirado (commit feito); o checkout trata como recusa definitiva.
+  // Sessão do app encerrada ou assinatura cancelada: o pedido já foi expirado (commit feito); o checkout trata como recusa definitiva.
   if ("sessionClosed" in r) throw sessionInvalid();
+  if ("subscriptionCancelled" in r) throw new ActionError("conflict", "Assinatura cancelada");
   return r.ticket;
 }
 

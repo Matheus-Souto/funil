@@ -49,6 +49,10 @@ import {
 } from "./coupon-logic";
 import { forgetLeadInput, nextLeadSend, readLeadOptOut, writeLeadOptOut } from "./lead-capture";
 import { checkoutTracking } from "./tracking";
+import type { AppSessionView } from "./app-gate";
+import { postToParent, safeEmbedError } from "../../(design)/embed-bridge";
+import a from "./app-checkout.module.css";
+import { Odometer, PeriodToggle } from "./motion";
 
 type Touch = { first: Record<string, string> | null; last: Record<string, string> | null };
 
@@ -173,12 +177,7 @@ function Turnstile({ siteKey, onToken }: { siteKey: string; onToken: (t: string)
  * Sessão de pagamento do app (`?s=`): nome e e-mail vêm dela e aparecem travados (texto, não campo); o telefone só é
  * pedido se o app não mandou. Sem cupom, bump nem captura de contato.
  */
-export interface AppSession {
-  sessionId: string;
-  name: string;
-  email: string;
-  hasPhone: boolean;
-}
+export type AppSession = AppSessionView;
 
 /** Oferta de app aberta sem sessão válida: só a mensagem (sem formulário, nenhum pedido possível). */
 export function AppSessionBlocked({ offerName, message }: { offerName: string; message: string }) {
@@ -220,14 +219,45 @@ export function CheckoutForm(props: {
   brandColor: string | null;
   /** Iframe do cartão (`${CARD_ORIGIN}/form/${storeId}`); `null` = sem cartão (a oferta não tem, ou falta o serviço). */
   cardFrame: { origin: string; src: string } | null;
+  /** Checkout embutido no app: a origem do app (o `postMessage` vai só para ela). */
+  embedOrigin?: string | null;
 }) {
   const { offer, storeName, touch, refCode, eventId, lead, turnstileSiteKey, cardFrame } = props;
   const appSession = props.appSession ?? null;
+  const embedOrigin = props.embedOrigin ?? null;
+  // Plano de app: a oferta da sessão ou a par (seletor Mensal/Anual); renovação automática marcada por padrão.
+  const pair = appSession?.plan.pair ?? null;
+  const [slug, setSlug] = useState(offer.slug);
+  const onPair = pair !== null && slug === pair.slug;
+  const activeMethods: Method[] = onPair ? pair.methods : offer.methods;
+  const plan = appSession
+    ? {
+        cycle: onPair ? pair.cycle : appSession.plan.cycle,
+        recurrence: onPair ? pair.recurrence : appSession.plan.recurrence,
+        name: onPair ? pair.name : offer.name,
+        priceCents: appSession.upgrade
+          ? appSession.upgrade.totalCents
+          : appSession.quantity
+            ? appSession.quantity.totalCents
+            : onPair
+              ? pair.priceCents
+              : offer.priceCents,
+      }
+    : null;
+  const [renewChoice, setRenewChoice] = useState(true);
+  const renew = plan?.recurrence === "optional" ? renewChoice : undefined;
   // Pelo app, o telefone só é pedido se a sessão não trouxe.
   const askPhone = !appSession?.hasPhone;
   const router = useRouter();
   const hydrated = useHydrated();
   const [method, setMethod] = useState<Method>(props.initialMethod);
+  function selectSlug(nextSlug: string) {
+    setSlug(nextSlug);
+    const nextMethods = pair !== null && nextSlug === pair.slug ? pair.methods : offer.methods;
+    if (nextMethods.length > 0 && !nextMethods.includes(method)) {
+      setMethod(nextMethods.includes("pix") ? "pix" : nextMethods[0]!);
+    }
+  }
   const [withBump, setWithBump] = useState(false);
   // Cupom (D7): estado e regras em coupon-logic.ts. `couponBusy` trava o envio enquanto a prévia está no ar; `couponSeq`
   // descarta resposta de prévia que chegou depois de outra mais nova (bump marcado e desmarcado em sequência).
@@ -299,7 +329,8 @@ export function CheckoutForm(props: {
   }
 
   const bumpCents = offer.bump?.priceCents ?? null;
-  const total = displayTotal({ priceCents: offer.priceCents, bumpCents }, coupon, withBump);
+  // Pelo app, o total é o do plano escolhido (ou da quantidade da sessão): sem cupom nem bump.
+  const total = plan ? plan.priceCents : displayTotal({ priceCents: offer.priceCents, bumpCents }, coupon, withBump);
   const line = couponLine(coupon);
   const preview: PreviewFn = (code, wb) => previewCouponAction({ slug: offer.slug, code, withBump: wb });
 
@@ -429,7 +460,7 @@ export function CheckoutForm(props: {
   }
 
   /** Assinatura dos dados pessoais e do bump: muda -> pedido novo (nova tentativa de cartão reaproveita o pedido). */
-  const orderSig = () => JSON.stringify([v.name.trim(), v.email.trim().toLowerCase(), onlyDigits(v.phone), onlyDigits(v.cpf), withBump, coupon.kind === "applied" ? coupon.code : null, total]);
+  const orderSig = () => JSON.stringify([v.name.trim(), v.email.trim().toLowerCase(), onlyDigits(v.phone), onlyDigits(v.cpf), withBump, coupon.kind === "applied" ? coupon.code : null, total, slug, renew]);
 
   // Pelo app, nome e e-mail não vão (o servidor usa os da sessão) e o telefone só quando a sessão não trouxe.
   const customerPayload = (m: Method) => ({
@@ -437,7 +468,13 @@ export function CheckoutForm(props: {
     ...(askPhone ? { phone: v.phone } : {}),
     ...(m === "card" || asaasPix || needsCpf ? { cpf: onlyDigits(v.cpf) } : {}),
   });
-  const sessionField = appSession ? { sessionId: appSession.sessionId } : {};
+  const sessionField = appSession ? { sessionId: appSession.sessionId, ...(renew !== undefined ? { renew } : {}) } : {};
+  const orderHref = (publicId: string) => `/o/${publicId}${embedOrigin ? "?embed=1" : ""}`;
+
+  // Embutido: erro vai ao app sempre mapeado para código e mensagem próprios e seguros (nunca texto livre do provedor).
+  useEffect(() => {
+    if (embedOrigin && formError) postToParent(embedOrigin, { tipo: "erro", ...safeEmbedError(formError) });
+  }, [embedOrigin, formError]);
 
   function handleStartError(r: Extract<StartResult, { ok: false }>) {
     if (r.priceChanged && appSession) {
@@ -480,9 +517,9 @@ export function CheckoutForm(props: {
 
   async function payPix() {
     checkoutTracking.onAddPaymentInfo("pix", total);
-    const r = await startCheckoutAction({ slug: offer.slug, withBump, method: "pix", customer: customerPayload("pix"), ...sessionField, ...submitCoupon(coupon, total, { alwaysTotal: appSession !== null }), touch, ref: refCode, eventId, ...(lead ? { leadKey: lead.key } : {}) });
+    const r = await startCheckoutAction({ slug, withBump, method: "pix", customer: customerPayload("pix"), ...sessionField, ...submitCoupon(coupon, total, { alwaysTotal: appSession !== null }), touch, ref: refCode, eventId, ...(lead ? { leadKey: lead.key } : {}) });
     if (r.ok) {
-      router.push(`/o/${r.publicId}`);
+      router.push(orderHref(r.publicId));
       return;
     }
     handleStartError(r);
@@ -507,7 +544,7 @@ export function CheckoutForm(props: {
       sig,
       ...(sentToken ? { turnstileToken: sentToken } : {}),
       now: () => Date.now(),
-      start: () => startCheckoutAction({ slug: offer.slug, withBump, method: "card", customer: customerPayload("card"), ...sessionField, ...submitCoupon(coupon, total, { alwaysTotal: appSession !== null }), touch, ref: refCode, eventId, ...(lead ? { leadKey: lead.key } : {}) }),
+      start: () => startCheckoutAction({ slug, withBump, method: "card", customer: customerPayload("card"), ...sessionField, ...submitCoupon(coupon, total, { alwaysTotal: appSession !== null }), touch, ref: refCode, eventId, ...(lead ? { leadKey: lead.key } : {}) }),
       renew: (o) => renewCardTicketAction(o),
       pay: (a) => ctrl.pay({ ...a, buyerCpf }),
     });
@@ -518,7 +555,7 @@ export function CheckoutForm(props: {
     }
     setCaptcha(outcome.kind === "failed" && outcome.captcha === true);
     if (outcome.kind === "go") {
-      router.push(`/o/${outcome.publicId}`);
+      router.push(orderHref(outcome.publicId));
       return;
     }
     setBusy(false);
@@ -588,7 +625,7 @@ export function CheckoutForm(props: {
       <Declined
         last4={declined.last4}
         total={total}
-        pixAvailable={offer.methods.includes("pix")}
+        pixAvailable={activeMethods.includes("pix")}
         busy={busy}
         onPix={() => {
           setDeclined(null);
@@ -608,6 +645,228 @@ export function CheckoutForm(props: {
   const pixSub = asaasPix ? "Liberado na hora" : "Direto para a loja";
   const cardSub = maxInstallments > 1 ? `Em até ${maxInstallments}x` : "Crédito";
   const buttonLabel = busy ? (method === "pix" ? "Gerando Pix…" : "Processando pagamento…") : method === "pix" ? `Gerar Pix de ${brl(total)}` : `Pagar ${brl(total)}`;
+
+  if (appSession && plan) {
+    const cycleWord = plan.cycle === "yearly" ? "ano" : plan.cycle === "monthly" ? "mês" : null;
+    const periodOptions = pair
+      ? [offer.slug, pair.slug]
+          .map((sl) => ({ slug: sl, cycle: sl === pair.slug ? pair.cycle : appSession.plan.cycle }))
+          .sort((x, y) => (x.cycle === "monthly" ? -1 : y.cycle === "monthly" ? 1 : 0))
+          .map((o) => ({ value: o.slug, label: o.cycle === "yearly" ? "Anual" : "Mensal" }))
+      : null;
+    const monthlyEquivalent = plan.cycle === "yearly" && !appSession.upgrade ? Math.round(plan.priceCents / 12) : null;
+    const qty = appSession.quantity;
+    const upgrade = appSession.upgrade;
+    const priceBlock = upgrade ? (
+      <>
+        <div className={a.price}>
+          <Odometer value={brl(upgrade.totalCents)} />
+        </div>
+        <p className={a.priceNote}>Diferença proporcional até o fim do seu período atual</p>
+      </>
+    ) : qty ? (
+      <>
+        <div className={a.price}>
+          <Odometer value={brl(qty.totalCents)} />
+        </div>
+        <p className={a.priceNote}>
+          {qty.count} × {brl(qty.unitCents)}
+        </p>
+      </>
+    ) : (
+      <>
+        <div className={a.price}>
+          <Odometer value={brl(plan.priceCents)} />
+          {cycleWord ? <small>/{cycleWord}</small> : null}
+        </div>
+        {monthlyEquivalent !== null ? <p className={a.priceNote}>Equivale a {brl(monthlyEquivalent)} por mês</p> : null}
+      </>
+    );
+    const renewText =
+      renew === true && cycleWord ? `Renova sozinho a cada ${cycleWord} por ${brl(plan.priceCents)}. Cancele quando quiser no app.` : null;
+    const summaryName = upgrade ? `Upgrade para ${plan.name}` : qty ? `${qty.count} ${offer.name}` : plan.name;
+    const steps = (
+      <>
+        <fieldset className={a.step}>
+          <legend className={a.stepTitle}>
+            <span className={a.stepNum} aria-hidden="true">1</span>
+            Seus dados
+          </legend>
+          <div className={s.field}>
+            <span className={s.label}>Nome completo</span>
+            <p className={s.locked}>{appSession.name}</p>
+          </div>
+          <div className={s.field}>
+            <span className={s.label}>E-mail</span>
+            <p className={s.locked}>{appSession.email}</p>
+          </div>
+          <p className={s.lockNote}>
+            <Icon name="lock" size={16} />
+            <span>Dados da sua conta no app. Para trocar, volte ao app.</span>
+          </p>
+          {askPhone ? (
+            <Field
+              id="phone"
+              label="WhatsApp"
+              value={v.phone}
+              onChange={set("phone", maskPhone)}
+              error={errors.phone}
+              inputMode="tel"
+              autoComplete="tel-national"
+              placeholder="(11) 98765-4321"
+            />
+          ) : null}
+          {showCpf ? (
+            <Field
+              id="cpf"
+              label={docLabel}
+              value={v.cpf}
+              onChange={set("cpf", (x) => maskTaxId(x, acceptCnpj))}
+              error={errors.cpf}
+              inputMode="numeric"
+              placeholder={acceptCnpj ? "CPF ou CNPJ" : "000.000.000-00"}
+            />
+          ) : null}
+        </fieldset>
+
+        {plan.recurrence === "optional" ? (
+          <fieldset className={a.step}>
+            <legend className={a.stepTitle}>
+              <span className={a.stepNum} aria-hidden="true">2</span>
+              Como quer assinar?
+            </legend>
+            <div role="radiogroup" aria-label="Como quer assinar" className={s.stack}>
+              <button type="button" role="radio" aria-checked={renewChoice} className={a.choice} onClick={() => setRenewChoice(true)}>
+                <span className={a.radio} aria-hidden="true" />
+                <span className={a.choiceText}>
+                  <b>
+                    Renovação automática <span className={a.badge}>Recomendado</span>
+                  </b>
+                  <span>Cobramos {brl(plan.priceCents)} a cada {cycleWord}. Cancele quando quiser.</span>
+                </span>
+              </button>
+              <button type="button" role="radio" aria-checked={!renewChoice} className={a.choice} onClick={() => setRenewChoice(false)}>
+                <span className={a.radio} aria-hidden="true" />
+                <span className={a.choiceText}>
+                  <b>Pagar só este {cycleWord}</b>
+                  <span>Avisamos antes de vencer. Você renova se quiser.</span>
+                </span>
+              </button>
+            </div>
+          </fieldset>
+        ) : null}
+
+        <fieldset className={a.step}>
+          <legend className={a.stepTitle}>
+            <span className={a.stepNum} aria-hidden="true">{plan.recurrence === "optional" ? 3 : 2}</span>
+            Pagamento
+          </legend>
+          <div className={a.methods} role="radiogroup" aria-label="Forma de pagamento" data-count={activeMethods.length}>
+            {activeMethods.includes("pix") ? <MethodOption value="pix" current={method} onSelect={setMethod} icon="pix" title="Pix" sub="Liberado na hora" /> : null}
+            {activeMethods.includes("card") ? <MethodOption value="card" current={method} onSelect={setMethod} icon="credit-card" title="Cartão" sub="Crédito" /> : null}
+          </div>
+          {formError ? (
+            <p className={s.alert} role="alert">
+              <Icon name="circle-alert" />
+              <span>{formError}</span>
+            </p>
+          ) : null}
+          {method === "pix" ? (
+            <p className={s.note}>
+              <Icon name="qr-code" />
+              <span>
+                Na próxima tela aparecem o QR Code e o código <b>copia e cola</b>.
+                {renew ? " Nas renovações, o Pix chega no seu e-mail antes de vencer." : ""}
+              </span>
+            </p>
+          ) : null}
+          {cardFrame ? (
+            <div ref={frameBox} className={s.cardFrameBox} aria-busy={frameState === "loading"} hidden={method !== "card" || frameState === "unavailable"} />
+          ) : null}
+          {method === "card" && frameState !== "unavailable" && captcha && turnstileSiteKey ? (
+            <Turnstile key={turnstileKey} siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
+          ) : null}
+          {method === "card" && frameState === "unavailable" ? (
+            <p className={s.alert} role="alert">
+              <Icon name="circle-alert" />
+              <span>{FRAME_UNAVAILABLE_MESSAGE}</span>
+            </p>
+          ) : null}
+        </fieldset>
+
+        <button
+          type="submit"
+          className={`${s.btn} ${s.btnLg} ${s.btnFull}`}
+          disabled={busy || !hydrated || (method === "card" && frameState !== "ready")}
+        >
+          <Icon name={method === "pix" ? "pix" : "lock"} size={20} />
+          {buttonLabel}
+        </button>
+      </>
+    );
+
+    if (embedOrigin) {
+      // Embutido no app: uma coluna, sem cabeçalho; a trilha mostra que este é o passo do pagamento.
+      return (
+        <main>
+          <form className={a.compact} method="post" action={`/c/${encodeURIComponent(offer.slug)}`} onSubmit={onSubmit} noValidate>
+            <div className={a.trail} aria-hidden="true">
+              <i data-on="true" />
+              <i data-on="true" />
+              <i />
+            </div>
+            <section className={a.compactSummary} aria-label="Resumo">
+              <div>
+                <h1>{summaryName}</h1>
+                {upgrade ? (
+                  <p>Diferença proporcional</p>
+                ) : qty ? (
+                  <p>{brl(qty.unitCents)} por unidade</p>
+                ) : cycleWord ? (
+                  <p>Plano {plan.cycle === "yearly" ? "anual" : "mensal"}</p>
+                ) : null}
+              </div>
+              <Odometer value={brl(total)} className={a.compactTotal} />
+            </section>
+            {periodOptions ? <PeriodToggle label="Período" options={periodOptions} value={slug} onChange={selectSlug} /> : null}
+            {steps}
+          </form>
+        </main>
+      );
+    }
+
+    return (
+      <main className={a.split}>
+        <aside className={a.stage}>
+          <div className={a.planHead}>
+            <h1>{summaryName}</h1>
+            <p>Você está assinando pela {storeName}</p>
+          </div>
+          <div>
+            {periodOptions ? <PeriodToggle label="Período" options={periodOptions} value={slug} onChange={selectSlug} /> : null}
+            {priceBlock}
+          </div>
+          <div className={a.totals}>
+            <div className={a.line}>
+              <span>
+                {upgrade ? "Diferença proporcional" : qty ? `${qty.count} × ${brl(qty.unitCents)}` : `${plan.name}${cycleWord ? ` · ${plan.cycle === "yearly" ? "anual" : "mensal"}` : ""}`}
+              </span>
+              <span className={s.money}>{brl(total)}</span>
+            </div>
+            <div className={`${a.line} ${a.lineTotal}`}>
+              <span>Total hoje</span>
+              <Odometer value={brl(total)} />
+            </div>
+            {renewText ? <p className={a.renewNote}>{renewText}</p> : null}
+          </div>
+        </aside>
+        <form className={a.form} method="post" action={`/c/${encodeURIComponent(offer.slug)}`} onSubmit={onSubmit} noValidate>
+          {steps}
+          <TrustSeals app />
+        </form>
+      </main>
+    );
+  }
 
   const productRow = (small?: boolean): ReactNode => (
     <>
