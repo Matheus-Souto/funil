@@ -22,6 +22,8 @@ CREATE TABLE "app_subscription" (
 	"pending_offer_id" uuid,
 	"change_version" integer DEFAULT 0 NOT NULL,
 	"synced_change_version" integer DEFAULT 0 NOT NULL,
+	"asaas_dirty" boolean DEFAULT false NOT NULL,
+	"restore_due_date" boolean DEFAULT false NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "app_subscription_public_id_unique" UNIQUE("public_id"),
 	CONSTRAINT "app_subscription_store_id_id_unique" UNIQUE("store_id","id"),

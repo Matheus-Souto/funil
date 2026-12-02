@@ -1407,4 +1407,188 @@ describe("revisão de segurança: cartão, assinaturas, troca de conta e ciclos"
     const qrCallsAfter = s.fake.calls.filter((c) => c.path.endsWith("/pixQrCode")).length;
     expect(qrCallsAfter).toBe(qrCallsBefore);
   });
+
+  test("r4 bloqueio 1: v2 upgrade pago já em running não é descartado quando v1 com troca de ciclo termina e restaura nextDueDate", async () => {
+    const s = await seedShop();
+    const { sub } = await cardSubscription(s);
+    const origDue = asaasDueDate(sub.nextDueAt!);
+    const proMensal = await runAction(createOffer, panel(s.storeId), {
+      slug: "pro-mensal-r4",
+      name: "Plano Pro mensal",
+      delivery: "app",
+      appCode: "pro_mensal_r4",
+      productIds: [],
+      priceCents: 39_900,
+      methods: ["pix", "card"],
+      pixMode: "asaas",
+    });
+    await runAction(setOfferAppBilling, panel(s.storeId), { id: proMensal.id, cycle: "monthly", recurrence: "optional", quantity: null, pairOfferId: null });
+
+    // v1: upgrade com troca de ciclo (mensal → anual, joga nextDueDate para +1 ano).
+    const up1 = await runAction(createPayment, api(s.storeId), pay({ oferta: "plus-anual", upgrade: { valor_centavos: 5_000, assinatura: sub.publicId } }));
+    await startCheckout({ storeId: s.storeId }, startInput("plus-anual", sessionOf(up1.url), { method: "pix", expectedTotalCents: 5_000 }));
+    const up1Pix = [...s.fake.payments.values()].find((p) => p.billingType === "PIX" && p.value === 50)!;
+    s.fake.setStatus(up1Pix.id, "RECEIVED");
+    expect((await webhook(s, up1Pix.id)).status).toBe(200);
+    const [v1Job] = await t.ownerDb.select().from(job).where(and(eq(job.type, "app_subscription_change"), eq(job.storeId, s.storeId)));
+
+    // Durante o PUT de v1, chega v2 (upgrade pago mesmo ciclo → 399) e Worker B já reivindicou v2 (`status = 'running'`).
+    const baseFetch = s.fake.fetch;
+    let v2JobId = "";
+    setAsaasFetchForTests((async (input: string | URL | Request, init?: RequestInit) => {
+      const res = await baseFetch(input, init);
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!v2JobId && (init?.method ?? "GET") === "PUT" && url.includes("/subscriptions/")) {
+        const up2 = await runAction(createPayment, api(s.storeId), pay({ oferta: "pro-mensal-r4", upgrade: { valor_centavos: 8_000, assinatura: sub.publicId } }));
+        await startCheckout({ storeId: s.storeId }, startInput("pro-mensal-r4", sessionOf(up2.url), { method: "pix", expectedTotalCents: 8_000 }));
+        const up2Pix = [...s.fake.payments.values()].find((p) => p.billingType === "PIX" && p.value === 80)!;
+        s.fake.setStatus(up2Pix.id, "RECEIVED");
+        expect((await webhook(s, up2Pix.id)).status).toBe(200);
+        const allChange = await t.ownerDb.select().from(job).where(and(eq(job.type, "app_subscription_change"), eq(job.storeId, s.storeId)));
+        const v2 = allChange.find((x) => x.id !== v1Job!.id)!;
+        v2JobId = v2.id;
+        // Simula Worker B já tendo dado claim em v2 (`status = 'running'`).
+        await t.ownerDb.update(job).set({ status: "running" }).where(eq(job.id, v2.id));
+      }
+      return res;
+    }) as typeof fetch);
+    try {
+      await appSubscriptionChangeJob(v1Job!, new AbortController().signal);
+    } finally {
+      setAsaasFetchForTests(baseFetch);
+    }
+    await t.ownerDb.update(job).set({ status: "done" }).where(eq(job.id, v1Job!.id));
+    // v1 marcou asaasDirty + restoreDueDate na linha de `app_subscription` SEM incrementar changeVersion nem descartar v2!
+    const [mid] = await subsOf(s.storeId);
+    expect([mid!.changeVersion, mid!.asaasDirty, mid!.restoreDueDate]).toEqual([2, true, true]);
+    // Worker B agora executa v2 (`running`): lê `restoreDueDate = true` sob FOR UPDATE, aplica v2 (399, MONTHLY) e restaura origDue!
+    const [v2Row] = await t.ownerDb.select().from(job).where(eq(job.id, v2JobId));
+    await appSubscriptionChangeJob(v2Row!, new AbortController().signal);
+    await t.ownerDb.update(job).set({ status: "done" }).where(eq(job.id, v2JobId));
+    await runAll();
+    const remote = s.fake.subscriptions.get(sub.asaasSubscriptionId!)!;
+    expect([remote.value, remote.cycle, remote.nextDueDate]).toEqual([399, "MONTHLY", origDue]);
+    const [finalSub] = await subsOf(s.storeId);
+    expect([finalSub!.offerId, finalSub!.asaasDirty, finalSub!.restoreDueDate]).toEqual([proMensal.id, false, false]);
+  });
+
+  test("r4 importante 2: v3 chegando antes de v2 preserva restoreDueDate na assinatura e restaura nextDueDate", async () => {
+    const s = await seedShop();
+    const { sub } = await cardSubscription(s);
+    const origDue = asaasDueDate(sub.nextDueAt!);
+    const basico = await runAction(createOffer, panel(s.storeId), {
+      slug: "basico-r4-v3",
+      name: "Plano básico r4",
+      delivery: "app",
+      appCode: "basico_r4_v3",
+      productIds: [],
+      priceCents: 9_900,
+      methods: ["pix", "card"],
+      pixMode: "asaas",
+    });
+    await runAction(setOfferAppBilling, panel(s.storeId), { id: basico.id, cycle: "monthly", recurrence: "optional", quantity: null, pairOfferId: null });
+
+    // v1: upgrade com troca de ciclo (mensal → anual). Durante o PUT entra v2 (downgrade) e logo depois v3 (revert).
+    const up = await runAction(createPayment, api(s.storeId), pay({ oferta: "plus-anual", upgrade: { valor_centavos: 5_000, assinatura: sub.publicId } }));
+    await startCheckout({ storeId: s.storeId }, startInput("plus-anual", sessionOf(up.url), { method: "pix", expectedTotalCents: 5_000 }));
+    const upPix = [...s.fake.payments.values()].find((p) => p.billingType === "PIX" && p.value === 50)!;
+    s.fake.setStatus(upPix.id, "RECEIVED");
+    expect((await webhook(s, upPix.id)).status).toBe(200);
+    const [v1Job] = await t.ownerDb.select().from(job).where(and(eq(job.type, "app_subscription_change"), eq(job.storeId, s.storeId)));
+
+    const baseFetch = s.fake.fetch;
+    let injected = false;
+    setAsaasFetchForTests((async (input: string | URL | Request, init?: RequestInit) => {
+      const res = await baseFetch(input, init);
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!injected && (init?.method ?? "GET") === "PUT" && url.includes("/subscriptions/")) {
+        injected = true;
+        // v2 downgrade + v3 revert entram antes de v2 rodar.
+        await runAction(apiChangeSubscription, api(s.storeId), { conta: "escritorio-9", assinatura: sub.publicId, oferta: "basico-r4-v3" });
+        await runAction(apiChangeSubscription, api(s.storeId), { conta: "escritorio-9", assinatura: sub.publicId, oferta: "plus-mensal" });
+      }
+      return res;
+    }) as typeof fetch);
+    try {
+      await appSubscriptionChangeJob(v1Job!, new AbortController().signal);
+    } finally {
+      setAsaasFetchForTests(baseFetch);
+    }
+    await t.ownerDb.update(job).set({ status: "done" }).where(eq(job.id, v1Job!.id));
+    await runAll();
+    const remote = s.fake.subscriptions.get(sub.asaasSubscriptionId!)!;
+    expect([remote.value, remote.cycle, remote.nextDueDate]).toEqual([237, "MONTHLY", origDue]);
+    const [finalSub] = await subsOf(s.storeId);
+    expect([finalSub!.asaasDirty, finalSub!.restoreDueDate, finalSub!.syncedChangeVersion]).toEqual([false, false, finalSub!.changeVersion]);
+  });
+
+  test("r4 importante 3: v1 sem troca de ciclo superado por v2 upgrade estornado antes do pre dispara resync via asaasDirty", async () => {
+    const s = await seedShop();
+    const { sub } = await cardSubscription(s);
+    const proMensal = await runAction(createOffer, panel(s.storeId), {
+      slug: "pro-mensal-dirty",
+      name: "Plano Pro mensal dirty",
+      delivery: "app",
+      appCode: "pro_mensal_dirty",
+      productIds: [],
+      priceCents: 39_900,
+      methods: ["pix", "card"],
+      pixMode: "asaas",
+    });
+    const ultraMensal = await runAction(createOffer, panel(s.storeId), {
+      slug: "ultra-mensal-dirty",
+      name: "Plano Ultra mensal dirty",
+      delivery: "app",
+      appCode: "ultra_mensal_dirty",
+      productIds: [],
+      priceCents: 59_900,
+      methods: ["pix", "card"],
+      pixMode: "asaas",
+    });
+    await runAction(setOfferAppBilling, panel(s.storeId), { id: proMensal.id, cycle: "monthly", recurrence: "optional", quantity: null, pairOfferId: null });
+    await runAction(setOfferAppBilling, panel(s.storeId), { id: ultraMensal.id, cycle: "monthly", recurrence: "optional", quantity: null, pairOfferId: null });
+
+    // v1: upgrade mesmo ciclo (237 → 399, sentDue = false).
+    const up1 = await runAction(createPayment, api(s.storeId), pay({ oferta: "pro-mensal-dirty", upgrade: { valor_centavos: 5_000, assinatura: sub.publicId } }));
+    await startCheckout({ storeId: s.storeId }, startInput("pro-mensal-dirty", sessionOf(up1.url), { method: "pix", expectedTotalCents: 5_000 }));
+    const up1Pix = [...s.fake.payments.values()].find((p) => p.billingType === "PIX" && p.value === 50)!;
+    s.fake.setStatus(up1Pix.id, "RECEIVED");
+    expect((await webhook(s, up1Pix.id)).status).toBe(200);
+    const [v1Job] = await t.ownerDb.select().from(job).where(and(eq(job.type, "app_subscription_change"), eq(job.storeId, s.storeId)));
+
+    // Durante o PUT de v1 (Asaas foi para 399), chega v2 upgrade (599) cujo pedido é estornado ANTES do `pre` de v2.
+    const baseFetch = s.fake.fetch;
+    let injected = false;
+    setAsaasFetchForTests((async (input: string | URL | Request, init?: RequestInit) => {
+      const res = await baseFetch(input, init);
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!injected && (init?.method ?? "GET") === "PUT" && url.includes("/subscriptions/")) {
+        injected = true;
+        const up2 = await runAction(createPayment, api(s.storeId), pay({ oferta: "ultra-mensal-dirty", upgrade: { valor_centavos: 9_000, assinatura: sub.publicId } }));
+        const up2Started = await startCheckout({ storeId: s.storeId }, startInput("ultra-mensal-dirty", sessionOf(up2.url), { method: "pix", expectedTotalCents: 9_000 }));
+        const up2Pix = [...s.fake.payments.values()].find((p) => p.billingType === "PIX" && p.value === 90)!;
+        s.fake.setStatus(up2Pix.id, "RECEIVED");
+        expect((await webhook(s, up2Pix.id)).status).toBe(200);
+        await withStore(s.storeId, (tx) => tx.update(orders).set({ status: "refunded" }).where(eq(orders.publicId, up2Started.publicId)));
+      }
+      return res;
+    }) as typeof fetch);
+    try {
+      await appSubscriptionChangeJob(v1Job!, new AbortController().signal);
+    } finally {
+      setAsaasFetchForTests(baseFetch);
+    }
+    await t.ownerDb.update(job).set({ status: "done" }).where(eq(job.id, v1Job!.id));
+    // Asaas estava em 399; v2 vê pedido estornado + `asaasDirty = true` e enfileira v3 revertendo Asaas para 237!
+    await runAll();
+    const remote = s.fake.subscriptions.get(sub.asaasSubscriptionId!)!;
+    expect([remote.value, remote.cycle]).toEqual([237, "MONTHLY"]);
+    const [finalSub] = await subsOf(s.storeId);
+    expect([finalSub!.valueCents, finalSub!.asaasDirty, finalSub!.restoreDueDate, finalSub!.syncedChangeVersion]).toEqual([
+      23_700,
+      false,
+      false,
+      finalSub!.changeVersion,
+    ]);
+  });
 });

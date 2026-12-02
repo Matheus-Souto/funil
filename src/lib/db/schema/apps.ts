@@ -118,6 +118,10 @@ export const appSubscription = pgTable(
     changeVersion: integer("change_version").notNull().default(0),
     /** Última `change_version` confirmada/sincronizada no Asaas (PUT concluído). */
     syncedChangeVersion: integer("synced_change_version").notNull().default(0),
+    /** Um PUT anterior no Asaas foi abortado/superado no banco: o próximo job/reconciliação precisa convergir valor/ciclo. */
+    asaasDirty: boolean("asaas_dirty").notNull().default(false),
+    /** Um PUT anterior abortado/superado enviou `nextDueDate`: o próximo PUT precisa restaurar o vencimento no Asaas. */
+    restoreDueDate: boolean("restore_due_date").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t): PgTableExtraConfigValue[] => [

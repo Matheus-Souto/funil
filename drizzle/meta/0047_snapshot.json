@@ -5386,6 +5386,20 @@
           "notNull": true,
           "default": 0
         },
+        "asaas_dirty": {
+          "name": "asaas_dirty",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "restore_due_date": {
+          "name": "restore_due_date",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
