@@ -18,6 +18,8 @@ export interface SubscriptionTableRow extends Record<string, unknown> {
   method: string;
   cycle: string;
   cents: number;
+  /** Valor personalizado: o preço da oferta, mostrado ao lado do valor cobrado. */
+  offerCents: number | null;
   status: "pending" | "active" | "overdue" | "cancelled";
   paidCycles: number;
   nextText: string;
@@ -58,7 +60,20 @@ export function SubscriptionsTable({ rows, canCancel }: { rows: SubscriptionTabl
             { key: "accountHash", label: "Conta", render: (_, r) => <span className={s.mono}>{r.accountHash}</span> },
             { key: "method", label: "Método" },
             { key: "cycle", label: "Ciclo" },
-            { key: "cents", label: "Valor", numeric: true, render: (_, r) => <span className={s.nowrap}>{brl(r.cents)}</span> },
+            {
+              key: "cents",
+              label: "Valor",
+              numeric: true,
+              render: (_, r) =>
+                r.offerCents !== null ? (
+                  <span className={s.leadCell}>
+                    <b className={s.nowrap}>{brl(r.cents)}</b>
+                    <small className={s.nowrap}>Personalizado · oferta {brl(r.offerCents)}</small>
+                  </span>
+                ) : (
+                  <span className={s.nowrap}>{brl(r.cents)}</span>
+                ),
+            },
             { key: "paidCycles", label: "Ciclos pagos", numeric: true },
             { key: "nextText", label: "Próxima cobrança", render: (_, r) => <span className={s.nowrap}>{r.nextText}</span> },
             { key: "status", label: "Status", render: (_, r) => <Badge tone={STATUS[r.status].tone}>{STATUS[r.status].label}</Badge> },

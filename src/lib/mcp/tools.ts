@@ -38,12 +38,13 @@ export const MCP_EXCLUDED: Record<string, string> = {
   "apps.registerTrial": "API do app",
   "apps.resendNotice": "só pelo painel do pedido",
   // Devolvem o segredo do webhook do app: nem pela fila de aprovação (pedido e resposta ao alcance do agente).
-  "connections.saveAppWebhook": "devolve o segredo do webhook do app: só pelo painel (Conexões)",
-  "connections.rotateAppWebhookSecret": "devolve o segredo do webhook do app: só pelo painel (Conexões)",
+  "connections.saveAppWebhook": "devolve o segredo do webhook: só no painel",
+  "connections.rotateAppWebhookSecret": "devolve o segredo do webhook: só no painel",
   "connections.testAppWebhook": "só no painel (Conexões)",
   "apps.createPayment": "API do app",
   "apps.cancelSubscription": "API do app",
   "apps.changeSubscription": "API do app",
+  "apps.setSubscriptionPrice": "API do app",
 };
 
 /** Prefixo da descrição das ferramentas que passam pela fila de aprovação. */

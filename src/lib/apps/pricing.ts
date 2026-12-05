@@ -1,6 +1,7 @@
 // Preço por faixa das ofertas de quantidade (créditos): o app manda a `quantidade` e o funil calcula o total. Faixas
-// `[{min, unitCents}]`: vale a de maior `min` que não passa da quantidade; total = quantidade × preço unitário. Tudo em
-// centavos inteiros. Módulo puro (o checkout no navegador mostra o mesmo cálculo; quem cobra é sempre o servidor).
+// `[{min, unitCents}]`: vale a de maior `min` que não passa da quantidade; total = quantidade × preço unitário. Também os
+// limites do valor personalizado dos planos. Tudo em centavos inteiros. Módulo puro (o checkout no navegador mostra o
+// mesmo cálculo; quem cobra é sempre o servidor).
 import { z } from "zod";
 
 export interface PriceTier {
@@ -81,3 +82,13 @@ export function quantityTotal(o: QuantityOffer, quantity: number): { totalCents:
   if (total === null || unit === null) return { error: "Quantidade sem preço nesta oferta" };
   return { totalCents: total, unitCents: unit };
 }
+
+/** Valor personalizado mínimo de um plano (o Asaas não cobra menos de R$ 5,00). */
+export const CUSTOM_PRICE_MIN_CENTS = 500;
+
+/**
+ * Valor personalizado aceito numa oferta de preço `priceCents`: inteiro de R$ 5,00 até o preço da oferta (o valor
+ * combinado é um desconto; mais que o preço pede outra oferta).
+ */
+export const customPriceInRange = (cents: number, priceCents: number): boolean =>
+  Number.isSafeInteger(cents) && cents >= CUSTOM_PRICE_MIN_CENTS && cents <= priceCents;

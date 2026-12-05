@@ -4,7 +4,7 @@ import { loadOfferProducts, type ProductRef } from "@/lib/catalog/offer-products
 import { couponInvalid } from "@/lib/coupons/apply";
 import { computeDiscount, type CouponRule } from "@/lib/coupons/rules";
 import { randomToken } from "@/lib/crypto";
-import { isQuantityOffer, quantityTotal } from "@/lib/apps/pricing";
+import { customPriceInRange, isQuantityOffer, quantityTotal } from "@/lib/apps/pricing";
 import { coupon, customer, offer, orderItem, orders } from "@/lib/db/schema";
 import { enqueue } from "@/lib/jobs";
 import { convertLeads } from "@/lib/leads/capture";
@@ -45,6 +45,8 @@ export type CreateOrderInput = {
   quantity?: number;
   /** Upgrade: cobra `cents` (a diferença proporcional do app) no lugar do preço; `subscriptionId` muda na confirmação. */
   upgrade?: { cents: number; subscriptionId: string | null };
+  /** Valor personalizado da sessão do app (plano com a opção ligada): cobrado no lugar do preço da oferta. */
+  customPrice?: number;
 };
 
 /** Bump marcado que não está mais disponível: o checkout mostra a mensagem como veio (ramo `conflict`). */
@@ -120,6 +122,13 @@ export async function createOrder(ctx: Ctx, input: CreateOrderInput): Promise<Or
     if (o.cycle === null || input.upgrade.cents > o.priceCents) throw new ActionError("conflict", "A oferta mudou. Atualize a página.");
     mainCents = input.upgrade.cents;
   }
+  if (input.customPrice !== undefined) {
+    // A opção e o teto (preço da oferta) foram conferidos na sessão; relidos aqui, sob a trava, para quem desligou ou baixou.
+    if (!o.allowCustomPrice || o.cycle === null || input.upgrade || !customPriceInRange(input.customPrice, o.priceCents)) {
+      throw new ActionError("conflict", "A oferta mudou. Atualize a página.");
+    }
+    mainCents = input.customPrice;
+  }
   const subtotal = mainCents + (bump?.priceCents ?? 0);
   let discount = { discountCents: 0, mainDiscountCents: 0, bumpDiscountCents: 0 };
   let couponId: string | null = null;
@@ -181,6 +190,7 @@ export async function createOrder(ctx: Ctx, input: CreateOrderInput): Promise<Or
         quantity,
         upgrade: input.upgrade !== undefined,
         upgradeSubscriptionId: input.upgrade?.subscriptionId ?? null,
+        customPrice: input.customPrice !== undefined,
       })
       .returning();
     return row!;

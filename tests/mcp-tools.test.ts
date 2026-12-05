@@ -77,6 +77,7 @@ describe("classificação", () => {
       "apps.createPayment",
       "apps.registerTrial",
       "apps.resendNotice",
+      "apps.setSubscriptionPrice",
       "connections.rotateAppWebhookSecret",
       "connections.saveAppWebhook",
       "connections.testAppWebhook",

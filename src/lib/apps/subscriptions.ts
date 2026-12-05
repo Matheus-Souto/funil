@@ -9,8 +9,10 @@
 // - `app_subscription_change` {subscriptionId, offerId, mode}: troca de plano no Asaas (PUT da assinatura). `upgrade`:
 //   depois do pagamento da diferença, vale na hora (valor e, se o ciclo muda, ciclo e próximo vencimento) e sai
 //   `assinatura.alterada`. `downgrade`: agendado; o valor e o ciclo novos valem a partir da próxima cobrança.
-// - `apps.cancelSubscription` e `apps.changeSubscription` (API do app), `subscriptions.list` e `subscriptions.cancel`
-//   (painel e MCP).
+// - `app_subscription_change` com `mode: "price"`: valor personalizado (`apps.setSubscriptionPrice`). Só o valor muda no
+//   Asaas, sem mexer nas cobranças já geradas (`updatePendingPayments: false`): vale a partir da próxima cobrança.
+// - `apps.cancelSubscription`, `apps.changeSubscription` e `apps.setSubscriptionPrice` (API do app),
+//   `subscriptions.list` e `subscriptions.cancel` (painel e MCP).
 //
 // Nenhum HTTP dentro de transação. Nada de dado pessoal no log (só ids).
 import { and, desc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
@@ -31,13 +33,17 @@ import { buyerOf, ensureAsaasCustomer } from "@/lib/payments/asaas/pix";
 import { applyAsaasPayment } from "@/lib/payments/asaas/webhook";
 import { accountSchema } from "./trials";
 import { ASAAS_CYCLE, addCycle, isCycle } from "./cycle";
+import { customPriceInRange } from "./pricing";
 import { enqueueSubscriptionNotice, ensureSubscriptionCancelEnqueued, type SubscriptionCancelReason } from "./events";
-import { asaasDateToDate } from "./subscription-charges";
+import { asaasDateToDate, withPreviousValue } from "./subscription-charges";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const SUBSCRIPTION_NOT_FOUND_MESSAGE = "Assinatura não encontrada";
 export const PLAN_OFFER_NOT_FOUND_MESSAGE = "Oferta de plano não encontrada";
 export const DOWNGRADE_PRICE_MESSAGE = "A oferta da troca agendada precisa ter preço menor que o plano atual";
+export const SUBSCRIPTION_CUSTOM_PRICE_OFFER_MESSAGE = "O plano desta assinatura não aceita valor personalizado";
+export const SUBSCRIPTION_CUSTOM_PRICE_RANGE_MESSAGE = "O valor personalizado precisa ser de R$ 5,00 até o preço do plano";
+export const SUBSCRIPTION_PENDING_CHANGE_MESSAGE = "Desfaça a troca de plano agendada antes de mudar o valor";
 
 type Sub = typeof appSubscription.$inferSelect;
 
@@ -115,6 +121,9 @@ export interface SubscriptionRow {
   method: "pix" | "card";
   cycle: "monthly" | "yearly";
   valueCents: number;
+  /** O valor das cobranças é personalizado (combinado pelo app); `offerPriceCents` é o preço da oferta, ao lado. */
+  customValue: boolean;
+  offerPriceCents: number;
   status: "pending" | "active" | "overdue" | "cancelled";
   nextDueAt: string | null;
   cancelReason: string | null;
@@ -125,13 +134,14 @@ export interface SubscriptionRow {
 
 export const listSubscriptions = defineAction({
   name: "subscriptions.list",
-  description: "Lista as assinaturas (renovação automática) da loja, mais recentes primeiro: plano, método, ciclo, valor, status e próxima cobrança. Sem dados do comprador.",
+  description:
+    "Lista as assinaturas (renovação automática) da loja, mais recentes primeiro: plano, método, ciclo, valor (e se é personalizado, com o preço da oferta), status e próxima cobrança. Sem dados do comprador.",
   input: z.object({ status: z.enum(["pending", "active", "overdue", "cancelled"]).optional(), limit: z.number().int().min(1).max(200).default(100) }),
   permission: "orders.read",
   audit: false,
   async run(ctx, input): Promise<SubscriptionRow[]> {
     const rows = await ctx.tx
-      .select({ s: appSubscription, offerName: offer.name, appCode: offer.appCode })
+      .select({ s: appSubscription, offerName: offer.name, appCode: offer.appCode, offerPriceCents: offer.priceCents })
       .from(appSubscription)
       .innerJoin(offer, eq(offer.id, appSubscription.offerId))
       .where(and(eq(appSubscription.storeId, ctx.storeId), input.status ? eq(appSubscription.status, input.status) : undefined))
@@ -146,7 +156,7 @@ export const listSubscriptions = defineAction({
           .groupBy(orders.appSubscriptionId)
       : [];
     const paidOf = new Map(paid.map((p) => [p.id, p.n]));
-    return rows.map(({ s, offerName, appCode }) => ({
+    return rows.map(({ s, offerName, appCode, offerPriceCents }) => ({
       id: s.id,
       publicId: s.publicId,
       offerName,
@@ -155,6 +165,8 @@ export const listSubscriptions = defineAction({
       method: s.method as "pix" | "card",
       cycle: s.cycle as "monthly" | "yearly",
       valueCents: s.valueCents,
+      customValue: s.customValueCents !== null,
+      offerPriceCents,
       status: s.status as SubscriptionRow["status"],
       nextDueAt: s.nextDueAt?.toISOString() ?? null,
       cancelReason: s.cancelReason,
@@ -488,7 +500,13 @@ export const apiChangeSubscription = defineAction({
       }
       return { status: "desfeita", a_partir_de: null };
     }
-    if (o.priceCents >= sub.valueCents) throw new ActionError("invalid_input", DOWNGRADE_PRICE_MESSAGE);
+    // Com valor personalizado, "plano menor" é pelo preço da oferta atual (o valor combinado não muda o plano).
+    let currentPlanCents = sub.valueCents;
+    if (sub.customValueCents !== null) {
+      const [cur] = await ctx.tx.select({ priceCents: offer.priceCents }).from(offer).where(eq(offer.id, sub.offerId));
+      currentPlanCents = cur?.priceCents ?? sub.valueCents;
+    }
+    if (o.priceCents >= currentPlanCents) throw new ActionError("invalid_input", DOWNGRADE_PRICE_MESSAGE);
     if (sub.pendingOfferId !== o.id) {
       const nextVersion = sub.changeVersion + 1;
       await ctx.tx.update(appSubscription).set({ pendingOfferId: o.id, changeVersion: nextVersion }).where(eq(appSubscription.id, sub.id));
@@ -506,12 +524,90 @@ export const apiChangeSubscription = defineAction({
   },
 });
 
+const priceFieldError = (message: string) => new ActionError("invalid_input", message, [{ path: ["valor_centavos"], message }]);
+
+/**
+ * Valor personalizado da assinatura (preço combinado com o cliente): as próximas cobranças saem com `valor_centavos`
+ * (ou com o preço da oferta, com `null`). Cobrança já gerada no Asaas e pedido de ciclo pendente não mudam. Idempotente
+ * (o mesmo valor de novo não muda nada). O Asaas é atualizado pelo job `app_subscription_change` (`mode: "price"`,
+ * versionado por `change_version`, serializado com as trocas de plano). Sem aviso novo ao app: a resposta já diz o valor.
+ */
+export const apiSetSubscriptionPrice = defineAction({
+  name: "apps.setSubscriptionPrice",
+  description:
+    "Muda o valor das próximas cobranças de uma assinatura da conta do app (valor personalizado, em centavos) ou volta ao preço da oferta (null). Cobrança já gerada não muda.",
+  input: z.object({
+    conta: accountSchema,
+    assinatura: z.string().regex(/^ass_[A-Za-z0-9_-]{8,64}$/, "Assinatura inválida"),
+    valor_centavos: z.number().int().min(1).max(100_000_000).nullable(),
+  }),
+  permission: "integration.use",
+  auditInput: (i) => ({ assinatura: i.assinatura, valor_centavos: i.valor_centavos, conta_hash: sha256(i.conta) }),
+  async run(
+    ctx,
+    input,
+  ): Promise<{ status: "atualizada"; valor_centavos: number; valor_personalizado: boolean; valor_oferta_centavos: number; a_partir_de: string | null }> {
+    const [sub] = await ctx.tx
+      .select()
+      .from(appSubscription)
+      .where(and(eq(appSubscription.storeId, ctx.storeId), eq(appSubscription.publicId, input.assinatura), eq(appSubscription.account, input.conta)))
+      .for("update");
+    if (!sub || (sub.status !== "active" && sub.status !== "overdue")) throw new ActionError("not_found", SUBSCRIPTION_NOT_FOUND_MESSAGE);
+    const [o] = await ctx.tx
+      .select({ priceCents: offer.priceCents, allowCustomPrice: offer.allowCustomPrice })
+      .from(offer)
+      .where(eq(offer.id, sub.offerId));
+    if (!o) throw new ActionError("not_found", SUBSCRIPTION_NOT_FOUND_MESSAGE);
+    // A troca agendada já mandou ao Asaas o valor da oferta nova: o valor personalizado espera ela ser desfeita.
+    if (sub.pendingOfferId !== null) throw priceFieldError(SUBSCRIPTION_PENDING_CHANGE_MESSAGE);
+    const custom = input.valor_centavos;
+    if (custom !== null) {
+      if (!o.allowCustomPrice) throw priceFieldError(SUBSCRIPTION_CUSTOM_PRICE_OFFER_MESSAGE);
+      if (!customPriceInRange(custom, o.priceCents)) throw priceFieldError(SUBSCRIPTION_CUSTOM_PRICE_RANGE_MESSAGE);
+    }
+    const target = custom ?? o.priceCents;
+    if (sub.customValueCents !== custom || sub.valueCents !== target) {
+      const nextVersion = sub.changeVersion + 1;
+      await ctx.tx
+        .update(appSubscription)
+        .set({
+          valueCents: target,
+          customValueCents: custom,
+          // A cobrança que o Asaas já gerou com o valor de antes continua valendo por ele (`routeSubscriptionCharge`).
+          previousValues: sub.valueCents !== target ? withPreviousValue(sub, sub.valueCents, new Date()) : sub.previousValues,
+          changeVersion: nextVersion,
+        })
+        .where(eq(appSubscription.id, sub.id));
+      await enqueue(ctx.tx, {
+        storeId: ctx.storeId,
+        type: "app_subscription_change",
+        payload: { subscriptionId: sub.id, offerId: sub.offerId, mode: "price", changeVersion: nextVersion },
+      });
+    }
+    // Com o pedido do próximo ciclo já gerado (pendente), ele mantém o valor antigo: o novo vale a partir do seguinte.
+    const [open] = await ctx.tx
+      .select({ id: orders.id })
+      .from(orders)
+      .where(and(eq(orders.appSubscriptionId, sub.id), eq(orders.renewal, true), eq(orders.status, "pending")))
+      .limit(1);
+    const from = sub.nextDueAt && open && isCycle(sub.cycle) ? addCycle(sub.nextDueAt, sub.cycle) : sub.nextDueAt;
+    return {
+      status: "atualizada",
+      valor_centavos: target,
+      valor_personalizado: custom !== null,
+      valor_oferta_centavos: o.priceCents,
+      a_partir_de: from?.toISOString() ?? null,
+    };
+  },
+});
+
 /** Pedidos de ciclo ainda pendentes da assinatura passam a cobrar a oferta e o valor novos (a cobrança do Asaas também). */
 async function repricePendingCycles(
   tx: Tx,
   subscriptionId: string,
   offerId: string,
   valueCents: number,
+  customPrice = false,
 ): Promise<{ count: number; refreshQr: { paymentRowId: string; providerId: string }[] }> {
   const open = await tx
     .select({ id: orders.id, method: orders.method })
@@ -520,7 +616,7 @@ async function repricePendingCycles(
     .for("update");
   const refreshQr: { paymentRowId: string; providerId: string }[] = [];
   for (const o of open) {
-    await tx.update(orders).set({ offerId, subtotalCents: valueCents, totalCents: valueCents }).where(eq(orders.id, o.id));
+    await tx.update(orders).set({ offerId, subtotalCents: valueCents, totalCents: valueCents, customPrice }).where(eq(orders.id, o.id));
     // Limpa o QR/copia-e-cola em cache do valor antigo para não exibir código defasado em `/o/[publicId]`.
     const rows = await tx
       .update(payment)
@@ -543,7 +639,7 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
   const p = (j.payload ?? {}) as { offerId?: unknown; orderId?: unknown; mode?: unknown; changeVersion?: unknown };
   const offerId = typeof p.offerId === "string" && UUID.test(p.offerId) ? p.offerId : null;
   const orderId = typeof p.orderId === "string" && UUID.test(p.orderId) ? p.orderId : null;
-  const mode = p.mode === "upgrade" || p.mode === "downgrade" || p.mode === "revert" ? p.mode : null;
+  const mode = p.mode === "upgrade" || p.mode === "downgrade" || p.mode === "revert" || p.mode === "price" ? p.mode : null;
   const changeVersion = typeof p.changeVersion === "number" && Number.isInteger(p.changeVersion) && p.changeVersion >= 0 ? p.changeVersion : null;
   if (!storeId || !subscriptionId || !offerId || !mode) {
     log.error("app_subscription_change: payload inválido; job descartado", { id: j.id });
@@ -556,7 +652,7 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
     // Job obsoleto (já substituído por outra troca ou já sincronizado): perde efeito sem sobrescrever o provedor.
     if (changeVersion !== null && (sub.changeVersion !== changeVersion || sub.syncedChangeVersion >= changeVersion)) return null;
     if (mode === "downgrade" && sub.pendingOfferId !== offerId) return null;
-    if (mode === "revert" && (sub.pendingOfferId !== null || sub.offerId !== offerId)) return null;
+    if ((mode === "revert" || mode === "price") && (sub.pendingOfferId !== null || sub.offerId !== offerId)) return null;
     // Serializa trocas de plano concorrentes da mesma assinatura entre múltiplas réplicas do worker.
     const [otherRunning] = await tx
       .select({ id: job.id })
@@ -612,6 +708,10 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
   if (!pre) return;
   throwIfAborted(signal);
   const { sub, offer: next, paidAt } = pre;
+  // Valor alvo no Asaas: no plano que continua (desfazer, resincronizar ou mudar o valor), o personalizado se houver; numa
+  // troca de plano, o preço da oferta nova (o valor personalizado não acompanha a troca).
+  const keepsPlan = mode === "revert" || mode === "price";
+  const targetCents = keepsPlan ? (sub.customValueCents ?? next.priceCents) : next.priceCents;
   const cycleChanges = next.cycle !== sub.cycle;
   // Upgrade com troca de ciclo (mensal → anual): o ciclo novo começa agora (próximo vencimento um ciclo depois do pagamento).
   // Reversão/resincronização de compensação também restaura `nextDueDate` da assinatura vigente (limitado ao piso de hoje
@@ -627,9 +727,10 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
   const safeDue = rawDue !== null && rawDue < todayDue ? todayDue : rawDue;
   // Sempre envia o estado alvo completo (valor + ciclo), inclusive ao desfazer uma troca de ciclo pendente.
   await pre.client.updateSubscription(sub.asaasSubscriptionId!, {
-    value: centsToReais(next.priceCents),
+    value: centsToReais(targetCents),
     cycle: ASAAS_CYCLE[next.cycle],
-    updatePendingPayments: true,
+    // Valor personalizado vale da próxima cobrança em diante: a que o Asaas já gerou fica como está.
+    updatePendingPayments: mode !== "price",
     ...(safeDue ? { nextDueDate: safeDue } : {}),
   });
   const post = await withStore(storeId, async (tx) => {
@@ -720,6 +821,7 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
           offerId: next.id,
           cycle: next.cycle,
           valueCents: next.priceCents,
+          customValueCents: null,
           pendingOfferId: null,
           syncedChangeVersion: synced,
           asaasDirtySeq: 0,
@@ -734,12 +836,21 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
       });
       return { refreshQr: repriced.refreshQr };
     }
+    if (mode === "price") {
+      // Só o valor das próximas cobranças: pedido de ciclo pendente e cobrança já gerada ficam como estão.
+      await tx
+        .update(appSubscription)
+        .set({ syncedChangeVersion: synced, asaasDirtySeq: 0, restoreDueDate: false })
+        .where(eq(appSubscription.id, sub.id));
+      return { refreshQr: [] as { paymentRowId: string; providerId: string }[] };
+    }
     if (mode === "revert") {
       await tx
         .update(appSubscription)
         .set({ syncedChangeVersion: synced, asaasDirtySeq: 0, restoreDueDate: false })
         .where(eq(appSubscription.id, sub.id));
-      const repriced = await repricePendingCycles(tx, sub.id, next.id, next.priceCents);
+      const keptCents = now.customValueCents ?? next.priceCents;
+      const repriced = await repricePendingCycles(tx, sub.id, next.id, keptCents, now.customValueCents !== null);
       return { refreshQr: repriced.refreshQr };
     }
     if (now.pendingOfferId !== next.id) return { refreshQr: [] as { paymentRowId: string; providerId: string }[] };
@@ -752,6 +863,7 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
           offerId: next.id,
           cycle: next.cycle,
           valueCents: next.priceCents,
+          customValueCents: null,
           pendingOfferId: null,
           syncedChangeVersion: synced,
           asaasDirtySeq: 0,
@@ -774,7 +886,7 @@ export const appSubscriptionChangeJob: JobHandler = async (j, signal) => {
         tx
           .update(payment)
           .set({ pixCopyPaste: qr.payload, pixQrImage: qr.encodedImage })
-          .where(and(eq(payment.id, item.paymentRowId), eq(payment.status, "PENDING"), eq(payment.amountCents, next.priceCents))),
+          .where(and(eq(payment.id, item.paymentRowId), eq(payment.status, "PENDING"), eq(payment.amountCents, targetCents))),
       );
     } catch (e) {
       log.warn("app_subscription_change: falha ao atualizar QR Pix do ciclo reprecificado", {

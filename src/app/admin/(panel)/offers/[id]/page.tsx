@@ -67,6 +67,7 @@ export default async function OfferPage({
               ? { min: o.quantityMin, max: o.quantityMax, tiers: o.priceTiers as { min: number; unitCents: number }[] }
               : null,
           pairOfferId: o.pairOfferId,
+          allowCustomPrice: o.allowCustomPrice,
           hasOrders: o.hasOrders,
         };
       }

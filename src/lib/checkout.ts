@@ -296,6 +296,9 @@ export const checkoutStart = defineAction({
     // Upgrade: cobra a diferença proporcional que o app mandou (conferida na criação da sessão), não o preço.
     const upgrade = appSession && appSession.upgradeCents !== null ? { cents: appSession.upgradeCents, subscriptionId: appSession.upgradeSubscriptionId } : undefined;
     if (upgrade) expectedOrderCents = upgrade.cents;
+    // Valor personalizado combinado pelo app (conferido na criação da sessão e de novo no pedido, sob a trava da oferta).
+    const customPrice = appSession && appSession.customPriceCents !== null ? appSession.customPriceCents : undefined;
+    if (customPrice !== undefined) expectedOrderCents = customPrice;
     if (!o.methods.includes(input.method)) {
       throw new ActionError("invalid_input", "Forma de pagamento indisponível nesta oferta", [{ path: ["method"] }]);
     }
@@ -326,6 +329,7 @@ export const checkoutStart = defineAction({
       app: appSession ? { account: appSession.account, sessionId: appSession.id } : undefined,
       quantity,
       upgrade,
+      customPrice,
     };
     const create = (method: "pix_manual" | "pix_asaas" | "card_asaas", withCpf?: string, fallback = false) => {
       if (method === "pix_manual" ? !limits.manualIpOk : !limits.asaasOk) {
@@ -363,6 +367,7 @@ export const checkoutStart = defineAction({
             eq(orders.totalCents, expectedOrderCents),
             sql`${orders.quantity} is not distinct from ${quantity ?? null}`,
             eq(orders.upgrade, upgrade !== undefined),
+            eq(orders.customPrice, customPrice !== undefined),
             // A mesma escolha de renovação (pedido com assinatura só serve a quem pediu renovação, e vice-versa).
             // Nunca reaproveita pedido cuja assinatura já foi cancelada.
             renew

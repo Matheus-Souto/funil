@@ -49,6 +49,11 @@ export const offer = pgTable(
     priceTiers: jsonb("price_tiers"),
     /** Oferta par (Mensal ⇄ Anual do mesmo plano): o checkout mostra o seletor e a sessão vale para as duas. */
     pairOfferId: uuid("pair_offer_id"),
+    /**
+     * Plano de app que aceita valor personalizado por cliente: o app pode mandar `valor_centavos` no `POST /pagamentos` e
+     * mudar o valor das próximas cobranças da assinatura (`POST /assinaturas/valor`). Desligado por padrão.
+     */
+    allowCustomPrice: boolean("allow_custom_price").notNull().default(false),
     bumpPriceCents: integer("bump_price_cents"),
     bumpLabel: text("bump_label"),
     thankYouText: text("thank_you_text"),
@@ -74,6 +79,7 @@ export const offer = pgTable(
       "offer_quantity_check",
       sql`(${t.priceTiers} is null) = (${t.quantityMin} is null) and (${t.priceTiers} is null) = (${t.quantityMax} is null) and (${t.priceTiers} is null or (${t.delivery} = 'app' and ${t.recurrence} = 'none' and ${t.cycle} is null and jsonb_typeof(${t.priceTiers}) = 'array' and ${t.quantityMin} >= 1 and ${t.quantityMax} >= ${t.quantityMin} and ${t.quantityMax} <= 100000))`,
     ),
+    check("offer_custom_price_check", sql`not ${t.allowCustomPrice} or (${t.delivery} = 'app' and ${t.cycle} is not null)`),
     check("offer_pair_check", sql`${t.pairOfferId} is null or (${t.pairOfferId} <> ${t.id} and ${t.cycle} is not null)`),
     foreignKey({ columns: [t.storeId, t.pairOfferId], foreignColumns: [t.storeId, t.id], name: "offer_pair_fk" }),
     check(

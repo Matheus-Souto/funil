@@ -64,6 +64,8 @@ export const appCheckoutSession = pgTable(
     upgradeCents: integer("upgrade_cents"),
     /** Upgrade de quem tem renovação automática: a assinatura que muda para a oferta nova quando o pagamento confirma. */
     upgradeSubscriptionId: uuid("upgrade_subscription_id"),
+    /** Valor personalizado (`valor_centavos` no `POST /pagamentos`): cobrado no lugar do preço e guardado na assinatura. */
+    customPriceCents: integer("custom_price_cents"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   // A anotação preserva a inferência dos tipos apesar das FKs nos dois sentidos entre sessão e pedido.
@@ -78,8 +80,18 @@ export const appCheckoutSession = pgTable(
     check("app_checkout_session_embed_check", sql`not ${t.embed} or ${t.returnUrl} is not null`),
     check("app_checkout_session_upgrade_check", sql`(${t.upgradeCents} is null or ${t.upgradeCents} > 0) and (${t.upgradeSubscriptionId} is null or ${t.upgradeCents} is not null)`),
     foreignKey({ columns: [t.storeId, t.upgradeSubscriptionId], foreignColumns: [appSubscription.storeId, appSubscription.id], name: "app_checkout_session_upgrade_subscription_fk" }),
+    check(
+      "app_checkout_session_custom_price_check",
+      sql`${t.customPriceCents} is null or (${t.customPriceCents} > 0 and ${t.upgradeCents} is null and ${t.quantity} is null)`,
+    ),
   ],
 );
+
+/** Valor de antes de uma mudança de valor personalizado e até que vencimento (ISO) uma cobrança pode valer por ele. */
+export interface PreviousValue {
+  cents: number;
+  dueUntil: string;
+}
 
 /**
  * Assinatura de um app (renovação automática): nasce `pending` no checkout (o comprador escolheu renovar), vira `active`
@@ -122,6 +134,17 @@ export const appSubscription = pgTable(
     asaasDirtySeq: integer("asaas_dirty_seq").notNull().default(0),
     /** Um PUT anterior abortado/superado enviou `nextDueDate`: o próximo PUT precisa restaurar o vencimento no Asaas. */
     restoreDueDate: boolean("restore_due_date").notNull().default(false),
+    /**
+     * Valor personalizado das cobranças (centavos), combinado pelo app; nulo = o preço da oferta. Quando presente,
+     * `value_cents` é ele. Troca de plano (upgrade ou downgrade aplicado) volta ao preço da oferta nova.
+     */
+    customValueCents: integer("custom_value_cents"),
+    /**
+     * Valores de antes das mudanças de valor personalizado, cada um com o último vencimento que uma cobrança já emitida
+     * pelo Asaas no momento da mudança pode ter (`dueUntil`, ISO). Só a cobrança com esse valor exato e vencimento até ali
+     * vale pelo valor antigo (a mudança só vale para as próximas); fora disso o valor anterior não é aceito.
+     */
+    previousValues: jsonb("previous_values").$type<PreviousValue[]>().notNull().default([]),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t): PgTableExtraConfigValue[] => [
@@ -139,6 +162,10 @@ export const appSubscription = pgTable(
     check("app_subscription_status_check", sql`${t.status} in ('pending','active','overdue','cancelled')`),
     check("app_subscription_cancel_check", sql`(${t.status} = 'cancelled') = (${t.cancelledAt} is not null) and (${t.cancelledAt} is null) = (${t.cancelReason} is null)`),
     check("app_subscription_reason_check", sql`${t.cancelReason} is null or ${t.cancelReason} in ('comprador','app','vendedor','inadimplencia')`),
+    check(
+      "app_subscription_custom_value_check",
+      sql`(${t.customValueCents} is null or ${t.customValueCents} = ${t.valueCents}) and jsonb_typeof(${t.previousValues}) = 'array'`,
+    ),
     check("app_subscription_change_version_check", sql`${t.changeVersion} >= 0 and ${t.syncedChangeVersion} >= 0 and ${t.syncedChangeVersion} <= ${t.changeVersion} and ${t.asaasDirtySeq} >= 0`),
   ],
 );
@@ -173,6 +200,9 @@ export const appWebhookDelivery = pgTable(
     sequence: integer("sequence"),
     /** `pagamento.reembolso_parcial`: soma devolvida até a ocorrência, fixada na criação (as retentativas a repetem). */
     refundedCents: integer("refunded_cents"),
+    /** `assinatura.*`: o valor das cobranças no momento do aviso e se ele é personalizado (as retentativas mandam os mesmos). */
+    valueCents: integer("value_cents"),
+    customValue: boolean("custom_value"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     deliveredAt: timestamp("delivered_at", { withTimezone: true }),
   },
