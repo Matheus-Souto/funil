@@ -1182,7 +1182,11 @@ curl -sS https://checkout.loja-exemplo.com.br/api/integracao/v1/assinaturas/valo
 
 - **Vale a partir da próxima cobrança ainda não gerada.** Cobrança que o Asaas já gerou (e o pedido do ciclo pendente,
   com o Pix já enviado) fica com o valor antigo e é aceita por ele. `a_partir_de` é a próxima cobrança, ou a seguinte
-  quando a do próximo ciclo já existe.
+  quando a do próximo ciclo já existe. O valor antigo só vale para cobrança com vencimento até um ciclo depois do
+  próximo vencimento da época da mudança; uma cobrança acima de todo valor válido não vira pedido (fica no log da loja).
+- **A credencial é da loja, não do app.** A chave identifica só a loja: qualquer app que a usa consegue mudar o valor de
+  qualquer assinatura da loja se souber a `conta` e o `ass_…`. Todos os apps que compartilham a chave de uma loja são
+  tratados como confiáveis entre si.
 - **Idempotente:** o mesmo valor de novo devolve a mesma resposta e não muda nada. Cada mudança fica na auditoria da
   loja (sem a conta em claro).
 - `404` se a assinatura não é dessa conta ou não está valendo (pendente ou cancelada). `422` no campo `valor_centavos`
