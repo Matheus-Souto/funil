@@ -739,7 +739,7 @@ describe("valor personalizado por cliente", () => {
     await expect(setPrice(s, sub.publicId, 499)).rejects.toMatchObject({ code: "invalid_input", message: SUBSCRIPTION_CUSTOM_PRICE_RANGE_MESSAGE });
     await expect(setPrice(s, sub.publicId, 23_701)).rejects.toMatchObject({ code: "invalid_input", message: SUBSCRIPTION_CUSTOM_PRICE_RANGE_MESSAGE });
     // O Asaas já gerou a cobrança do próximo ciclo (pendente) antes da mudança: ela fica com o valor antigo.
-    const pending = s.fake.chargeCycle(sub.asaasSubscriptionId!, "PENDING", "2027-01-01");
+    const pending = s.fake.chargeCycle(sub.asaasSubscriptionId!, "PENDING", asaasDueDate(sub.nextDueAt!));
     await webhook(s, pending.id, "PAYMENT_CREATED");
     const out = await setPrice(s, sub.publicId, 15_000);
     expect(out).toEqual({
@@ -758,7 +758,8 @@ describe("valor personalizado por cliente", () => {
     expect(s.fake.subscriptions.get(sub.asaasSubscriptionId!)!.value).toBe(150);
     expect(s.fake.payments.get(pending.id)!.value).toBe(237);
     let [now] = await subsOf(s.storeId);
-    expect(now).toMatchObject({ valueCents: 15_000, customValueCents: 15_000, previousValueCents: 23_700, syncedChangeVersion: now!.changeVersion });
+    expect(now).toMatchObject({ valueCents: 15_000, customValueCents: 15_000, syncedChangeVersion: now!.changeVersion });
+    expect(now!.previousValues.map((e) => e.cents)).toEqual([23_700]);
     // A cobrança já gerada é paga pelo valor de antes: libera (o pedido do ciclo cobra os R$ 237,00).
     s.fake.setStatus(pending.id, "CONFIRMED");
     await webhook(s, pending.id);
@@ -766,7 +767,7 @@ describe("valor personalizado por cliente", () => {
     const paidOld = (await ordersOf(s.storeId)).find((o) => o.renewal)!;
     expect([paidOld.status, paidOld.totalCents, paidOld.customPrice]).toEqual(["paid", 23_700, false]);
     // A seguinte já sai com o valor novo.
-    const nextCharge = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED", "2027-02-01");
+    const nextCharge = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED", asaasDueDate(addCycle(sub.nextDueAt!, "monthly")));
     expect(nextCharge.value).toBe(150);
     await webhook(s, nextCharge.id);
     await runAll();
@@ -779,10 +780,52 @@ describe("valor personalizado por cliente", () => {
     await runAll();
     expect(s.fake.subscriptions.get(sub.asaasSubscriptionId!)!.value).toBe(237);
     [now] = await subsOf(s.storeId);
-    expect(now).toMatchObject({ valueCents: 23_700, customValueCents: null, previousValueCents: 15_000 });
+    expect(now).toMatchObject({ valueCents: 23_700, customValueCents: null });
+    expect(now!.previousValues.map((e) => e.cents)).toEqual([23_700, 15_000]);
     // Pela rota HTTP: chave obrigatória, como os outros endpoints.
     const res = await priceRoute(new Request("https://loja.exemplo/api/integracao/v1/assinaturas/valor", { method: "POST", body: "{}" }));
     expect(res.status).toBe(401);
+  });
+
+  test("duas mudanças seguidas: a cobrança gerada antes das duas vale pelo valor de quando foi gerada", async () => {
+    const s = await seedShop();
+    await allowCustom(s);
+    const { sub } = await cardSubscription(s);
+    // O Asaas gera a cobrança do próximo ciclo (R$ 237,00), mas o aviso dela só chega depois das duas mudanças.
+    const old = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED", asaasDueDate(sub.nextDueAt!));
+    expect(old.value).toBe(237);
+    await setPrice(s, sub.publicId, 15_000);
+    await runAll();
+    await setPrice(s, sub.publicId, 12_000);
+    await runAll();
+    await webhook(s, old.id);
+    await runAll();
+    const cycle = (await ordersOf(s.storeId)).find((o) => o.renewal)!;
+    expect([cycle.status, cycle.totalCents, cycle.customPrice]).toEqual(["paid", 23_700, false]);
+    expect(bodies(s).filter((m) => m.tipo === "pagamento.confirmado").at(-1)!.dados).toMatchObject({ renovacao: true, valor_centavos: 23_700 });
+  });
+
+  test("o valor anterior não vale para ciclos futuros: cobrança fora da janela com valor acima do contratado não vira pedido", async () => {
+    const s = await seedShop();
+    await allowCustom(s);
+    const { sub } = await cardSubscription(s);
+    await setPrice(s, sub.publicId, 15_000);
+    await runAll();
+    const before = (await ordersOf(s.storeId)).length;
+    // Uma cobrança de três ciclos à frente com o valor de antes da mudança (que só valia para a já gerada).
+    const far = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED", asaasDueDate(addCycle(addCycle(addCycle(sub.nextDueAt!, "monthly"), "monthly"), "monthly")));
+    s.fake.payments.get(far.id)!.value = 237;
+    expect(await webhook(s, far.id)).toEqual({ status: 200 });
+    await runAll();
+    expect((await ordersOf(s.storeId)).length).toBe(before);
+    const known = await withStore(s.storeId, (tx) => tx.select().from(payment).where(eq(payment.providerId, far.id)));
+    expect(known).toHaveLength(0);
+    // A do próximo ciclo, gerada depois da mudança, sai com o valor novo e vira pedido normalmente.
+    const next = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED", asaasDueDate(sub.nextDueAt!));
+    expect(next.value).toBe(150);
+    await webhook(s, next.id);
+    await runAll();
+    expect((await ordersOf(s.storeId)).at(-1)).toMatchObject({ status: "paid", totalCents: 15_000, customPrice: true });
   });
 
   test("troca de plano: com troca agendada não muda o valor; downgrade compara pelo preço da oferta e volta ao preço; upgrade também", async () => {

@@ -25,11 +25,15 @@ usa continua igual.
   A assinatura pendente nasce com `value_cents = custom_value_cents = total do pedido`; cartão e Pix já usam esse valor
   ao criar a assinatura no Asaas.
 - **Mudar o valor:** `apps.setSubscriptionPrice` trava a assinatura, recusa com downgrade agendado (o Asaas já tem o
-  valor da oferta nova), grava `value_cents`, `custom_value_cents` e `previous_value_cents` e enfileira
+  valor da oferta nova), grava `value_cents`, `custom_value_cents` e acrescenta o valor de antes em `previous_values` e enfileira
   `app_subscription_change` com `mode: "price"`. O job reaproveita o versionamento das trocas de plano
   (`change_version`), então uma troca posterior torna o job antigo obsoleto e um PUT atrasado converge.
-- **Cobrança já gerada:** `routeSubscriptionCharge` aceita o valor anterior exato (`previous_value_cents`) no lugar do
-  atual. Sem isso, um aumento de valor deixaria a cobrança antiga presa em "valor menor".
+- **Cobrança já gerada:** `routeSubscriptionCharge` aceita um valor anterior exato (`previous_values`) no lugar do
+  atual, só para cobrança com vencimento dentro da janela gravada na mudança (até um ciclo depois do próximo vencimento,
+  com 2 dias de folga). Cada mudança acrescenta uma entrada (`{cents, dueUntil}`; janelas vencidas saem), então duas
+  mudanças seguidas não esquecem o valor da cobrança gerada antes da primeira. Sem isso, um aumento de valor deixaria a
+  cobrança antiga presa em "valor menor". Cobrança acima de todo valor válido numa assinatura com valor personalizado
+  não vira pedido (`skip: valor_divergente`, com log): o app nunca é avisado de menos do que o cliente pagou.
 - **Resincronização e desfazer:** o alvo no Asaas, no mesmo plano, é `custom_value_cents ?? preço da oferta`.
 
 ## 3. Segurança

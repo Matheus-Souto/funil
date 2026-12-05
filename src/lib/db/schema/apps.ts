@@ -87,6 +87,12 @@ export const appCheckoutSession = pgTable(
   ],
 );
 
+/** Valor de antes de uma mudança de valor personalizado e até que vencimento (ISO) uma cobrança pode valer por ele. */
+export interface PreviousValue {
+  cents: number;
+  dueUntil: string;
+}
+
 /**
  * Assinatura de um app (renovação automática): nasce `pending` no checkout (o comprador escolheu renovar), vira `active`
  * quando o 1º pedido é confirmado, `overdue` quando a cobrança de um ciclo vence sem pagamento e `cancelled` no fim.
@@ -134,10 +140,11 @@ export const appSubscription = pgTable(
      */
     customValueCents: integer("custom_value_cents"),
     /**
-     * O `value_cents` de antes da última mudança de valor personalizado: a cobrança que o Asaas já tinha emitido com o valor
-     * antigo continua valendo por ele (a mudança só vale para as próximas).
+     * Valores de antes das mudanças de valor personalizado, cada um com o último vencimento que uma cobrança já emitida
+     * pelo Asaas no momento da mudança pode ter (`dueUntil`, ISO). Só a cobrança com esse valor exato e vencimento até ali
+     * vale pelo valor antigo (a mudança só vale para as próximas); fora disso o valor anterior não é aceito.
      */
-    previousValueCents: integer("previous_value_cents"),
+    previousValues: jsonb("previous_values").$type<PreviousValue[]>().notNull().default([]),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t): PgTableExtraConfigValue[] => [
@@ -157,7 +164,7 @@ export const appSubscription = pgTable(
     check("app_subscription_reason_check", sql`${t.cancelReason} is null or ${t.cancelReason} in ('comprador','app','vendedor','inadimplencia')`),
     check(
       "app_subscription_custom_value_check",
-      sql`(${t.customValueCents} is null or ${t.customValueCents} = ${t.valueCents}) and (${t.previousValueCents} is null or ${t.previousValueCents} > 0)`,
+      sql`(${t.customValueCents} is null or ${t.customValueCents} = ${t.valueCents}) and jsonb_typeof(${t.previousValues}) = 'array'`,
     ),
     check("app_subscription_change_version_check", sql`${t.changeVersion} >= 0 and ${t.syncedChangeVersion} >= 0 and ${t.syncedChangeVersion} <= ${t.changeVersion} and ${t.asaasDirtySeq} >= 0`),
   ],

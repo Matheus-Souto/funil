@@ -5,9 +5,10 @@
 import { and, eq } from "drizzle-orm";
 import type { Ctx } from "@/lib/actions/core";
 import { randomToken } from "@/lib/crypto";
-import { appSubscription, offer, orders, payment } from "@/lib/db/schema";
+import { appSubscription, offer, orders, payment, type PreviousValue } from "@/lib/db/schema";
 import { enqueue } from "@/lib/jobs";
 import { log } from "@/lib/log";
+import { addCycle, isCycle } from "./cycle";
 import { currentAsaasAccountKey, ensureSubscriptionCancelEnqueued } from "./events";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -32,6 +33,25 @@ export function asaasDateToDate(due: string | null | undefined): Date | null {
   if (!due || !/^\d{4}-\d{2}-\d{2}$/.test(due)) return null;
   const d = new Date(`${due}T03:00:00.000Z`);
   return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/** Quantos valores anteriores a assinatura guarda (cada mudança de valor acrescenta um; os de janela vencida saem). */
+const MAX_PREVIOUS_VALUES = 6;
+
+/**
+ * Valores anteriores depois de uma mudança de valor personalizado em `now`: o valor de antes (`fromCents`) vale para as
+ * cobranças que o Asaas já pode ter emitido, isto é, com vencimento até um ciclo depois do próximo vencimento (o Asaas
+ * gera a cobrança com antecedência), com a folga de 2 dias usada no resto do módulo. Janelas já vencidas saem.
+ */
+export function withPreviousValue(
+  sub: { previousValues: PreviousValue[]; nextDueAt: Date | null; cycle: string },
+  fromCents: number,
+  now: Date,
+): PreviousValue[] {
+  const base = sub.nextDueAt && sub.nextDueAt.getTime() > now.getTime() ? sub.nextDueAt : now;
+  const dueUntil = new Date(addCycle(base, isCycle(sub.cycle) ? sub.cycle : "monthly").getTime() + 2 * 86_400_000).toISOString();
+  const kept = sub.previousValues.filter((e) => Date.parse(e.dueUntil) >= now.getTime() && e.cents !== fromCents);
+  return [...kept, { cents: fromCents, dueUntil }].slice(-MAX_PREVIOUS_VALUES);
 }
 
 /** Status que justificam abrir o pedido de um ciclo novo (o resto, numa cobrança desconhecida, é ignorado). */
@@ -105,9 +125,11 @@ export async function routeSubscriptionCharge(ctx: Ctx, p: SubscriptionChargeInp
   // Downgrade agendado só é consumido quando já foi sincronizado no Asaas e a cobrança corresponde à vigência e valor novos.
   let expectedCents = sub.valueCents;
   // Valor personalizado mudou depois de o Asaas gerar esta cobrança: ela continua valendo pelo valor de antes (a mudança
-  // só vale para as próximas). Só o valor anterior exato, gravado pela própria mudança, é aceito no lugar do atual.
-  let usesPrevious = p.valueCents !== sub.valueCents && sub.previousValueCents !== null && p.valueCents === sub.previousValueCents;
-  if (usesPrevious) expectedCents = sub.previousValueCents!;
+  // só vale para as próximas). Só um valor anterior exato, e com o vencimento dentro da janela gravada pela própria
+  // mudança, é aceito no lugar do atual; sem vencimento não há como ligar a cobrança à mudança.
+  let usesPrevious =
+    p.valueCents !== sub.valueCents && due !== null && sub.previousValues.some((e) => e.cents === p.valueCents && due.getTime() <= Date.parse(e.dueUntil));
+  if (usesPrevious) expectedCents = p.valueCents;
   if (sub.pendingOfferId && sub.syncedChangeVersion === sub.changeVersion) {
     const [next] = await tx.select({ priceCents: offer.priceCents, cycle: offer.cycle }).from(offer).where(eq(offer.id, sub.pendingOfferId));
     const dueOk = !due || !sub.nextDueAt || due.getTime() >= sub.nextDueAt.getTime() - 2 * 86_400_000;
@@ -120,6 +142,16 @@ export async function routeSubscriptionCharge(ctx: Ctx, p: SubscriptionChargeInp
       expectedCents = next.priceCents;
       usesPrevious = false;
     }
+  }
+  // Assinatura com valor personalizado (atual ou anterior) e cobrança acima de todo valor válido para ela: o pedido nunca
+  // nasce com outro valor (o app seria avisado de menos do que foi pago). Fica no log; abaixo, o webhook barra (valor menor).
+  if (p.valueCents > expectedCents && (sub.customValueCents !== null || sub.previousValues.length > 0)) {
+    log.warn("cobrança de assinatura com valor acima do contratado; pedido não criado", {
+      subscriptionId: sub.id,
+      charged: p.valueCents,
+      expected: expectedCents,
+    });
+    return { skip: "valor_divergente" };
   }
   // O pedido do ciclo é "valor personalizado" quando cobra o valor combinado (o atual, ou o anterior que não era o preço).
   const [current] = await tx.select({ priceCents: offer.priceCents }).from(offer).where(eq(offer.id, sub.offerId));

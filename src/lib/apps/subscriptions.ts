@@ -35,7 +35,7 @@ import { accountSchema } from "./trials";
 import { ASAAS_CYCLE, addCycle, isCycle } from "./cycle";
 import { customPriceInRange } from "./pricing";
 import { enqueueSubscriptionNotice, ensureSubscriptionCancelEnqueued, type SubscriptionCancelReason } from "./events";
-import { asaasDateToDate } from "./subscription-charges";
+import { asaasDateToDate, withPreviousValue } from "./subscription-charges";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const SUBSCRIPTION_NOT_FOUND_MESSAGE = "Assinatura não encontrada";
@@ -574,7 +574,7 @@ export const apiSetSubscriptionPrice = defineAction({
           valueCents: target,
           customValueCents: custom,
           // A cobrança que o Asaas já gerou com o valor de antes continua valendo por ele (`routeSubscriptionCharge`).
-          previousValueCents: sub.valueCents !== target ? sub.valueCents : sub.previousValueCents,
+          previousValues: sub.valueCents !== target ? withPreviousValue(sub, sub.valueCents, new Date()) : sub.previousValues,
           changeVersion: nextVersion,
         })
         .where(eq(appSubscription.id, sub.id));

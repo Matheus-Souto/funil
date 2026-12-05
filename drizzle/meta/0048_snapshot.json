@@ -1,5 +1,5 @@
 {
-  "id": "199e2225-1936-4e6d-ab41-be4405bab85d",
+  "id": "bb7fd35d-61fd-4ab9-9d85-16dbf5a72657",
   "prevId": "6b33ddec-ae3f-488a-a732-4ca201249102",
   "version": "7",
   "dialect": "postgresql",
@@ -5438,11 +5438,12 @@
           "primaryKey": false,
           "notNull": false
         },
-        "previous_value_cents": {
-          "name": "previous_value_cents",
-          "type": "integer",
+        "previous_values": {
+          "name": "previous_values",
+          "type": "jsonb",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true,
+          "default": "'[]'::jsonb"
         },
         "created_at": {
           "name": "created_at",
@@ -5614,7 +5615,7 @@
         },
         "app_subscription_custom_value_check": {
           "name": "app_subscription_custom_value_check",
-          "value": "(\"app_subscription\".\"custom_value_cents\" is null or \"app_subscription\".\"custom_value_cents\" = \"app_subscription\".\"value_cents\") and (\"app_subscription\".\"previous_value_cents\" is null or \"app_subscription\".\"previous_value_cents\" > 0)"
+          "value": "(\"app_subscription\".\"custom_value_cents\" is null or \"app_subscription\".\"custom_value_cents\" = \"app_subscription\".\"value_cents\") and jsonb_typeof(\"app_subscription\".\"previous_values\") = 'array'"
         },
         "app_subscription_change_version_check": {
           "name": "app_subscription_change_version_check",
