@@ -348,6 +348,11 @@ const appBillingInput = z
       .nullable(),
     /** Oferta par (Mensal ⇄ Anual do mesmo plano): os dois lados apontam um para o outro. `null` desfaz. */
     pairOfferId: z.uuid().nullable(),
+    /**
+     * Plano que aceita valor personalizado por cliente (o app manda `valor_centavos`). Exige ciclo. Omitido: mantém o atual
+     * (e desliga sozinho se a oferta deixa de ter ciclo).
+     */
+    allowCustomPrice: z.boolean().optional(),
   })
   .superRefine((v, ctx) => {
     const add = (path: string, message: string) => ctx.addIssue({ code: "custom", path: [path], message });
@@ -357,6 +362,7 @@ const appBillingInput = z
     if (v.quantity && v.quantity.tiers[0]!.min !== v.quantity.min) add("quantity", "A primeira faixa precisa começar na quantidade mínima");
     if (v.pairOfferId !== null && v.cycle === null) add("pairOfferId", "Só plano com ciclo tem oferta par");
     if (v.pairOfferId === v.id) add("pairOfferId", "A oferta par precisa ser outra oferta");
+    if (v.allowCustomPrice === true && v.cycle === null) add("allowCustomPrice", "Valor personalizado só vale em plano com ciclo (mensal ou anual)");
   });
 
 /**
@@ -368,7 +374,7 @@ const appBillingInput = z
 export const setOfferAppBilling = defineAction({
   name: "offers.setAppBilling",
   description:
-    "Define a cobrança de uma oferta de app: cycle (monthly, yearly ou null), recurrence (none ou optional: o comprador escolhe renovação automática), quantity ({min, max, tiers:[{min, unitCents}]} ou null: preço por quantidade, sem ciclo) e pairOfferId (oferta par Mensal/Anual, ou null).",
+    "Define a cobrança de uma oferta de app: cycle (monthly, yearly ou null), recurrence (none ou optional: o comprador escolhe renovação automática), quantity ({min, max, tiers:[{min, unitCents}]} ou null: preço por quantidade, sem ciclo), pairOfferId (oferta par Mensal/Anual, ou null) e allowCustomPrice (o app pode cobrar um valor personalizado por cliente; só com ciclo; omitido mantém).",
   input: appBillingInput,
   permission: "offers.write",
   sensitive: true,
@@ -408,6 +414,7 @@ export const setOfferAppBilling = defineAction({
         // Preço de vitrine da oferta de quantidade: o unitário da primeira faixa (o pedido sempre usa as faixas).
         ...(input.quantity ? { priceCents: input.quantity.tiers[0]!.unitCents } : {}),
         pairOfferId: input.pairOfferId,
+        allowCustomPrice: input.cycle !== null && (input.allowCustomPrice ?? current.allowCustomPrice),
       })
       .where(eq(offer.id, input.id))
       .returning(offerCols);

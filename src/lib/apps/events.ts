@@ -212,7 +212,13 @@ export async function enqueueSubscriptionNotice(
   opts: { reason?: SubscriptionCancelReason; nextChargeAt?: Date | null; change?: { offerId: string; cycle?: Cycle; effectiveAt: Date } } = {},
 ): Promise<boolean> {
   const [sub] = await tx
-    .select({ id: appSubscription.id, offerId: appSubscription.offerId, cycle: appSubscription.cycle })
+    .select({
+      id: appSubscription.id,
+      offerId: appSubscription.offerId,
+      cycle: appSubscription.cycle,
+      valueCents: appSubscription.valueCents,
+      customValueCents: appSubscription.customValueCents,
+    })
     .from(appSubscription)
     .where(eq(appSubscription.id, subscriptionId))
     .for("update");
@@ -227,13 +233,19 @@ export async function enqueueSubscriptionNotice(
   const sequence = Math.max(0, ...rows.map((r) => r.sequence ?? 0)) + 1;
   let snapshotOfferId = sub.offerId;
   let snapshotCycle = sub.cycle;
+  // O valor das cobranças no momento do aviso: o da assinatura; numa troca para outra oferta ainda não aplicada (downgrade
+  // agendado), o preço da oferta nova, que vale a partir de `a_partir_de`.
+  let snapshotValue = sub.valueCents;
+  let snapshotCustom = sub.customValueCents !== null;
   if (type === "assinatura.alterada") {
     snapshotOfferId = opts.change!.offerId;
+    const [o] = await tx.select({ cycle: offer.cycle, priceCents: offer.priceCents }).from(offer).where(eq(offer.id, snapshotOfferId));
     if (opts.change!.cycle) {
       snapshotCycle = opts.change!.cycle;
-    } else {
-      const [o] = await tx.select({ cycle: offer.cycle }).from(offer).where(eq(offer.id, snapshotOfferId));
-      if (o?.cycle && isCycle(o.cycle)) snapshotCycle = o.cycle;
+    } else if (o?.cycle && isCycle(o.cycle)) snapshotCycle = o.cycle;
+    if (snapshotOfferId !== sub.offerId && o) {
+      snapshotValue = o.priceCents;
+      snapshotCustom = false;
     }
   }
   const [created] = await tx
@@ -250,6 +262,8 @@ export async function enqueueSubscriptionNotice(
       offerId: snapshotOfferId,
       cycle: snapshotCycle,
       effectiveAt: type === "assinatura.alterada" ? opts.change!.effectiveAt : null,
+      valueCents: snapshotValue,
+      customValue: snapshotCustom,
     })
     .returning({ id: appWebhookDelivery.id });
   await enqueue(tx, { storeId, type: "notify_app", payload: { deliveryId: created!.id } });

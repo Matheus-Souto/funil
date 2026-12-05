@@ -25,6 +25,7 @@ export default async function SubscriptionsPage() {
     method: x.method === "card" ? "Cartão" : "Pix",
     cycle: x.cycle === "yearly" ? "Anual" : "Mensal",
     cents: x.valueCents,
+    offerCents: x.customValue ? x.offerPriceCents : null,
     status: x.status,
     paidCycles: x.paidCycles,
     nextText: x.status === "cancelled" || !x.nextDueAt ? "—" : dateTimeShortSP(new Date(x.nextDueAt)),

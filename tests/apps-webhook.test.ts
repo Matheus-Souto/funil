@@ -194,6 +194,8 @@ describe("pedido de app pago", () => {
         pedido: s.order.publicId,
         app_code: "start_anual",
         valor_centavos: 49_700,
+        // Valor personalizado (plano com preço combinado pelo app): falso no preço da oferta.
+        valor_personalizado: false,
         metodo: "pix",
         pago_em: o!.paidAt!.toISOString(),
         sequencia: 1,

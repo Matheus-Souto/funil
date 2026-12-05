@@ -18,6 +18,8 @@ export interface AppSessionView {
   embedOrigin: string | null;
   /** Upgrade: a diferença proporcional cobrada agora. */
   upgrade: AppSessionInfo["upgrade"];
+  /** Valor personalizado combinado com o cliente: o preço do plano nesta sessão. */
+  customPrice: AppSessionInfo["customPrice"];
 }
 
 /**
@@ -40,7 +42,7 @@ export async function appGate(
     const call = { storeId, actor: { kind: "public" } as const, origin: "public" as const, ...(now ? { server: { now } } : {}) };
     const r = await runAction(checkoutAppSession, call, { slug, sessionId: s });
     return {
-      session: { sessionId: s, name: r.buyerName, email: r.buyerEmail, hasPhone: r.hasPhone, quantity: r.quantity, plan: r.plan, embedOrigin: r.embedOrigin, upgrade: r.upgrade },
+      session: { sessionId: s, name: r.buyerName, email: r.buyerEmail, hasPhone: r.hasPhone, quantity: r.quantity, plan: r.plan, embedOrigin: r.embedOrigin, upgrade: r.upgrade, customPrice: r.customPrice },
     };
   } catch (e) {
     if (e instanceof ActionError && (e.code === "conflict" || e.code === "invalid_input")) return { blocked: SESSION_INVALID_MESSAGE };

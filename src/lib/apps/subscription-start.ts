@@ -36,6 +36,8 @@ export async function createPendingSubscription(
       method: p.method,
       cycle,
       valueCents: p.order.totalCents,
+      // Valor personalizado do 1º pedido: as renovações saem com ele (até o app mudar ou uma troca de plano).
+      customValueCents: p.order.customPrice ? p.order.totalCents : null,
       status: "pending",
       asaasAccountKey,
     })

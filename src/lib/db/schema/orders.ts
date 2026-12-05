@@ -73,6 +73,11 @@ export const orders = pgTable(
     upgrade: boolean("upgrade").notNull().default(false),
     /** Upgrade de quem tem renovação automática: a assinatura que muda para a oferta deste pedido na confirmação. */
     upgradeSubscriptionId: uuid("upgrade_subscription_id"),
+    /**
+     * Valor personalizado (preço combinado com o cliente pelo app): o pedido cobra o valor da sessão ou da assinatura, não o
+     * preço da oferta.
+     */
+    customPrice: boolean("custom_price").notNull().default(false),
     manualAmountCents: integer("manual_amount_cents"),
     hasBump: boolean("has_bump").notNull().default(false),
     expiresAt: timestamp("expires_at", { withTimezone: true }),

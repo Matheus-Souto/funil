@@ -237,11 +237,13 @@ export function CheckoutForm(props: {
         name: onPair ? pair.name : offer.name,
         priceCents: appSession.upgrade
           ? appSession.upgrade.totalCents
-          : appSession.quantity
-            ? appSession.quantity.totalCents
-            : onPair
-              ? pair.priceCents
-              : offer.priceCents,
+          : appSession.customPrice
+            ? appSession.customPrice.totalCents
+            : appSession.quantity
+              ? appSession.quantity.totalCents
+              : onPair
+                ? pair.priceCents
+                : offer.priceCents,
       }
     : null;
   const [renewChoice, setRenewChoice] = useState(true);
@@ -680,6 +682,7 @@ export function CheckoutForm(props: {
           {cycleWord ? <small>/{cycleWord}</small> : null}
         </div>
         {monthlyEquivalent !== null ? <p className={a.priceNote}>Equivale a {brl(monthlyEquivalent)} por mês</p> : null}
+        {appSession.customPrice ? <p className={a.priceNote}>Valor combinado para você</p> : null}
       </>
     );
     const renewText =

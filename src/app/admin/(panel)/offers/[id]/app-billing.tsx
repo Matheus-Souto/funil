@@ -1,7 +1,8 @@
 "use client";
 
 // Cobrança de uma oferta de app (fase 2): ciclo do plano, renovação automática opcional, oferta par (seletor
-// Mensal/Anual no checkout) e preço por quantidade com faixas. Salva por `offers.setAppBilling` (a regra fica lá).
+// Mensal/Anual no checkout), valor personalizado por cliente e preço por quantidade com faixas. Salva por
+// `offers.setAppBilling` (a regra fica lá).
 import { useId, useState } from "react";
 import { MoneyInput } from "@/components/arc/money-input/money-input";
 import { Select } from "@/components/arc/select/select";
@@ -17,6 +18,7 @@ export interface AppBilling {
   recurrence: "none" | "optional";
   quantity: { min: number; max: number; tiers: { min: number; unitCents: number }[] } | null;
   pairOfferId: string | null;
+  allowCustomPrice: boolean;
   hasOrders: boolean;
 }
 
@@ -33,6 +35,7 @@ export function AppBillingCard({ initial, pairOptions, canWrite }: { initial: Ap
   const [cycle, setCycle] = useState<string>(initial.cycle ?? NONE);
   const [recurrence, setRecurrence] = useState(initial.recurrence === "optional");
   const [pair, setPair] = useState<string>(initial.pairOfferId ?? NONE);
+  const [customPrice, setCustomPrice] = useState(initial.allowCustomPrice);
   const [byQuantity, setByQuantity] = useState(initial.quantity !== null);
   const [min, setMin] = useState(String(initial.quantity?.min ?? 1));
   const [max, setMax] = useState(String(initial.quantity?.max ?? 9999));
@@ -49,6 +52,7 @@ export function AppBillingCard({ initial, pairOptions, canWrite }: { initial: Ap
           recurrence: plan && recurrence ? "optional" : "none",
           quantity,
           pairOfferId: plan && pair !== NONE ? pair : null,
+          allowCustomPrice: plan && customPrice,
         }),
       { ok: "Cobrança salva." },
     );
@@ -104,6 +108,16 @@ export function AppBillingCard({ initial, pairOptions, canWrite }: { initial: Ap
                 onValueChange={setPair}
                 options={[{ value: NONE, label: "Nenhuma" }, ...pairOptions.map((o) => ({ value: o.id, label: o.name }))]}
               />
+            </div>
+            <div className={s.setRowSwitch}>
+              <div className={s.setText}>
+                <h3 id={`${id}-valor-t`}>Valor personalizado</h3>
+                <p id={`${id}-valor-d`}>
+                  O app pode cobrar de um cliente um valor combinado, menor que o preço, também nas renovações. O painel mostra o valor e o
+                  preço da oferta.
+                </p>
+              </div>
+              <Switch checked={customPrice} onCheckedChange={setCustomPrice} aria-labelledby={`${id}-valor-t`} aria-describedby={`${id}-valor-d`} />
             </div>
           </>
         ) : (
