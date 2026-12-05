@@ -64,7 +64,20 @@ import { createFakeAsaas } from "./fakes/asaas";
 let t: TestDb;
 let app: FakeApp;
 let outbox: SentMail[] = [];
-const clock = { now: new Date(Date.now() + 5_000) };
+// Relógio da fila e dos avisos: o relógio real, `aheadMs` à frente. O `run_at` padrão de um job é o `now()` do banco na
+// hora em que o teste o cria; um instante fixado no carregamento do arquivo deixa de alcançar esses jobs assim que a
+// suíte demora mais que a folga (máquina carregada, suíte completa). Atribuir a `now` adianta o relógio até o fim do
+// teste (o `afterEach` desfaz), então nenhum teste herda o avanço de outro.
+const CLOCK_AHEAD_MS = 5_000;
+const clock = {
+  aheadMs: CLOCK_AHEAD_MS,
+  get now(): Date {
+    return new Date(Date.now() + this.aheadMs);
+  },
+  set now(at: Date) {
+    this.aheadMs = at.getTime() - Date.now();
+  },
+};
 const TICKET_KEY = "chave-dos-bilhetes-de-teste-0123456789abcdef";
 
 beforeAll(async () => {
@@ -91,6 +104,7 @@ afterAll(async () => {
 });
 afterEach(() => {
   outbox = [];
+  clock.aheadMs = CLOCK_AHEAD_MS;
 });
 
 const owner: Actor = { kind: "user", userId: randomUUID(), role: "owner" };
