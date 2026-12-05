@@ -73,6 +73,11 @@ export const orders = pgTable(
     upgrade: boolean("upgrade").notNull().default(false),
     /** Upgrade de quem tem renovação automática: a assinatura que muda para a oferta deste pedido na confirmação. */
     upgradeSubscriptionId: uuid("upgrade_subscription_id"),
+    /**
+     * Valor personalizado (preço combinado com o cliente pelo app): o pedido cobra o valor da sessão ou da assinatura, não o
+     * preço da oferta.
+     */
+    customPrice: boolean("custom_price").notNull().default(false),
     manualAmountCents: integer("manual_amount_cents"),
     hasBump: boolean("has_bump").notNull().default(false),
     expiresAt: timestamp("expires_at", { withTimezone: true }),
@@ -97,6 +102,7 @@ export const orders = pgTable(
     // Pedido de app nasce de uma sessão (checkout) ou de uma assinatura (ciclo); pedido sem conta não tem nenhum dos dois.
     check("orders_app_origin_check", sql`(${t.appAccount} is null) = (${t.appSessionId} is null and ${t.appSubscriptionId} is null)`),
     check("orders_renewal_check", sql`not ${t.renewal} or (${t.appSubscriptionId} is not null and ${t.appSessionId} is null)`),
+    check("orders_custom_price_check", sql`not ${t.customPrice} or (${t.appAccount} is not null and not ${t.upgrade} and ${t.quantity} is null)`),
     check("orders_quantity_check", sql`${t.quantity} is null or ${t.quantity} >= 1`),
     check("orders_upgrade_check", sql`(${t.upgradeSubscriptionId} is null or ${t.upgrade}) and not (${t.upgrade} and ${t.renewal})`),
     foreignKey({ columns: [t.storeId, t.upgradeSubscriptionId], foreignColumns: [appSubscription.storeId, appSubscription.id], name: "orders_upgrade_subscription_fk" }),

@@ -337,6 +337,13 @@
       "when": 1796170608527,
       "tag": "0047_apps_recorrencia",
       "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "7",
+      "when": 1796463719178,
+      "tag": "0048_preco_livre",
+      "breakpoints": true
     }
   ]
 }

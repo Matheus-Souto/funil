@@ -265,6 +265,7 @@ async function orderData(tx: Tx, d: Delivery): Promise<Record<string, unknown> |
       quantity: orders.quantity,
       renewal: orders.renewal,
       upgrade: orders.upgrade,
+      customPrice: orders.customPrice,
       subscriptionId: orders.appSubscriptionId,
       appCode: offer.appCode,
       cycle: offer.cycle,
@@ -284,6 +285,8 @@ async function orderData(tx: Tx, d: Delivery): Promise<Record<string, unknown> |
     pedido: row.publicId,
     app_code: row.appCode,
     valor_centavos: row.totalCents,
+    // Valor personalizado combinado pelo app (plano com preço por cliente): o `valor_centavos` não é o preço da oferta.
+    valor_personalizado: row.customPrice,
     metodo: METHOD[row.method] ?? row.method,
     pago_em: row.paidAt ? row.paidAt.toISOString() : null,
     // Ordem do aviso dentro do pedido: o app descarta um aviso com sequência menor que a última que aplicou.
@@ -324,6 +327,9 @@ async function subscriptionData(tx: Tx, d: Delivery): Promise<Record<string, unk
     metodo: row.method === "card" ? "cartao" : "pix",
     ciclo: isCycle(cycle) ? CYCLE_LABEL[cycle] : cycle,
     proxima_cobranca: d.nextChargeAt ? d.nextChargeAt.toISOString() : null,
+    // Valor das cobranças no momento do aviso (gravado quando ele nasceu) e se é personalizado; nulos em aviso antigo.
+    valor_centavos: d.valueCents,
+    valor_personalizado: d.customValue,
     sequencia: d.sequence,
     ...(d.eventType === "assinatura.cancelada" ? { motivo: d.reason } : {}),
     ...(d.eventType === "assinatura.alterada" ? { a_partir_de: d.effectiveAt ? d.effectiveAt.toISOString() : null } : {}),

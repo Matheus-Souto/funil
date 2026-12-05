@@ -185,7 +185,7 @@ export const getOrderDetail = defineAction({
   audit: false,
   async run(ctx, { id }) {
     const [row] = await ctx.tx
-      .select({ o: orders, c: customer, offerName: offer.name, offerSlug: offer.slug, appCode: offer.appCode })
+      .select({ o: orders, c: customer, offerName: offer.name, offerSlug: offer.slug, appCode: offer.appCode, offerPriceCents: offer.priceCents })
       .from(orders)
       .innerJoin(customer, eq(customer.id, orders.customerId))
       .innerJoin(offer, eq(offer.id, orders.offerId))
@@ -311,6 +311,8 @@ export const getOrderDetail = defineAction({
       manualAmountCents: o.manualAmountCents,
       hasBump: o.hasBump,
       offer: { id: o.offerId, name: row.offerName, slug: row.offerSlug },
+      // Valor personalizado (plano com preço combinado pelo app): o preço da oferta vai ao lado, para comparar.
+      customPrice: o.customPrice ? { offerPriceCents: row.offerPriceCents } : null,
       buyer: {
         name: o.buyerName ?? c.name,
         email: c.email,

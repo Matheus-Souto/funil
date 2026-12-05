@@ -10,13 +10,23 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { ActionError, runAction, type Actor } from "@/lib/actions/core";
 import { addCycle } from "@/lib/apps/cycle";
 import { quantityTotal, totalFor, unitFor, type PriceTier } from "@/lib/apps/pricing";
-import { createPayment, checkoutAppSession, EMBED_RETURN_MESSAGE, QUANTITY_FORBIDDEN_MESSAGE, QUANTITY_REQUIRED_MESSAGE } from "@/lib/apps/sessions";
+import {
+  createPayment,
+  checkoutAppSession,
+  CUSTOM_PRICE_OFFER_MESSAGE,
+  CUSTOM_PRICE_RANGE_MESSAGE,
+  CUSTOM_PRICE_UPGRADE_MESSAGE,
+  EMBED_RETURN_MESSAGE,
+  QUANTITY_FORBIDDEN_MESSAGE,
+  QUANTITY_REQUIRED_MESSAGE,
+} from "@/lib/apps/sessions";
 import { checkoutEmbedAncestors } from "@/lib/apps/embed";
 import { safeEmbedError } from "@/lib/apps/embed-error";
 import {
   DOWNGRADE_PRICE_MESSAGE,
   apiCancelSubscription,
   apiChangeSubscription,
+  apiSetSubscriptionPrice,
   appSubscriptionCancelJob,
   appSubscriptionChangeJob,
   appSubscriptionPixJob,
@@ -24,6 +34,9 @@ import {
   listSubscriptions,
   panelCancelSubscription,
   reconcileStorePixSubscriptions,
+  SUBSCRIPTION_CUSTOM_PRICE_OFFER_MESSAGE,
+  SUBSCRIPTION_CUSTOM_PRICE_RANGE_MESSAGE,
+  SUBSCRIPTION_PENDING_CHANGE_MESSAGE,
 } from "@/lib/apps/subscriptions";
 import { setAppWebhookForTests } from "@/lib/apps/webhook";
 import { BILLING_LOCKED_MESSAGE, createOffer, setOfferAppBilling } from "@/lib/catalog/offers";
@@ -40,8 +53,10 @@ import { ASAAS_ACCOUNT_SWITCH_SUBSCRIPTIONS_MESSAGE, CUSTOMER_PROVIDER_ERROR_MES
 import { handleAsaasWebhook } from "@/lib/payments/asaas/webhook";
 import { verifyCardTicket } from "@/lib/payments/card-ticket";
 import { POST as cancelRoute } from "@/app/api/integracao/v1/assinaturas/cancelar/route";
+import { POST as priceRoute } from "@/app/api/integracao/v1/assinaturas/valor/route";
 import { regeneratePixRedirectPath } from "@/app/o/[publicId]/regenerate-redirect";
 import { mintMcpToken } from "@/lib/mcp/tokens";
+import { getOrderDetail } from "@/lib/orders/panel";
 import { connectAppWebhook, startFakeApp, type FakeApp } from "./apps-helpers";
 import { createTestDb, seedStore, type TestDb } from "./db";
 import { createFakeAsaas } from "./fakes/asaas";
@@ -317,6 +332,8 @@ describe("renovação automática no cartão", () => {
       metodo: "cartao",
       ciclo: "mensal",
       proxima_cobranca: sub.nextDueAt!.toISOString(),
+      valor_centavos: 23_700,
+      valor_personalizado: false,
       sequencia: 1,
     });
     // O cartão nunca chega ao banco do funil: só o id da assinatura na cobrança.
@@ -328,7 +345,8 @@ describe("renovação automática no cartão", () => {
   test("ciclo pago: um pedido novo por cobrança (idempotente), pagamento.confirmado com renovacao; vencido: atrasada", async () => {
     const s = await seedShop();
     const { sub } = await cardSubscription(s);
-    const second = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED");
+    // Vencimentos relativos à próxima cobrança (uma data fixa envelhece e vira "ciclo antigo" com o passar dos dias).
+    const second = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED", asaasDueDate(sub.nextDueAt!));
     expect((await webhook(s, second.id)).status).toBe(200);
     expect((await webhook(s, second.id)).status).toBe(200);
     await runAll();
@@ -343,7 +361,7 @@ describe("renovação automática no cartão", () => {
     const [afterPaid] = await subsOf(s.storeId);
     expect(afterPaid!.nextDueAt!.toISOString()).toBe(addCycle(sub.nextDueAt!, "monthly").toISOString());
 
-    const third = s.fake.chargeCycle(sub.asaasSubscriptionId!, "OVERDUE");
+    const third = s.fake.chargeCycle(sub.asaasSubscriptionId!, "OVERDUE", asaasDueDate(addCycle(sub.nextDueAt!, "monthly")));
     expect((await webhook(s, third.id)).status).toBe(200);
     await runAll();
     const [overdue] = await subsOf(s.storeId);
@@ -572,7 +590,7 @@ describe("troca de plano (§7 do contrato)", () => {
     expect([now!.offerId, now!.pendingOfferId]).toEqual([firma.id, s.mensal.id]);
     expect(bodies(s).filter((m) => m.tipo === "assinatura.alterada").map((m) => [m.dados.app_code, m.dados.a_partir_de])).toEqual([["plus_mensal", sub.nextDueAt!.toISOString()]]);
     // Na próxima cobrança, o pedido do ciclo já é da oferta nova.
-    const next = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED");
+    const next = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED", asaasDueDate(sub.nextDueAt!));
     await webhook(s, next.id);
     [now] = await subsOf(s.storeId);
     expect([now!.offerId, now!.pendingOfferId, now!.valueCents]).toEqual([s.mensal.id, null, 23_700]);
@@ -598,6 +616,215 @@ describe("troca de plano (§7 do contrato)", () => {
     const [now] = await subsOf(s.storeId);
     expect(now!.pendingOfferId).toBeNull();
     expect(bodies(s).filter((m) => m.tipo === "assinatura.alterada").map((m) => m.dados.app_code)).toEqual(["plus_mensal", "firma_mensal"]);
+  });
+});
+
+describe("valor personalizado por cliente", () => {
+  /** Liga "Valor personalizado" no plano mensal (o anual fica desligado). */
+  async function allowCustom(s: Shop, on = true) {
+    await runAction(setOfferAppBilling, panel(s.storeId), { id: s.mensal.id, cycle: "monthly", recurrence: "optional", quantity: null, pairOfferId: null, allowCustomPrice: on });
+  }
+
+  /** Assinatura no cartão pelo valor combinado de R$ 150,00 (o plano custa R$ 237,00). */
+  async function customCardSubscription(s: Shop, cents = 15_000) {
+    const r = await runAction(createPayment, api(s.storeId), pay({ valor_centavos: cents }));
+    expect(r.total_centavos).toBe(cents);
+    const started = await startCheckout({ storeId: s.storeId }, startInput("plus-mensal", sessionOf(r.url), { renew: true, expectedTotalCents: cents }), { cardTicketKey: TICKET_KEY });
+    const ticket = verifyCardTicket(started.cardTicket!, TICKET_KEY)!;
+    expect(ticket.totalCents).toBe(cents);
+    expect((await payWithCard({ storeId: s.storeId, subscription: ticket.subscription }, cardInput(started.publicId))).status).toBe("approved");
+    await runAll();
+    const [sub] = await subsOf(s.storeId);
+    return { sub: sub!, publicId: started.publicId };
+  }
+
+  const setPrice = (s: Shop, assinatura: string, valor: number | null, conta = "escritorio-9") =>
+    runAction(apiSetSubscriptionPrice, api(s.storeId), { conta, assinatura, valor_centavos: valor });
+
+  test("oferta: só plano com ciclo liga a opção; omitida mantém; desligada por padrão", async () => {
+    const s = await seedShop();
+    const offerOf = async (id: string) => (await withStore(s.storeId, (tx) => tx.execute(sql`select allow_custom_price from offer where id = ${id}`))) as unknown as { allow_custom_price: boolean }[];
+    expect((await offerOf(s.mensal.id))[0]!.allow_custom_price).toBe(false);
+    await allowCustom(s);
+    expect((await offerOf(s.mensal.id))[0]!.allow_custom_price).toBe(true);
+    // Salvar sem o campo (cliente antigo, MCP) não desliga.
+    await runAction(setOfferAppBilling, panel(s.storeId), { id: s.mensal.id, cycle: "monthly", recurrence: "optional", quantity: null, pairOfferId: null });
+    expect((await offerOf(s.mensal.id))[0]!.allow_custom_price).toBe(true);
+    await expect(
+      runAction(setOfferAppBilling, panel(s.storeId), { id: s.creditos.id, cycle: null, recurrence: "none", quantity: { min: 1, max: 9999, tiers: TIERS }, pairOfferId: null, allowCustomPrice: true }),
+    ).rejects.toMatchObject({ code: "invalid_input" });
+  });
+
+  test("POST /pagamentos: valor_centavos só com a opção, sem upgrade, de R$ 5,00 ao preço; sessão só da própria oferta", async () => {
+    const s = await seedShop();
+    const fieldOf = (e: unknown) => ((e as ActionError).details as { path: string[] }[])[0]!.path.join(".");
+    const reject = async (over: Record<string, unknown>, message: string) => {
+      const e = await runAction(createPayment, api(s.storeId), pay(over)).catch((x: unknown) => x);
+      expect(e).toMatchObject({ code: "invalid_input", message });
+      expect(fieldOf(e)).toBe("valor_centavos");
+    };
+    await reject({ valor_centavos: 15_000 }, CUSTOM_PRICE_OFFER_MESSAGE);
+    await allowCustom(s);
+    await reject({ valor_centavos: 499 }, CUSTOM_PRICE_RANGE_MESSAGE);
+    await reject({ valor_centavos: 23_701 }, CUSTOM_PRICE_RANGE_MESSAGE);
+    await reject({ valor_centavos: 15_000, upgrade: { valor_centavos: 1_000, assinatura: null } }, CUSTOM_PRICE_UPGRADE_MESSAGE);
+    // O anual (par) continua sem a opção.
+    await reject({ oferta: "plus-anual", valor_centavos: 15_000 }, CUSTOM_PRICE_OFFER_MESSAGE);
+    const r = await runAction(createPayment, api(s.storeId), pay({ valor_centavos: 15_000 }));
+    expect([r.total_centavos, r.criado]).toEqual([15_000, true]);
+    // Repetição segura: o mesmo valor devolve a mesma sessão; outro valor (ou sem valor) é outra sessão.
+    expect((await runAction(createPayment, api(s.storeId), pay({ valor_centavos: 15_000 }))).url).toBe(r.url);
+    expect((await runAction(createPayment, api(s.storeId), pay({ valor_centavos: 16_000 }))).url).not.toBe(r.url);
+    expect((await runAction(createPayment, api(s.storeId), pay())).url).not.toBe(r.url);
+    const info = await runAction(checkoutAppSession, pub(s.storeId), { slug: "plus-mensal", sessionId: sessionOf(r.url) });
+    expect(info).toMatchObject({ customPrice: { totalCents: 15_000 }, upgrade: null, plan: { cycle: "monthly", recurrence: "optional", pair: null } });
+    // O valor foi combinado para esta oferta: a par não vale com esta sessão.
+    await expect(runAction(checkoutAppSession, pub(s.storeId), { slug: "plus-anual", sessionId: sessionOf(r.url) })).rejects.toMatchObject({ code: "conflict" });
+    // O checkout recusa o total errado (preço cheio) e, com a opção desligada no meio, o link vence.
+    await expect(
+      runAction(checkoutStart, pub(s.storeId), startInput("plus-mensal", sessionOf(r.url), { method: "pix", expectedTotalCents: 23_700 })),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await allowCustom(s, false);
+    await expect(runAction(checkoutAppSession, pub(s.storeId), { slug: "plus-mensal", sessionId: sessionOf(r.url) })).rejects.toMatchObject({ code: "conflict" });
+    await expect(
+      runAction(checkoutStart, pub(s.storeId), startInput("plus-mensal", sessionOf(r.url), { method: "pix", expectedTotalCents: 15_000 })),
+    ).rejects.toMatchObject({ code: "conflict" });
+  });
+
+  test("cartão: assinatura, pedido, renovação e avisos com o valor combinado; painel mostra o preço da oferta ao lado", async () => {
+    const s = await seedShop();
+    await allowCustom(s);
+    const { sub, publicId } = await customCardSubscription(s);
+    const asaasSub = s.fake.subscriptions.get(sub.asaasSubscriptionId!)!;
+    expect(asaasSub.value).toBe(150);
+    expect(sub).toMatchObject({ status: "active", valueCents: 15_000, customValueCents: 15_000 });
+    const [first] = await withStore(s.storeId, (tx) => tx.select().from(orders).where(eq(orders.publicId, publicId)));
+    expect([first!.totalCents, first!.customPrice]).toEqual([15_000, true]);
+    const msgs = bodies(s);
+    expect(msgs[0]!.dados).toMatchObject({ valor_centavos: 15_000, valor_personalizado: true });
+    expect(msgs[1]!.dados).toMatchObject({ valor_centavos: 15_000, valor_personalizado: true, app_code: "plus_mensal" });
+    // Renovação: o pedido do ciclo sai com o valor combinado.
+    const next = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED");
+    await webhook(s, next.id);
+    await runAll();
+    const cycle = (await ordersOf(s.storeId)).at(-1)!;
+    expect([cycle.renewal, cycle.status, cycle.totalCents, cycle.customPrice]).toEqual([true, "paid", 15_000, true]);
+    expect(bodies(s).filter((m) => m.tipo === "pagamento.confirmado").at(-1)!.dados).toMatchObject({ renovacao: true, valor_centavos: 15_000, valor_personalizado: true });
+    const [row] = await runAction(listSubscriptions, panel(s.storeId), {});
+    expect(row).toMatchObject({ valueCents: 15_000, customValue: true, offerPriceCents: 23_700 });
+    const detail = await runAction(getOrderDetail, panel(s.storeId), { id: cycle.id });
+    expect(detail.customPrice).toEqual({ offerPriceCents: 23_700 });
+  });
+
+  test("Pix: a assinatura nasce no Asaas com o valor combinado", async () => {
+    const s = await seedShop();
+    await allowCustom(s);
+    const r = await runAction(createPayment, api(s.storeId), pay({ valor_centavos: 12_000 }));
+    await startCheckout({ storeId: s.storeId }, startInput("plus-mensal", sessionOf(r.url), { method: "pix", renew: true, expectedTotalCents: 12_000 }));
+    const charge = [...s.fake.payments.values()].find((p) => p.billingType === "PIX")!;
+    expect(charge.value).toBe(120);
+    s.fake.setStatus(charge.id, "RECEIVED");
+    await webhook(s, charge.id);
+    await runAll();
+    const [sub] = await subsOf(s.storeId);
+    expect(sub).toMatchObject({ status: "active", valueCents: 12_000, customValueCents: 12_000 });
+    expect(s.fake.subscriptions.get(sub!.asaasSubscriptionId!)).toMatchObject({ billingType: "PIX", value: 120 });
+  });
+
+  test("POST /assinaturas/valor: muda só as próximas cobranças (a já gerada fica), idempotente; null volta ao preço da oferta", async () => {
+    const s = await seedShop();
+    await allowCustom(s);
+    const { sub } = await cardSubscription(s);
+    await expect(setPrice(s, sub.publicId, 15_000, "outra")).rejects.toMatchObject({ code: "not_found" });
+    await expect(setPrice(s, sub.publicId, 499)).rejects.toMatchObject({ code: "invalid_input", message: SUBSCRIPTION_CUSTOM_PRICE_RANGE_MESSAGE });
+    await expect(setPrice(s, sub.publicId, 23_701)).rejects.toMatchObject({ code: "invalid_input", message: SUBSCRIPTION_CUSTOM_PRICE_RANGE_MESSAGE });
+    // O Asaas já gerou a cobrança do próximo ciclo (pendente) antes da mudança: ela fica com o valor antigo.
+    const pending = s.fake.chargeCycle(sub.asaasSubscriptionId!, "PENDING", "2027-01-01");
+    await webhook(s, pending.id, "PAYMENT_CREATED");
+    const out = await setPrice(s, sub.publicId, 15_000);
+    expect(out).toEqual({
+      status: "atualizada",
+      valor_centavos: 15_000,
+      valor_personalizado: true,
+      valor_oferta_centavos: 23_700,
+      a_partir_de: addCycle(sub.nextDueAt!, "monthly").toISOString(),
+    });
+    expect(await setPrice(s, sub.publicId, 15_000)).toEqual(out);
+    const jobs = await t.ownerDb.select().from(job).where(and(eq(job.type, "app_subscription_change"), eq(job.storeId, s.storeId)));
+    expect(jobs.map((j) => (j.payload as { mode: string }).mode)).toEqual(["price"]);
+    await runAll();
+    const put = s.fake.calls.filter((c) => c.method === "PUT").at(-1)!;
+    expect(put.body).toMatchObject({ value: 150, updatePendingPayments: false });
+    expect(s.fake.subscriptions.get(sub.asaasSubscriptionId!)!.value).toBe(150);
+    expect(s.fake.payments.get(pending.id)!.value).toBe(237);
+    let [now] = await subsOf(s.storeId);
+    expect(now).toMatchObject({ valueCents: 15_000, customValueCents: 15_000, previousValueCents: 23_700, syncedChangeVersion: now!.changeVersion });
+    // A cobrança já gerada é paga pelo valor de antes: libera (o pedido do ciclo cobra os R$ 237,00).
+    s.fake.setStatus(pending.id, "CONFIRMED");
+    await webhook(s, pending.id);
+    await runAll();
+    const paidOld = (await ordersOf(s.storeId)).find((o) => o.renewal)!;
+    expect([paidOld.status, paidOld.totalCents, paidOld.customPrice]).toEqual(["paid", 23_700, false]);
+    // A seguinte já sai com o valor novo.
+    const nextCharge = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED", "2027-02-01");
+    expect(nextCharge.value).toBe(150);
+    await webhook(s, nextCharge.id);
+    await runAll();
+    const paidNew = (await ordersOf(s.storeId)).at(-1)!;
+    expect([paidNew.status, paidNew.totalCents, paidNew.customPrice]).toEqual(["paid", 15_000, true]);
+    // Sem valor personalizado: de volta ao preço da oferta (permitido mesmo com a opção desligada).
+    await allowCustom(s, false);
+    await expect(setPrice(s, sub.publicId, 14_000)).rejects.toMatchObject({ message: SUBSCRIPTION_CUSTOM_PRICE_OFFER_MESSAGE });
+    expect(await setPrice(s, sub.publicId, null)).toMatchObject({ valor_centavos: 23_700, valor_personalizado: false });
+    await runAll();
+    expect(s.fake.subscriptions.get(sub.asaasSubscriptionId!)!.value).toBe(237);
+    [now] = await subsOf(s.storeId);
+    expect(now).toMatchObject({ valueCents: 23_700, customValueCents: null, previousValueCents: 15_000 });
+    // Pela rota HTTP: chave obrigatória, como os outros endpoints.
+    const res = await priceRoute(new Request("https://loja.exemplo/api/integracao/v1/assinaturas/valor", { method: "POST", body: "{}" }));
+    expect(res.status).toBe(401);
+  });
+
+  test("troca de plano: com troca agendada não muda o valor; downgrade compara pelo preço da oferta e volta ao preço; upgrade também", async () => {
+    const s = await seedShop();
+    await allowCustom(s);
+    const mk = (slug: string, appCode: string, priceCents: number) =>
+      runAction(createOffer, panel(s.storeId), { slug, name: `Plano ${slug}`, delivery: "app", appCode, productIds: [], priceCents, methods: ["pix", "card"], pixMode: "asaas" });
+    const start = await mk("start-mensal", "start_mensal", 19_000);
+    const firma = await mk("firma-mensal", "firma_mensal", 59_700);
+    for (const o of [start, firma]) await runAction(setOfferAppBilling, panel(s.storeId), { id: o.id, cycle: "monthly", recurrence: "optional", quantity: null, pairOfferId: null });
+    const { sub } = await customCardSubscription(s);
+    // Start (R$ 190) é menor que o Plus (R$ 237), mesmo acima do valor combinado (R$ 150): é downgrade.
+    const change = (oferta: string) => runAction(apiChangeSubscription, api(s.storeId), { conta: "escritorio-9", assinatura: sub.publicId, oferta });
+    expect((await change("start-mensal")).status).toBe("agendada");
+    await expect(setPrice(s, sub.publicId, 14_000)).rejects.toMatchObject({ message: SUBSCRIPTION_PENDING_CHANGE_MESSAGE });
+    await runAll();
+    expect(bodies(s).filter((m) => m.tipo === "assinatura.alterada").at(-1)!.dados).toMatchObject({ app_code: "start_mensal", valor_centavos: 19_000, valor_personalizado: false });
+    // Desfazer volta o valor combinado no Asaas.
+    expect((await change("plus-mensal")).status).toBe("desfeita");
+    await runAll();
+    expect(s.fake.subscriptions.get(sub.asaasSubscriptionId!)!.value).toBe(150);
+    expect(bodies(s).filter((m) => m.tipo === "assinatura.alterada").at(-1)!.dados).toMatchObject({ app_code: "plus_mensal", valor_centavos: 15_000, valor_personalizado: true });
+    // Downgrade aplicado na próxima cobrança: preço da oferta nova, sem valor personalizado.
+    await change("start-mensal");
+    await runAll();
+    const next = s.fake.chargeCycle(sub.asaasSubscriptionId!, "CONFIRMED", asaasDueDate(sub.nextDueAt!));
+    expect(next.value).toBe(190);
+    await webhook(s, next.id);
+    let [now] = await subsOf(s.storeId);
+    expect(now).toMatchObject({ offerId: start.id, valueCents: 19_000, customValueCents: null });
+    expect((await ordersOf(s.storeId)).at(-1)).toMatchObject({ totalCents: 19_000, customPrice: false });
+    // Upgrade a partir de um valor combinado também volta ao preço da oferta nova.
+    await runAction(setOfferAppBilling, panel(s.storeId), { id: start.id, cycle: "monthly", recurrence: "optional", quantity: null, pairOfferId: null, allowCustomPrice: true });
+    await setPrice(s, sub.publicId, 10_000);
+    await runAll();
+    const r = await runAction(createPayment, api(s.storeId), pay({ oferta: "firma-mensal", upgrade: { valor_centavos: 30_000, assinatura: sub.publicId } }));
+    const started = await startCheckout({ storeId: s.storeId }, startInput("firma-mensal", sessionOf(r.url), { expectedTotalCents: 30_000 }), { cardTicketKey: TICKET_KEY });
+    expect((await payWithCard({ storeId: s.storeId }, cardInput(started.publicId))).status).toBe("approved");
+    await runAll();
+    [now] = await subsOf(s.storeId);
+    expect(now).toMatchObject({ offerId: firma.id, valueCents: 59_700, customValueCents: null });
+    expect(s.fake.subscriptions.get(sub.asaasSubscriptionId!)!.value).toBe(597);
   });
 });
 

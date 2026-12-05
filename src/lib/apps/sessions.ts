@@ -24,7 +24,7 @@ import { recoveryEmailHash } from "@/lib/recovery/rules";
 import { fbcFromFbclid, type Touch, type TouchRecord } from "@/lib/tracking/touch";
 import { normalizeBrMobile, validEmail } from "@/lib/validation/br";
 import { readAppWebhookConfig } from "./config";
-import { isQuantityOffer, quantityTotal } from "./pricing";
+import { customPriceInRange, isQuantityOffer, quantityTotal } from "./pricing";
 import { SESSION_RETENTION_DAYS, accountSchema, appOriginSchema, originTouch } from "./trials";
 
 export { SESSION_RETENTION_DAYS };
@@ -42,6 +42,9 @@ export const QUANTITY_FORBIDDEN_MESSAGE = "Esta oferta não aceita quantidade";
 export const UPGRADE_PLAN_MESSAGE = "Upgrade só vale em oferta de plano (com ciclo)";
 export const UPGRADE_VALUE_MESSAGE = "O valor do upgrade precisa ser maior que zero e no máximo o preço da oferta";
 export const UPGRADE_SUBSCRIPTION_MESSAGE = "Assinatura não encontrada para esta conta";
+export const CUSTOM_PRICE_OFFER_MESSAGE = "Esta oferta não aceita valor personalizado";
+export const CUSTOM_PRICE_UPGRADE_MESSAGE = "Valor personalizado não se combina com upgrade";
+export const CUSTOM_PRICE_RANGE_MESSAGE = "O valor personalizado precisa ser de R$ 5,00 até o preço da oferta";
 export const EMBED_RETURN_MESSAGE = "No checkout embutido, o retorno precisa estar num dos Hosts de retorno do app";
 
 /** Sessão vencida, já paga, de outra oferta ou de outra loja: o app decide pelo `code` (o checkout mostra a mensagem). */
@@ -69,6 +72,8 @@ export interface CheckoutSession {
   /** Upgrade: a diferença proporcional cobrada no lugar do preço e a assinatura que muda (se houver). */
   upgradeCents: number | null;
   upgradeSubscriptionId: string | null;
+  /** Valor personalizado combinado com o cliente (cobrado no lugar do preço e guardado na assinatura). */
+  customPriceCents: number | null;
 }
 
 /** Por que a sessão não serve mais: `paid` (algum pedido dela foi pago, mesmo se depois reembolsado ou contestado) ou `expired` (venceu, ou não existe nesta loja). */
@@ -118,6 +123,7 @@ export async function checkoutSessionState(
       embed: row.embed,
       upgradeCents: row.upgradeCents,
       upgradeSubscriptionId: row.upgradeSubscriptionId,
+      customPriceCents: row.customPriceCents,
     },
   };
 }
@@ -208,6 +214,12 @@ const createInput = z.object({
       assinatura: z.string().regex(/^ass_[A-Za-z0-9_-]{8,64}$/, UPGRADE_SUBSCRIPTION_MESSAGE).nullable(),
     })
     .optional(),
+  /**
+   * Valor personalizado (preço combinado com este cliente), em centavos, no lugar do preço da oferta. Só em oferta de plano
+   * com "Valor personalizado" ligado no painel; de R$ 5,00 até o preço da oferta. Com renovação automática, as próximas
+   * cobranças saem com ele.
+   */
+  valor_centavos: z.number().int().min(1).max(100_000_000).optional(),
 });
 
 /** Hosts aceitos no `retorno`: o da loja e os `returnHosts` da conexão do app (`app_webhook`, configurada no painel). */
@@ -257,10 +269,20 @@ export const createPayment = defineAction({
     ...(i.quantidade !== undefined ? { quantidade: i.quantidade } : {}),
     ...(i.embutido ? { embutido: true } : {}),
     ...(i.upgrade ? { upgrade: { valor_centavos: i.upgrade.valor_centavos, assinatura: i.upgrade.assinatura } } : {}),
+    ...(i.valor_centavos !== undefined ? { valor_centavos: i.valor_centavos } : {}),
   }),
   async run(ctx, input): Promise<CreateOutput> {
     const [o] = await ctx.tx
-      .select({ id: offer.id, slug: offer.slug, priceCents: offer.priceCents, cycle: offer.cycle, quantityMin: offer.quantityMin, quantityMax: offer.quantityMax, priceTiers: offer.priceTiers })
+      .select({
+        id: offer.id,
+        slug: offer.slug,
+        priceCents: offer.priceCents,
+        cycle: offer.cycle,
+        quantityMin: offer.quantityMin,
+        quantityMax: offer.quantityMax,
+        priceTiers: offer.priceTiers,
+        allowCustomPrice: offer.allowCustomPrice,
+      })
       .from(offer)
       .where(and(eq(offer.slug, input.oferta), eq(offer.active, true), eq(offer.delivery, "app")));
     if (!o) throw new ActionError("not_found", APP_OFFER_NOT_FOUND_MESSAGE);
@@ -290,6 +312,15 @@ export const createPayment = defineAction({
         if (!sub || (sub.status !== "active" && sub.status !== "overdue")) throw fieldError("upgrade.assinatura", UPGRADE_SUBSCRIPTION_MESSAGE);
         upgradeSubscriptionId = sub.id;
       }
+    }
+    // Valor personalizado: só em plano com a opção ligada, nunca junto do upgrade, de R$ 5,00 até o preço da oferta.
+    let customPriceCents: number | null = null;
+    if (input.valor_centavos !== undefined) {
+      if (!o.allowCustomPrice || o.cycle === null) throw fieldError("valor_centavos", CUSTOM_PRICE_OFFER_MESSAGE);
+      if (input.upgrade) throw fieldError("valor_centavos", CUSTOM_PRICE_UPGRADE_MESSAGE);
+      if (!customPriceInRange(input.valor_centavos, o.priceCents)) throw fieldError("valor_centavos", CUSTOM_PRICE_RANGE_MESSAGE);
+      customPriceCents = input.valor_centavos;
+      totalCents = customPriceCents;
     }
     // A tabela `store` não tem RLS: filtra pela loja do ator.
     const [st] = await ctx.tx.select(storeAddrCols).from(store).where(eq(store.id, ctx.storeId));
@@ -343,6 +374,7 @@ export const createPayment = defineAction({
           eq(appCheckoutSession.embed, embed),
           sql`${appCheckoutSession.upgradeCents} is not distinct from ${upgradeCents}`,
           sql`${appCheckoutSession.upgradeSubscriptionId} is not distinct from ${upgradeSubscriptionId}`,
+          sql`${appCheckoutSession.customPriceCents} is not distinct from ${customPriceCents}`,
         ),
       )
       .orderBy(desc(appCheckoutSession.createdAt));
@@ -376,6 +408,7 @@ export const createPayment = defineAction({
       embed,
       upgradeCents,
       upgradeSubscriptionId,
+      customPriceCents,
     });
     return { url: urlOf(id), expira_em: expiresAt.toISOString(), total_centavos: totalCents, criado: true };
   },
@@ -388,9 +421,12 @@ export const createPayment = defineAction({
  * A sessão vale para a oferta `o`: a própria oferta da sessão ou a oferta par dela (Mensal ⇄ Anual, configurada no
  * painel nos dois sentidos). Nada mais: outra oferta de app da loja continua recusada.
  */
-export function sessionCoversOffer(s: { offerId: string; upgradeCents?: number | null }, o: { id: string; pairOfferId: string | null }): boolean {
-  // Upgrade: o valor foi calculado para aquela oferta; a par não vale.
-  if (s.upgradeCents != null) return o.id === s.offerId;
+export function sessionCoversOffer(
+  s: { offerId: string; upgradeCents?: number | null; customPriceCents?: number | null },
+  o: { id: string; pairOfferId: string | null },
+): boolean {
+  // Upgrade e valor personalizado: o valor foi combinado para aquela oferta; a par não vale.
+  if (s.upgradeCents != null || s.customPriceCents != null) return o.id === s.offerId;
   return o.id === s.offerId || o.pairOfferId === s.offerId;
 }
 
@@ -423,6 +459,8 @@ export interface AppSessionInfo {
   embedOrigin: string | null;
   /** Upgrade: a diferença proporcional cobrada agora (sem escolha de renovação nem seletor de período). */
   upgrade: { totalCents: number } | null;
+  /** Valor personalizado combinado com o cliente: o preço do plano nesta sessão (e nas renovações), sem seletor de período. */
+  customPrice: { totalCents: number } | null;
   /** Ciclo e renovação desta oferta e a oferta par (seletor Mensal/Anual). */
   plan: {
     cycle: "monthly" | "yearly" | null;
@@ -460,7 +498,10 @@ export const checkoutAppSession = defineAction({
       quantity = { count: s.quantity!, unitCents: q.unitCents, totalCents: q.totalCents };
     }
     const upgrade = s.upgradeCents !== null ? { totalCents: s.upgradeCents } : null;
-    const pair = upgrade ? null : await activePair(ctx.tx, o!);
+    // Valor personalizado que a oferta já não aceita (opção desligada ou preço baixou): link vencido, o app cria outro.
+    if (s.customPriceCents !== null && (!o!.allowCustomPrice || !customPriceInRange(s.customPriceCents, o!.priceCents))) throw sessionInvalid();
+    const customPrice = s.customPriceCents !== null ? { totalCents: s.customPriceCents } : null;
+    const pair = upgrade || customPrice ? null : await activePair(ctx.tx, o!);
     let embedOrigin: string | null = null;
     if (s.embed && s.returnUrl) {
       const u = new URL(s.returnUrl);
@@ -469,6 +510,7 @@ export const checkoutAppSession = defineAction({
     }
     return {
       upgrade,
+      customPrice,
       buyerName: s.buyerName,
       buyerEmail: s.buyerEmail,
       hasPhone: s.buyerPhone !== null,

@@ -304,6 +304,7 @@ O servidor do app chama quando a pessoa clica em pagar, e redireciona o navegado
 | `quantidade` | em oferta de quantidade | Inteiro. Obrigatório em oferta de quantidade e proibido nas outras (`422`). Fora do mínimo e do máximo da oferta, `422`. O total é calculado pelo funil (seção 11.2). |
 | `embutido` | não | `true`: o checkout pode abrir num iframe do app (seção 11.5). Exige `retorno` num dos **Hosts de retorno**. |
 | `upgrade` | não | `{ valor_centavos, assinatura }`: troca para um plano maior, cobrando a diferença proporcional (seção 11.4). |
+| `valor_centavos` | não | Valor personalizado (preço combinado com este cliente), em centavos, no lugar do preço da oferta. Só em plano com **Valor personalizado** ligado; de 500 (R$ 5,00) até o preço da oferta; não se combina com `upgrade` (seção 11.7). |
 | `retorno` | não | Para onde o botão **Voltar ao app** das páginas do funil leva (seção 5.4). URL `https`, sem usuário e senha, até 2048 caracteres, com host igual ao do checkout da loja ou a um dos **Hosts de retorno** (seção 2.2). Host fora da lista (ou com porta diferente da padrão) dá `422` no campo `retorno`. O funil grava a URL normalizada (como `new URL(retorno).href`: host em minúsculas, `:443` removido), e é essa que o botão usa. |
 
 Recomendação para a `origem`: **não mande** no pagamento, a menos que a conta não tenha passado pelo `POST /testes`
@@ -582,8 +583,9 @@ Todo aviso tem a mesma forma:
 | `renovacao` | booleano | `true` na cobrança de um ciclo depois do primeiro. |
 | `upgrade` | booleano | `true` no pagamento da diferença de uma troca para um plano maior (seção 11.4). |
 | `periodo_fim` | texto ou `null` | Até quando este pagamento cobre o plano: o ciclo da oferta a partir do `pago_em`. `null` sem ciclo, sem pagamento ou no upgrade. |
+| `valor_personalizado` | booleano | `true` quando o pedido cobrou um valor personalizado (seção 11.7): o `valor_centavos` não é o preço da oferta. |
 
-Os campos `quantidade`, `assinatura`, `renovacao`, `upgrade` e `periodo_fim` estão sempre presentes (nulos ou `false`
+Os campos `quantidade`, `assinatura`, `renovacao`, `upgrade`, `periodo_fim` e `valor_personalizado` estão sempre presentes (nulos ou `false`
 quando não se aplicam): um app que não usa a seção 11 pode ignorá-los. Os avisos `assinatura.*` têm outro formato
 (seção 11.3).
 
@@ -1010,6 +1012,7 @@ No painel, a oferta de app ganha o cartão **Cobrança no app**:
 | **Ciclo do plano** | `Mensal` ou `Anual`: quanto tempo um pagamento cobre. Vai no aviso como `periodo_fim`. Sem ciclo: pacote (créditos, plano avulso). Não muda depois da primeira venda. |
 | **Renovação automática** | Só com ciclo. O comprador escolhe no checkout entre **Renovação automática** (marcada) e **Pagar só este período**. |
 | **Oferta par** | A oferta do outro período do mesmo plano (ex.: `plus-mensal` ⇄ `plus-anual`). O checkout mostra o seletor Mensal/Anual e a sessão vale para as duas; o aviso traz o `app_code` da que foi paga. |
+| **Valor personalizado** | Só com ciclo. Desligado por padrão. Ligado, o app pode cobrar de um cliente um valor combinado, menor que o preço (seção 11.7). |
 | **Preço por quantidade** | Só sem ciclo. Quantidade mínima e máxima e as faixas `a partir de N → preço de cada`. |
 
 ### 11.2 Créditos por quantidade
@@ -1048,6 +1051,8 @@ Avisos `assinatura.*` (sem pedido; a `sequencia` é por assinatura):
 | `proxima_cobranca` | A próxima cobrança no momento do aviso (`null` no cancelamento). |
 | `motivo` | Só em `assinatura.cancelada`: `app`, `vendedor`, `comprador` ou `inadimplencia` (reservado; hoje o funil não cancela sozinho por atraso). |
 | `a_partir_de` | Só em `assinatura.alterada`: desde quando vale a troca. |
+| `valor_centavos` | O valor das cobranças no momento do aviso (em `assinatura.alterada` de um downgrade agendado, o preço da oferta nova). `null` em aviso registrado antes de 05/12/2026. |
+| `valor_personalizado` | `true` se esse valor é personalizado (seção 11.7). `null` em aviso registrado antes de 05/12/2026. |
 
 Dedupe pelo `id` como sempre; descarte por `sequencia` menor, por assinatura.
 
@@ -1127,3 +1132,69 @@ A página do pedido dentro do iframe não mostra o botão **Voltar ao app** (nem
 - `assinatura` no `pagamento.confirmado` do 1º pedido já traz o id (o `assinatura.criada` vem logo depois).
 - Cancelamento automático por inadimplência ainda não existe (o `motivo` `inadimplencia` fica reservado).
 - Cartão salvo (compra com um clique) fica para uma próxima etapa: depende de o Asaas liberar a tokenização.
+
+### 11.7 Valor personalizado por cliente
+
+Para cobrar de um cliente um preço combinado (ex.: o escritório X paga R$ 150,00 por mês no plano que custa R$ 237,00)
+sem criar uma oferta para cada caso. Ligue **Valor personalizado** no cartão **Cobrança no app** da oferta de plano
+(seção 11.1). Com a opção desligada (o padrão), tudo continua como antes.
+
+**Regras do valor:** inteiro em centavos, de `500` (R$ 5,00, o mínimo do Asaas) até o **preço da oferta** (é um
+desconto; um preço maior pede outra oferta). Fora disso, `422` no campo `valor_centavos`.
+
+**Na compra:** `POST /pagamentos` com `valor_centavos`.
+
+```sh
+curl -sS https://checkout.loja-exemplo.com.br/api/integracao/v1/pagamentos \
+  -H "Authorization: Bearer <CHAVE_DA_LOJA>" \
+  -H "Content-Type: application/json" \
+  -d '{ "conta": "3f0c2a9e-…", "oferta": "plus-mensal", "email": "pessoa@exemplo.com.br", "nome": "Pessoa Exemplo",
+        "valor_centavos": 15000 }'
+```
+
+```json
+{ "url": "https://checkout.loja-exemplo.com.br/c/plus-mensal?s=…", "expira_em": "2026-12-05T14:05:00.000Z", "total_centavos": 15000, "criado": true }
+```
+
+- O checkout mostra o plano por R$ 150,00 ("Valor combinado para você"), sem o seletor Mensal/Anual (o valor vale só
+  para esta oferta). A escolha entre **Renovação automática** e **Pagar só este período** continua.
+- Com renovação, a assinatura nasce no Asaas com R$ 150,00 e **as renovações saem com esse valor**.
+- `422` com `"Esta oferta não aceita valor personalizado"` (opção desligada ou oferta sem ciclo), `"Valor personalizado
+  não se combina com upgrade"` ou `"O valor personalizado precisa ser de R$ 5,00 até o preço da oferta"`.
+- Se a opção for desligada ou o preço da oferta baixar abaixo do valor com a sessão aberta, o link vence (como na seção
+  5.3) e o app cria outro.
+- O valor entra na repetição segura de 2 minutos: outro `valor_centavos` é outra sessão.
+
+**Numa assinatura que já existe:** `POST /api/integracao/v1/assinaturas/valor` com `{ conta, assinatura, valor_centavos }`.
+`valor_centavos: null` volta ao preço da oferta.
+
+```sh
+curl -sS https://checkout.loja-exemplo.com.br/api/integracao/v1/assinaturas/valor \
+  -H "Authorization: Bearer <CHAVE_DA_LOJA>" \
+  -H "Content-Type: application/json" \
+  -d '{ "conta": "3f0c2a9e-…", "assinatura": "ass_Qm4vT9…", "valor_centavos": 15000 }'
+```
+
+```json
+{ "status": "atualizada", "valor_centavos": 15000, "valor_personalizado": true, "valor_oferta_centavos": 23700,
+  "a_partir_de": "2027-01-04T13:12:39.870Z" }
+```
+
+- **Vale a partir da próxima cobrança ainda não gerada.** Cobrança que o Asaas já gerou (e o pedido do ciclo pendente,
+  com o Pix já enviado) fica com o valor antigo e é aceita por ele. `a_partir_de` é a próxima cobrança, ou a seguinte
+  quando a do próximo ciclo já existe.
+- **Idempotente:** o mesmo valor de novo devolve a mesma resposta e não muda nada. Cada mudança fica na auditoria da
+  loja (sem a conta em claro).
+- `404` se a assinatura não é dessa conta ou não está valendo (pendente ou cancelada). `422` no campo `valor_centavos`
+  se o plano da assinatura não aceita valor personalizado (o `null` sempre vale), se o valor está fora da faixa ou se há
+  um downgrade agendado (`"Desfaça a troca de plano agendada antes de mudar o valor"`).
+- Não sai aviso novo: a resposta já confirma o valor. Os próximos `pagamento.confirmado` trazem `valor_centavos` e
+  `valor_personalizado: true`; os `assinatura.*` trazem o valor das cobranças.
+
+**Troca de plano:** o valor personalizado não acompanha a troca. No upgrade (na confirmação) e no downgrade (na
+cobrança em que ele entra), a assinatura passa a cobrar o preço da oferta nova; o app pode mandar um valor novo depois.
+Com valor personalizado, "plano menor" no downgrade é pelo preço da oferta atual, não pelo valor combinado. Desfazer um
+downgrade volta o valor personalizado.
+
+**No painel:** **Assinaturas** mostra o valor cobrado com "Personalizado · oferta R$ 237,00" e o pedido mostra "Valor
+personalizado · oferta R$ 237,00". As métricas usam o valor efetivamente cobrado (o total do pedido).

@@ -499,6 +499,7 @@ describe("checkout.appSession (página /c/<slug>?s=<id>)", () => {
       quantity: null,
       embedOrigin: null,
       upgrade: null,
+      customPrice: null,
       plan: { cycle: null, recurrence: "none", pair: null },
     });
     for (const [label, slug, sid, now] of [

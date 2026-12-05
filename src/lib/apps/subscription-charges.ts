@@ -104,18 +104,27 @@ export async function routeSubscriptionCharge(ctx: Ctx, p: SubscriptionChargeInp
   // Valor contratado esperado (nunca copiar `p.valueCents` para `orders.totalCents`, para o webhook detectar valor menor).
   // Downgrade agendado só é consumido quando já foi sincronizado no Asaas e a cobrança corresponde à vigência e valor novos.
   let expectedCents = sub.valueCents;
+  // Valor personalizado mudou depois de o Asaas gerar esta cobrança: ela continua valendo pelo valor de antes (a mudança
+  // só vale para as próximas). Só o valor anterior exato, gravado pela própria mudança, é aceito no lugar do atual.
+  let usesPrevious = p.valueCents !== sub.valueCents && sub.previousValueCents !== null && p.valueCents === sub.previousValueCents;
+  if (usesPrevious) expectedCents = sub.previousValueCents!;
   if (sub.pendingOfferId && sub.syncedChangeVersion === sub.changeVersion) {
     const [next] = await tx.select({ priceCents: offer.priceCents, cycle: offer.cycle }).from(offer).where(eq(offer.id, sub.pendingOfferId));
     const dueOk = !due || !sub.nextDueAt || due.getTime() >= sub.nextDueAt.getTime() - 2 * 86_400_000;
     if (next && dueOk && p.valueCents === next.priceCents) {
       await tx
         .update(appSubscription)
-        .set({ offerId: sub.pendingOfferId, pendingOfferId: null, valueCents: next.priceCents, ...(next.cycle ? { cycle: next.cycle } : {}) })
+        .set({ offerId: sub.pendingOfferId, pendingOfferId: null, valueCents: next.priceCents, customValueCents: null, ...(next.cycle ? { cycle: next.cycle } : {}) })
         .where(eq(appSubscription.id, sub.id));
-      sub = { ...sub, offerId: sub.pendingOfferId, pendingOfferId: null, valueCents: next.priceCents, ...(next.cycle ? { cycle: next.cycle } : {}) };
+      sub = { ...sub, offerId: sub.pendingOfferId, pendingOfferId: null, valueCents: next.priceCents, customValueCents: null, ...(next.cycle ? { cycle: next.cycle } : {}) };
       expectedCents = next.priceCents;
+      usesPrevious = false;
     }
   }
+  // O pedido do ciclo é "valor personalizado" quando cobra o valor combinado (o atual, ou o anterior que não era o preço).
+  const [current] = await tx.select({ priceCents: offer.priceCents }).from(offer).where(eq(offer.id, sub.offerId));
+  const customPrice =
+    (sub.customValueCents !== null && expectedCents === sub.customValueCents) || (usesPrevious && current !== undefined && expectedCents !== current.priceCents);
   const method = sub.method === "card" ? "card_asaas" : "pix_asaas";
   const [cycleOrder] = await tx
     .insert(orders)
@@ -145,6 +154,7 @@ export async function routeSubscriptionCharge(ctx: Ctx, p: SubscriptionChargeInp
       appAccount: sub.account,
       appSubscriptionId: sub.id,
       renewal: true,
+      customPrice,
     })
     .returning({ id: orders.id });
   await tx

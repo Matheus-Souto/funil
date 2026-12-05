@@ -181,7 +181,14 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
               {/* Pedido de app não tem PDF: a linha é a própria oferta. */}
               {d.items.length === 0 ? (
                 <div className={s.row}>
-                  <span style={{ color: "var(--color-text)" }}>{d.offer.name}</span>
+                  <span style={{ color: "var(--color-text)" }}>
+                    {d.offer.name}
+                    {d.customPrice ? (
+                      <small className={s.muted} style={{ display: "block" }}>
+                        Valor personalizado · oferta {brl(d.customPrice.offerPriceCents)}
+                      </small>
+                    ) : null}
+                  </span>
                   <span>{brl(d.subtotalCents)}</span>
                 </div>
               ) : null}
