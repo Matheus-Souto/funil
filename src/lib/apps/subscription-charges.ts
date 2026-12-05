@@ -35,8 +35,6 @@ export function asaasDateToDate(due: string | null | undefined): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
-/** Quantos valores anteriores a assinatura guarda (cada mudança de valor acrescenta um; os de janela vencida saem). */
-const MAX_PREVIOUS_VALUES = 6;
 
 /**
  * Valores anteriores depois de uma mudança de valor personalizado em `now`: o valor de antes (`fromCents`) vale para as
@@ -51,7 +49,8 @@ export function withPreviousValue(
   const base = sub.nextDueAt && sub.nextDueAt.getTime() > now.getTime() ? sub.nextDueAt : now;
   const dueUntil = new Date(addCycle(base, isCycle(sub.cycle) ? sub.cycle : "monthly").getTime() + 2 * 86_400_000).toISOString();
   const kept = sub.previousValues.filter((e) => Date.parse(e.dueUntil) >= now.getTime() && e.cents !== fromCents);
-  return [...kept, { cents: fromCents, dueUntil }].slice(-MAX_PREVIOUS_VALUES);
+  // Sem teto de quantidade: cada entrada sai sozinha quando a janela vence (um teto descartaria uma ainda válida).
+  return [...kept, { cents: fromCents, dueUntil }];
 }
 
 /** Status que justificam abrir o pedido de um ciclo novo (o resto, numa cobrança desconhecida, é ignorado). */

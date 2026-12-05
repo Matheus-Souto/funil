@@ -2201,10 +2201,6 @@
           "name": "orders_renewal_check",
           "value": "not \"orders\".\"renewal\" or (\"orders\".\"app_subscription_id\" is not null and \"orders\".\"app_session_id\" is null)"
         },
-        "orders_custom_price_check": {
-          "name": "orders_custom_price_check",
-          "value": "not \"orders\".\"custom_price\" or (\"orders\".\"app_account\" is not null and not \"orders\".\"upgrade\" and \"orders\".\"quantity\" is null)"
-        },
         "orders_quantity_check": {
           "name": "orders_quantity_check",
           "value": "\"orders\".\"quantity\" is null or \"orders\".\"quantity\" >= 1"

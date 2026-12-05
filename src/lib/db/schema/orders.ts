@@ -102,7 +102,6 @@ export const orders = pgTable(
     // Pedido de app nasce de uma sessão (checkout) ou de uma assinatura (ciclo); pedido sem conta não tem nenhum dos dois.
     check("orders_app_origin_check", sql`(${t.appAccount} is null) = (${t.appSessionId} is null and ${t.appSubscriptionId} is null)`),
     check("orders_renewal_check", sql`not ${t.renewal} or (${t.appSubscriptionId} is not null and ${t.appSessionId} is null)`),
-    check("orders_custom_price_check", sql`not ${t.customPrice} or (${t.appAccount} is not null and not ${t.upgrade} and ${t.quantity} is null)`),
     check("orders_quantity_check", sql`${t.quantity} is null or ${t.quantity} >= 1`),
     check("orders_upgrade_check", sql`(${t.upgradeSubscriptionId} is null or ${t.upgrade}) and not (${t.upgrade} and ${t.renewal})`),
     foreignKey({ columns: [t.storeId, t.upgradeSubscriptionId], foreignColumns: [appSubscription.storeId, appSubscription.id], name: "orders_upgrade_subscription_fk" }),
